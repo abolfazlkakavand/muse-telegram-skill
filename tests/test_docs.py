@@ -1,0 +1,71 @@
+"""The documentation must not promise things the code does not do."""
+import os
+import re
+import unittest
+
+from test_telegram import tg
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+SKILL_DIR = os.path.join(ROOT, "connectors", "telegram")
+
+
+def read(*parts):
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as fh:
+        return fh.read()
+
+
+class TestDocs(unittest.TestCase):
+    def test_skill_manifest_lists_exactly_the_skill_files(self):
+        text = read("connectors", "telegram", "SKILL.md")
+        block = text.split("## Files", 1)[1].split("\n## ", 1)[0]
+        files = re.findall(r"^- (\S+)$", block, re.M)
+        self.assertEqual(sorted(files),
+                         ["SKILL.md", "bin/telegram.py", "hooks/watchman-watchdog.sh"])
+        for name in files:
+            self.assertTrue(os.path.isfile(os.path.join(SKILL_DIR, name)), name)
+
+    def test_every_cli_command_is_documented_in_the_skill(self):
+        text = read("connectors", "telegram", "SKILL.md")
+        block = text.split("## Commands", 1)[1].split("\n## ", 1)[0]
+        names = re.search(r"\{([^}]+)\}", tg.build_parser().format_help()).group(1).split(",")
+        self.assertGreater(len(names), 20)
+        for name in names:
+            self.assertRegex(block, r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", name)
+
+    def test_skill_teaches_the_per_message_ack_and_the_other_new_rules(self):
+        text = read("connectors", "telegram", "SKILL.md")
+        for needle in ("--ack-ids", "ack --ids", "lease --ids", "--from-part",
+                       "from_owner", "exit code 7", "at least once"):
+            self.assertIn(needle, text)
+
+    def test_nothing_promises_exactly_once_delivery(self):
+        for name in ("README.md", "SECURITY.md", os.path.join("connectors", "telegram", "SKILL.md")):
+            text = read(name).lower()
+            self.assertNotIn("exactly once", text, name)
+            self.assertNotIn("lost or answered twice", text, name)
+
+    def test_docs_say_what_confirm_covers(self):
+        security = read("SECURITY.md")
+        self.assertIn("`react` and `typing` need no confirmation", security)
+        self.assertNotIn("Every write (", security)
+
+    def test_python_version_claim_matches_ci(self):
+        ci = read(".github", "workflows", "test.yml")
+        self.assertIn('python-version: "3.12"', ci)
+        self.assertNotIn("3.8+", read("README.md"))
+        self.assertNotIn("Python 3.8+", tg.__doc__)
+
+    def test_install_prompt_is_pinned_to_a_full_commit(self):
+        self.assertRegex(
+            read("README.md"),
+            r"/muse-telegram-skill/[0-9a-f]{40}/connectors/telegram/SKILL\.md")
+
+    def test_security_reporting_is_private(self):
+        text = read("SECURITY.md")
+        self.assertIn("Report a vulnerability", text)
+        self.assertNotIn("by opening a GitHub issue", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
