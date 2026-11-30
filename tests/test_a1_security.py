@@ -53,6 +53,17 @@ class TestPerChatOwners(W):                                # item 2
         self.assertEqual(self.watch()[1]["event"], "idle")
         self.assertEqual(tg.load_state()["delivered"], {})
 
+    def test_revoking_a_group_keeps_owner_of_a_legacy_private_chat(self):
+        # User 42 has a legacy private chat (not in owner_of) and a new group.
+        self.put_state(allowed_chats=[42, 99], owners=[42, 99], owner_of={"99": 99})
+        self.pair(chat=-100, uid=2, sender=42)
+        _, res, _ = self.run_cli("revoke", "--chat-id", "-100")
+        self.assertFalse(res["owner_removed"])
+        self.assertIn(42, tg.load_state()["owners"])
+        self.fake.updates.append(msg(10, 42, "still owner"))
+        _, w, _ = self.watch()
+        self.assertTrue(w["messages"][0]["from_owner"])
+
     def test_a_stranger_cannot_lock_the_group_owner_out_of_pairing_again(self):
         self.put_state(allowed_chats=[-100], owners=[])
         _, res, _ = self.run_cli("pair")
@@ -144,8 +155,17 @@ class TestOwnerlessGroup(W):                               # item 2, fail-closed
         _, s, _ = self.run_cli("status")
         self.assertEqual((s["pending_unacked"], s["held_messages"]), (0, 1))
 
+    def test_lease_skips_held_messages(self):
+        self.fake.updates.append(msg(10, -100, "held", sender=42))
+        self.watch()
+        _, res, _ = self.run_cli("lease", "--upto", "10")
+        self.assertEqual(res["extended"], 0)
+        self.assertEqual(tg.load_state()["delivered"]["10"]["until"], 0)
+
     def test_revoking_the_group_deletes_what_was_held(self):
         self.fake.updates.append(msg(10, -100, "held", sender=999))
         self.watch()
         self.run_cli("revoke", "--chat-id", "-100")
-        self.assertEqual(tg.load_state()["delivered"], {})
+        st = tg.load_state()
+        self.assertEqual(st["delivered"], {})
+        self.assertNotIn(-100, st["held_notified"])
