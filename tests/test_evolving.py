@@ -3,9 +3,6 @@
 They live apart from test_fixes.py so that each phase only has to touch this
 small file. Everything not listed here keeps its old behaviour.
 """
-import os
-from unittest import mock
-
 from test_telegram import tg, msg
 from test_watch import W
 
@@ -14,19 +11,23 @@ ERR = {"ok": False, "error_code": 502, "description": "bad gateway"}
 
 class TestOutage(W):
     def test_default_survives_a_long_outage_and_still_exits_eventually(self):
-        self.assertGreaterEqual(tg.DEFAULT_CONFIG["max_errors"], 30)
-        self.fake.fail["getUpdates"] = [(502, ERR)] * 34
-        code, res, _ = self.watch(40)
+        # Item 4: max_errors defaults to 0 (unlimited retries for transient errors),
+        # so a long outage never causes the watchman to give up on its own.
+        self.assertEqual(tg.DEFAULT_CONFIG["max_errors"], 0)
+        self.fake.fail["getUpdates"] = [(502, ERR)] * 50
+        code, res, _ = self.watch(55)
         self.assertEqual((code, res["event"]), (0, "idle"))
-        self.fake.fail["getUpdates"] = [(502, ERR)] * 35
-        code, res, _ = self.watch(40)
-        self.assertEqual((code, res["event"], res["consecutive_errors"]), (6, "unhealthy", 35))
 
 
 class TestMessageKinds(W):
     def test_edits_are_only_requested_when_asked_for(self):
+        # Item 34: live watchman always requests edited_message (to update
+        # unacked messages in place), while manual poll only asks when flagged.
         self.pair()
         self.watch()
+        last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
+        self.assertEqual(last["allowed_updates"], ["message", "edited_message"])
+        self.run_cli("poll")
         last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
         self.assertEqual(last["allowed_updates"], ["message"])
         edited = msg(10, 111, "fixed")

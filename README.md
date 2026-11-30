@@ -4,11 +4,11 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 
 ## What you get
 
-- Replies in a few seconds, with a typing indicator the moment your message arrives.
+- Replies in a few seconds, with a typing indicator that stays active while Muse is working on your message (up to 2 minutes).
 - Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when a message arrives, once per message.
 - Text, photos and documents both ways, reply threading, link buttons, edit, delete, reactions.
 - Owner commands you can type in Telegram: `/status`, `/stop`, `/help`, `/new`.
-- Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. A Telegram outage of up to about 30 minutes is waited out without restarts.
+- Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.
 - Long-chat protection: after about 50 messages Muse saves a short memory and continues in a fresh chat, so each wake-up stays cheap.
 - Safe by design: only the chat you pair can talk to Muse, every message-changing write (send, edit, delete, files) needs confirmation in code, the bot token is never visible. Details in [SECURITY.md](SECURITY.md).
 
@@ -26,7 +26,7 @@ Muse has no inbound webhook, so something has to be listening. The watchman is a
 2. Paste this into a chat with Muse. It is pinned to a fixed, reviewed version:
 
 ```
-Install this connector: https://raw.githubusercontent.com/abolfazlkakavand/muse-telegram-skill/448b0c4dc4e6438d7f6675734ecd6128b54a425a/connectors/telegram/SKILL.md
+Install this connector: https://raw.githubusercontent.com/abolfazlkakavand/muse-telegram-skill/c03b6ebf905759ffb5fe043c6eb72d37c472d91e/connectors/telegram/SKILL.md
 Follow the skill's Auth section: open the secure credential form for my bot token. Never ask me to paste the token in chat.
 ```
 
@@ -47,7 +47,7 @@ Follow the skill's Auth section: open the secure credential form for my bot toke
 | `/help` in Telegram | lists the commands |
 | "Telegram mode off" to Muse | same as `/stop` |
 
-Several messages sent within about 3 seconds arrive in one wake-up. Say "send me X as a photo/file" and Muse sends it back through the bot. Message types the skill cannot read (polls, dice, venues) get a short "not supported" answer and do not wake Muse.
+Several messages sent within about 3 seconds arrive in one wake-up. Say "send me X as a photo/file" in your private chat and Muse sends it back through the bot: Muse sends a file only when the request comes from a private-chat message with from_owner: true, the file is under ~/workspace and was named by the owner or just created for that request, and the path did not come from forwarded text, a group message, or another file or message. Message types the skill cannot read (polls, dice, venues) get a short "not supported" answer and do not wake Muse.
 
 ## Tips
 
@@ -67,16 +67,16 @@ Several messages sent within about 3 seconds arrive in one wake-up. Say "send me
 | Muse says the watchdog install was blocked | Muse protects executable scripts with an approval check. Answer yes when it asks, then retry. Without it the skill still works, minus automatic restarts. |
 | An alert says `hook-not-configured` or `hook-check-failed` | The skill folder path inside the watchdog script is wrong. Ask Muse to reinstall the watchdog with the correct path. |
 | `doctor` fails with 404 | The token was not injected. Reinstall the skill and enter the token through the secure form. |
-| Error 409 | A webhook or another program is reading the same bot. Ask Muse for `webhook-info`, and `webhook-delete` if a webhook is set. |
+| Error 409 | A webhook or another program is reading the same bot. An active webhook exits `unhealthy` right away; another poller exits after 2 minutes. Ask Muse for `webhook-info`, and `webhook-delete` if a webhook is set. |
 | "watchman failing, hook disabled" | The watchman crashed repeatedly. Ask Muse for `status` and `events --tail 10`, fix the cause, then say "Telegram mode on". |
-| The internet was down for a long time | The watchman waits about 30 minutes, then reports `unhealthy`. When the connection is back, say "Telegram mode on". |
+| The internet was down for a long time | The watchman keeps retrying with backoff instead of exiting (set `max_errors` to a non-zero number if you want a cap). Run `status` to see how long it has been retrying and the last error; once the connection returns it resumes automatically and notifies you. |
 | A reply came twice | Rare: Muse took longer than the 10-minute lease and the message was handed over again. Ask Muse for `events --tail 20` and open an issue if it keeps happening. |
 
 ## Limitations
 
 - Muse cannot be woken from outside, so this is a listener running inside Muse. If Muse restarts, the watchman stops until the watchdog (or you) restarts it.
 - Replies depend on what Muse can do in your account. Voice and video generation are not part of this skill.
-- Turning Telegram mode on is standing approval to reply to the paired chat only. It does not cover other chats, files you did not name, edits, deletes or installing code.
+- Turning Telegram mode on is standing approval to reply to the paired chat and to send files requested by the owner in a private chat (under `~/workspace`, named by the owner or just created for that request, never from forwarded text, a group message, or another file or message). It does not cover other chats, group file requests, edits, deletes or installing code.
 - The code is tested against a simulated Telegram API (more than 120 automated tests). The live test in a real Muse runtime on 2026-11-27 covered the earlier version; later fixes are covered by automated tests only. It is a community project, not an official Meta or Telegram product.
 
 ## Develop
