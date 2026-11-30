@@ -26,7 +26,7 @@ Muse has no inbound webhook, so something has to be listening. The watchman is a
 2. Paste this into a chat with Muse. It is pinned to a fixed, reviewed version:
 
 ```
-Install this connector: https://raw.githubusercontent.com/abolfazlkakavand/muse-telegram-skill/c03b6ebf905759ffb5fe043c6eb72d37c472d91e/connectors/telegram/SKILL.md
+Install this connector: https://raw.githubusercontent.com/abolfazlkakavand/muse-telegram-skill/8a281d09379d097b3ed55ab9052324db1cef643b/connectors/telegram/SKILL.md
 Follow the skill's Auth section: open the secure credential form for my bot token. Never ask me to paste the token in chat.
 ```
 
