@@ -144,7 +144,8 @@ class TestWatchErrorsAndOutage(W):                         # item 4
             # Stop mid-outage (>30 min elapsed) to inspect status and long_outage event
             code, res, _ = self.watch(37)
             self.assertEqual((code, res["event"]), (0, "idle"))
-            _, st, _ = self.run_cli("status")
+            with mock.patch.object(tg, "_watch_pid", return_value=4242):
+                _, st, _ = self.run_cli("status")
             self.assertTrue(st["watchman"]["retrying"])
             self.assertGreaterEqual(st["watchman"]["retrying_for_minutes"], 30)
             self.assertIsNotNone(st["watchman"]["last_error"])

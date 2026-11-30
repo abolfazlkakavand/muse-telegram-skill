@@ -98,6 +98,27 @@ class TestDocs(unittest.TestCase):
         self.assertIn("Report a vulnerability", text)
         self.assertNotIn("by opening a GitHub issue", text)
 
+    def test_pairing_tries_doc_is_accurate(self):
+        security = read("SECURITY.md")
+        self.assertIn("5 per user and 50 in total", security)
+        self.assertNotIn("so a stranger cannot use up your code", security)
+        self.assertIn("coordinated", security.lower())
+
+    def test_readme_does_not_claim_once_per_message(self):
+        self.assertNotIn("once per message", read("README.md").lower())
+
+    def test_skill_documents_media_flags_dash_text_absolute_file_and_reenable(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        cmd_block = skill.split("## Commands", 1)[1].split("\n## ", 1)[0]
+        for flag in ("--reply-to", "--thread-id", "--silent", "--ack-ids", "--ack-upto"):
+            self.assertIn(flag, cmd_block, flag)
+        self.assertIn("--text -", cmd_block)
+        self.assertIn("--text=...", cmd_block)
+        self.assertIn("--text-file", cmd_block)
+        self.assertIn("~/workspace/...", cmd_block)
+        self.assertIn("re-enable it", skill)
+        self.assertIn("refresh the memory now", skill)
+
 
 if __name__ == "__main__":
     unittest.main()

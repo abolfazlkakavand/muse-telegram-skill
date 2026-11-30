@@ -5,7 +5,7 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 ## What you get
 
 - Replies in a few seconds, with a typing indicator that stays active while Muse is working on your message (up to 2 minutes).
-- Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when a message arrives, once per message.
+- Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when messages arrive (batched within a few seconds, delivered at least once).
 - Text, photos and documents both ways, reply threading, link buttons, edit, delete, reactions.
 - Owner commands you can type in Telegram: `/status`, `/stop`, `/help`, `/new`.
 - Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.

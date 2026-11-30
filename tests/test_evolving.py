@@ -10,7 +10,7 @@ ERR = {"ok": False, "error_code": 502, "description": "bad gateway"}
 
 
 class TestOutage(W):
-    def test_default_survives_a_long_outage_and_still_exits_eventually(self):
+    def test_default_survives_a_long_outage_without_giving_up(self):
         # Item 4: max_errors defaults to 0 (unlimited retries for transient errors),
         # so a long outage never causes the watchman to give up on its own.
         self.assertEqual(tg.DEFAULT_CONFIG["max_errors"], 0)
