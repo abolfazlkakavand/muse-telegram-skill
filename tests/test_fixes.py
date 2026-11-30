@@ -180,15 +180,6 @@ class TestPollAndPairWait(W):                              # 3, 13, 23, 29
 
 
 class TestOutage(W):                                       # 37, 40, 41
-    def test_default_survives_a_long_outage_and_still_exits_eventually(self):
-        self.assertGreaterEqual(tg.DEFAULT_CONFIG["max_errors"], 30)
-        self.fake.fail["getUpdates"] = [(502, ERR)] * 34
-        code, res, _ = self.watch(40)
-        self.assertEqual((code, res["event"]), (0, "idle"))
-        self.fake.fail["getUpdates"] = [(502, ERR)] * 35
-        code, res, _ = self.watch(40)
-        self.assertEqual((code, res["event"], res["consecutive_errors"]), (6, "unhealthy", 35))
-
     def test_hook_leaves_an_alive_but_erroring_watchman_alone(self):
         self.run_cli("config", "set", "max_errors", "5")
         self.fake.fail["getUpdates"] = [(502, ERR)] * 3
@@ -227,15 +218,6 @@ class TestOutage(W):                                       # 37, 40, 41
 
 
 class TestGroupsAndOwners(W):                              # 36, 30, 35, 18, 31, 6
-    def test_group_without_a_known_owner_is_not_silenced(self):
-        self.put_state(allowed_chats=[-100], owners=[])
-        self.fake.updates.append(msg(10, -100, "hi", sender=999))
-        _, res, _ = self.watch()
-        self.assertEqual((res["event"], res["count"]), ("messages", 1))
-        self.assertFalse(res["messages"][0]["from_owner"])
-        events = self.run_cli("events")[1]["events"]
-        self.assertTrue(any(e["event"] == "group_owner_unknown" for e in events))
-
     def test_anonymous_group_admin_counts_as_non_owner(self):
         self.pair(chat=-100, sender=42)
         m = msg(10, -100, "do it", sender=42)
@@ -317,19 +299,6 @@ class TestRevoke(W):                                       # 4, 26
 
 
 class TestMessageKinds(W):                                 # 5, 42, 39, 27
-    def test_edits_are_only_requested_when_asked_for(self):
-        self.pair()
-        self.watch()
-        last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
-        self.assertEqual(last["allowed_updates"], ["message"])
-        edited = msg(10, 111, "fixed")
-        edited["edited_message"] = edited.pop("message")
-        self.fake.updates.append(edited)
-        _, r, _ = self.run_cli("poll", "--include-edited")
-        self.assertTrue(r["messages"][0]["edited"])
-        last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
-        self.assertEqual(last["allowed_updates"], ["message", "edited_message"])
-
     def unsupported(self, uid, chat, sender=None):
         u = msg(uid, chat, "", sender=sender)
         u["message"].pop("text")

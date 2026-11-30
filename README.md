@@ -51,7 +51,7 @@ Several messages sent within about 3 seconds arrive in one wake-up. Say "send me
 
 ## Tips
 
-- **Groups:** in `@BotFather` send `/setjoingroups`, pick your bot and choose **Disable**, so nobody can add it to a group. If you do use a group, only the owner's messages reach Muse; other members are ignored. A group paired with an older version has no recorded owner: pair it once more from that group.
+- **Groups:** in `@BotFather` send `/setjoingroups`, pick your bot and choose **Disable**, so nobody can add it to a group. If you do use a group, only the owner's messages reach Muse; other members are ignored. A group paired with an older version has no recorded owner and hears nobody until you pair it once more: ask Muse to pair, then send the new `/pair` code from that group.
 - **Tokens:** idle costs nothing. Each wake-up is one agent turn, and the longer the chat, the dearer a wake-up. Lower the rotation limit with "set the Telegram skill config rotate_after to 30" if you want cheaper chats; you can also send `/new` any time.
 - **Your account:** the paired chat controls your Muse. Turn on Two-Step Verification in Telegram and lock your phone.
 - **Secrets:** Telegram chats are not end-to-end encrypted. Do not send passwords or keys.

@@ -61,6 +61,17 @@ class TestDocs(unittest.TestCase):
             read("README.md"),
             r"/muse-telegram-skill/[0-9a-f]{40}/connectors/telegram/SKILL\.md")
 
+    def test_nobody_claims_an_ownerless_group_is_heard(self):
+        for name in ("README.md", "SECURITY.md", os.path.join("connectors", "telegram", "SKILL.md")):
+            text = read(name).lower()
+            self.assertNotIn("everyone in it is heard", text, name)
+            self.assertNotIn("heard until you pair again", text, name)
+            self.assertNotIn("possible only when no owner is recorded", text, name)
+        self.assertIn("hears nobody", read("README.md"))
+        self.assertIn("hears nobody", read("SECURITY.md"))
+        self.assertIn("hears nobody", read("connectors", "telegram", "SKILL.md"))
+        self.assertIn("designed for a single owner", read("SECURITY.md"))
+
     def test_security_reporting_is_private(self):
         text = read("SECURITY.md")
         self.assertIn("Report a vulnerability", text)
