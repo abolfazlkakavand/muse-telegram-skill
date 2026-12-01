@@ -79,7 +79,7 @@ class TestNetworkAndBotAPI(W):                             # item 16
     def test_migrate_to_chat_id_moves_chat_owner_delivered_and_files(self):
         self.pair(chat=-100, uid=1, sender=42)
         self.fake.updates.append(msg(
-            10, -100, "doc", sender=42,
+            10, -100, "/muse doc", sender=42,
             document={"file_id": "F1", "file_name": "a.pdf", "file_size": 5}))
         self.watch()
         mig = msg(11, -100, "", sender=42, migrate_to_chat_id=-100999)
@@ -92,9 +92,9 @@ class TestNetworkAndBotAPI(W):                             # item 16
         self.assertEqual(st["delivered"]["10"]["msg"]["chat_id"], -100999)
         self.assertEqual(st["seen_files"]["F1"]["chat_id"], -100999)
         # New message in migrated supergroup is delivered
-        self.fake.updates.append(msg(12, -100999, "after migration", sender=42))
+        self.fake.updates.append(msg(12, -100999, "/muse after migration", sender=42))
         _, res, _ = self.watch()
-        self.assertEqual(res["messages"][-1]["text"], "after migration")
+        self.assertEqual(res["messages"][-1]["text"], "/muse after migration")
 
     def test_edit_falls_back_to_plain_on_parse_entities_error(self):
         self.pair()

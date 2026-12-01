@@ -10,16 +10,16 @@ def wrong_of(code):
 class TestPeekFilter(W):                                   # item 1
     def test_peek_hides_strangers_in_a_group_and_marks_the_owner(self):
         self.pair(chat=-100, sender=42)
-        self.fake.updates += [msg(10, -100, "owner says hi", sender=42),
-                              msg(11, -100, "stranger text", sender=999)]
+        self.fake.updates += [msg(10, -100, "/muse owner says hi", sender=42),
+                              msg(11, -100, "/muse stranger text", sender=999)]
         _, r, _ = self.run_cli("poll", "--peek")
-        self.assertEqual([m["text"] for m in r["messages"]], ["owner says hi"])
+        self.assertEqual([m["text"] for m in r["messages"]], ["/muse owner says hi"])
         self.assertTrue(r["messages"][0]["from_owner"])
         self.assertEqual(r["count"], 1)
 
     def test_peek_still_only_looks(self):
         self.pair(chat=-100, sender=42)
-        self.fake.updates.append(msg(10, -100, "owner says hi", sender=42))
+        self.fake.updates.append(msg(10, -100, "/muse owner says hi", sender=42))
         offset = tg.load_state()["offset"]
         self.run_cli("poll", "--peek")
         st = tg.load_state()
@@ -36,11 +36,11 @@ class TestPerChatOwners(W):                                # item 2
     def test_the_owner_of_another_chat_is_not_heard_in_this_group(self):
         self.pair(chat=-100, sender=42)
         self.pair(chat=111, uid=2)                          # user 111 owns only his own chat
-        self.fake.updates.append(msg(10, -100, "from the other chat's owner", sender=111))
+        self.fake.updates.append(msg(10, -100, "/muse from the other chat's owner", sender=111))
         self.assertEqual(self.watch()[1]["event"], "idle")
-        self.fake.updates.append(msg(11, -100, "from the group's owner", sender=42))
+        self.fake.updates.append(msg(11, -100, "/muse from the group's owner", sender=42))
         _, res, _ = self.watch()
-        self.assertEqual(res["messages"][0]["text"], "from the group's owner")
+        self.assertEqual(res["messages"][0]["text"], "/muse from the group's owner")
 
     def test_revoking_a_private_chat_does_not_open_an_old_group_to_everyone(self):
         self.put_state(allowed_chats=[-100], owners=[42])    # group from an older version

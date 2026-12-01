@@ -139,7 +139,7 @@ class TestRememberFilesAfterFilter(W):                     # item 13
     def test_stranger_files_in_group_do_not_enter_or_evict_seen_files(self):
         self.pair(chat=-100, sender=42)
         self.fake.updates.append(msg(
-            10, -100, "owner doc", sender=42,
+            10, -100, "/muse owner doc", sender=42,
             document={"file_id": "OWNER_F", "file_name": "o.pdf", "file_size": 10}))
         self.watch()
         self.assertIn("OWNER_F", tg.load_state()["seen_files"])
@@ -147,7 +147,7 @@ class TestRememberFilesAfterFilter(W):                     # item 13
         with mock.patch.object(tg, "SEEN_FILES_MAX", 2):
             for i in range(5):
                 self.fake.updates.append(msg(
-                    20 + i, -100, "spam file", sender=999,
+                    20 + i, -100, "/muse spam file", sender=999,
                     document={"file_id": f"SPAM_{i}", "file_name": "s.pdf", "file_size": 5}))
             self.watch()
         sf = tg.load_state()["seen_files"]

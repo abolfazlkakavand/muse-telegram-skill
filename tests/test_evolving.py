@@ -26,7 +26,9 @@ class TestMessageKinds(W):
         self.pair()
         self.watch()
         last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
-        self.assertEqual(last["allowed_updates"], ["message", "edited_message"])
+        self.assertEqual(
+            last["allowed_updates"],
+            ["message", "edited_message", "callback_query", "my_chat_member"])
         self.run_cli("poll")
         last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
         self.assertEqual(last["allowed_updates"], ["message"])
