@@ -5,7 +5,7 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 ## What you get
 
 - Replies in a few seconds, with a typing indicator that stays active while Muse is working on your message (up to 2 minutes).
-- Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when a message arrives, once per message.
+- Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when messages arrive (batched within a few seconds, delivered at least once).
 - Text, photos and documents both ways, reply threading, link buttons, edit, delete, reactions.
 - Owner commands you can type in Telegram: `/status`, `/stop`, `/help`, `/new`.
 - Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.
@@ -26,7 +26,7 @@ Muse has no inbound webhook, so something has to be listening. The watchman is a
 2. Paste this into a chat with Muse. It is pinned to a fixed, reviewed version:
 
 ```
-Install this connector: https://raw.githubusercontent.com/abolfazlkakavand/muse-telegram-skill/c03b6ebf905759ffb5fe043c6eb72d37c472d91e/connectors/telegram/SKILL.md
+Install this connector: https://raw.githubusercontent.com/abolfazlkakavand/muse-telegram-skill/35efc16178dea8002f669f87490059c38a223fdc/connectors/telegram/SKILL.md
 Follow the skill's Auth section: open the secure credential form for my bot token. Never ask me to paste the token in chat.
 ```
 

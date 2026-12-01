@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -144,6 +145,9 @@ class TestHookScript(unittest.TestCase):
         self.raw = os.path.join(self.tmp, "raw.sh")
         with open(self.raw, "w") as fh:
             fh.write(script)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_hook(self, path=None, **extra):
         env = dict(self.env, **extra)

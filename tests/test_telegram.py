@@ -105,6 +105,12 @@ def msg(uid, chat, text, sender=None, **extra):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        self._old_env = {
+            k: os.environ.get(k)
+            for k in ("TELEGRAM_SKILL_HOME", "TELEGRAM_SKILL_FILES_ROOT")
+        }
+        self._old_open = tg._open
+        self._old_dc = tg._dc
         self.tmp = tempfile.mkdtemp()
         self.ws = os.path.join(self.tmp, "ws")
         os.makedirs(self.ws)
@@ -118,6 +124,13 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def tearDown(self):
+        tg._open = self._old_open
+        tg._dc = self._old_dc
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_cli(self, *argv):
