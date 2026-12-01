@@ -57,11 +57,11 @@ class TestEditedMessagesLive(W):                           # item 34
 
     def test_stranger_edit_in_group_is_rejected(self):
         self.pair(chat=-100, sender=42)
-        self.fake.updates.append(msg(10, -100, "owner msg", sender=42))
+        self.fake.updates.append(msg(10, -100, "/muse owner msg", sender=42))
         self.watch()
         self.fake.updates.append(edited_msg(11, 10, -100, "hijacked", sender=999))
         self.watch()
-        self.assertEqual(tg.load_state()["delivered"]["10"]["msg"]["text"], "owner msg")
+        self.assertEqual(tg.load_state()["delivered"]["10"]["msg"]["text"], "/muse owner msg")
         self.assertFalse(tg.load_state()["delivered"]["10"]["msg"].get("edited"))
 
 

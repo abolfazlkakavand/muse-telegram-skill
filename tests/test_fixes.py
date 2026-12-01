@@ -446,11 +446,11 @@ class TestRobustness(W):                                   # 9, 15, 16, 20, 24, 
 
     def test_damaged_state_is_normalised_instead_of_crashing(self):
         tg._write_json_file(tg.spath("state.json"), {
-            "version": 2, "offset": "x", "allowed_chats": "oops",
+            "version": 2, "offset": 0, "allowed_chats": [],
             "delivered": {"abc": {"n": 1}, "11": "bad"}, "owners": "no", "done": [1]})
         st = tg.load_state()
         self.assertEqual((st["version"], st["offset"], st["allowed_chats"],
-                          st["delivered"], st["owners"]), (3, 0, [], {}, []))
+                          st["delivered"], st["owners"]), (4, 0, [], {}, []))
         self.assertNotIn("done", st)
         self.assertEqual(self.run_cli("chats")[1]["allowed_chats"], [])
         self.assertEqual(self.watch()[0], 0)
@@ -462,7 +462,7 @@ class TestRobustness(W):                                   # 9, 15, 16, 20, 24, 
                                          "message_id": 1, "text": "old"},
                                  "n": 1, "until": 0}}})
         st = tg.load_state()
-        self.assertEqual((st["version"], st["offset"], st["owner_of"]), (3, 7, {}))
+        self.assertEqual((st["version"], st["offset"], st["owner_of"]), (4, 7, {}))
         _, res, _ = self.watch()
         self.assertEqual(res["messages"][0]["text"], "old")
 

@@ -6,11 +6,13 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 
 - Replies in a few seconds, with a typing indicator that stays active while Muse is working on your message (up to 2 minutes).
 - Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when messages arrive (batched within a few seconds, delivered at least once).
-- Text, photos and documents both ways, reply threading, link buttons, edit, delete, reactions.
-- Owner commands you can type in Telegram: `/status`, `/stop`, `/help`, `/new`.
+- Text (including standard Markdown converted to Telegram HTML via `--format md`), photos and documents both ways, reply/forward/album context, URL and interactive callback buttons, edit, delete, reactions.
+- Scheduled reminders and wake-ups (`schedule add/list/remove`): static reminders cost zero tokens; wake schedules trigger Muse on time.
+- 11-command bot menu synced automatically via `setMyCommands`: `/start`, `/pair`, `/status`, `/stop`, `/new`, `/help`, `/chats`, `/events`, `/memory`, `/clear`, `/used`.
+- Group controls: only the owner can add the bot (unauthorized adds leave immediately), three per-group modes (`owner`, `everyone`, `allowlist`), `/muse` trigger filter to avoid wasting tokens on normal group chat, and hourly rate limits.
 - Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.
 - Long-chat protection: after about 50 messages Muse saves a short memory and continues in a fresh chat, so each wake-up stays cheap.
-- Safe by design: only the chat you pair can talk to Muse, every message-changing write (send, edit, delete, files) needs confirmation in code, the bot token is never visible. Details in [SECURITY.md](SECURITY.md).
+- Safe by design: only chats paired with a one-time code or groups added by the owner can talk to Muse, every message-changing write (send, edit, delete, files, schedules) needs confirmation in code, the bot token is never visible. Details in [SECURITY.md](SECURITY.md).
 
 ## How it works
 
@@ -41,17 +43,26 @@ Follow the skill's Auth section: open the secure credential form for my bot toke
 | You say | What happens |
 | --- | --- |
 | a normal message in Telegram | Muse replies in the same chat |
-| `/status` in Telegram | health report from the watchman itself, no Muse wake |
+| `/start` in Telegram | short welcome and pointer to `/help` in paired chats (ignored in unpaired chats, no wake) |
+| `/pair <code>` in Telegram | pairs the chat with a one-time code |
+| `/status` in Telegram | health report from the watchman itself (including schedules), no Muse wake |
 | `/stop` in Telegram | stops the watchman and the watchdog; start again with "Telegram mode on" in Muse |
 | `/new` in Telegram | Muse saves a short memory and continues in a fresh chat |
-| `/help` in Telegram | lists the commands |
+| `/help` in Telegram | lists the commands, no Muse wake |
+| `/chats` in Telegram | lists paired chats (private chat only, no Muse wake) |
+| `/events` in Telegram | shows recent events (private chat only, no Muse wake) |
+| `/memory` in Telegram | shows saved memory notes (private chat only, no Muse wake) |
+| `/clear` in Telegram | asks to confirm, then `/clear confirm` (or tap Confirm) removes stuck inbox messages for this chat, no Muse wake |
+| `/used` in Telegram | wakes Muse (uses tokens) to show weekly usage in Persian (private chat only) |
 | "Telegram mode off" to Muse | same as `/stop` |
 
-Several messages sent within about 3 seconds arrive in one wake-up. Say "send me X as a photo/file" in your private chat and Muse sends it back through the bot: Muse sends a file only when the request comes from a private-chat message with from_owner: true, the file is under ~/workspace and was named by the owner or just created for that request, and the path did not come from forwarded text, a group message, or another file or message. Message types the skill cannot read (polls, dice, venues) get a short "not supported" answer and do not wake Muse.
+Several messages sent within about 3 seconds arrive in one wake-up. Inline callback buttons (`--button 'Label|cb:data'`) let you tap instead of typing. Say "send me X as a photo/file" in your private chat and Muse sends it back through the bot: Muse sends a file only when the request comes from a private-chat message with from_owner: true, the file is under ~/workspace and was named by the owner or just created for that request, and the path did not come from forwarded text, a group message, or another file or message. Message types the skill cannot read (polls, dice, venues) get a short "not supported" answer and do not wake Muse.
 
 ## Tips
 
-- **Groups:** in `@BotFather` send `/setjoingroups`, pick your bot and choose **Disable**, so nobody can add it to a group. If you do use a group, only the owner's messages reach Muse; other members are ignored. A group paired with an older version has no recorded owner and hears nobody until you pair it once more: ask Muse to pair, then send the new `/pair` code from that group.
+- **Bot menu:** The 11 commands above are synced automatically on install/connect (`doctor`, `pair`, `watch`) and can be re-pushed with `setcommands`. As a manual fallback, open `@BotFather`, send `/setcommands`, choose your bot, and paste the 11 commands (`start`, `pair`, `status`, `stop`, `new`, `help`, `chats`, `events`, `memory`, `clear`, `used`).
+- **Groups:** If you do not want group use, in `@BotFather` send `/setjoingroups`, pick your bot and choose **Disable**. To use groups, set `/setjoingroups` to **Enable** — only the owner can add the bot; if anyone else adds it, the bot leaves immediately (`leaveChat`) and notifies you privately. When you add the bot, it auto-pairs the group in `owner` mode and asks privately whether to answer `owner`, `everyone`, or `allowlist` (also changeable via `groupmode`). In all three modes (including existing groups), only messages containing `/muse` reach Muse — regular group chat is ignored with zero token cost. Make the bot a group admin (or disable `/setprivacy` in `@BotFather`) so `/muse` works mid-message as well as at the start. A group paired with an older version has no recorded owner and hears nobody until you pair it once more: ask Muse to pair, then send the new `/pair` code from that group.
+- **Schedules:** Set your timezone first (`config set timezone Asia/Tehran`), then add one-shot (`--at`), daily (`--daily`), or weekly (`--weekly`) reminders. Note that `/stop` and chat rotation pause scheduled reminders until the watchman starts again (reminders delayed up to 6 hours are sent with a delayed tag; older ones are dropped/skipped).
 - **Tokens:** idle costs nothing. Each wake-up is one agent turn, and the longer the chat, the dearer a wake-up. Lower the rotation limit with "set the Telegram skill config rotate_after to 30" if you want cheaper chats; you can also send `/new` any time.
 - **Your account:** the paired chat controls your Muse. Turn on Two-Step Verification in Telegram and lock your phone.
 - **Secrets:** Telegram chats are not end-to-end encrypted. Do not send passwords or keys.
@@ -76,8 +87,8 @@ Several messages sent within about 3 seconds arrive in one wake-up. Say "send me
 
 - Muse cannot be woken from outside, so this is a listener running inside Muse. If Muse restarts, the watchman stops until the watchdog (or you) restarts it.
 - Replies depend on what Muse can do in your account. Voice and video generation are not part of this skill.
-- Turning Telegram mode on is standing approval to reply to the paired chat and to send files requested by the owner in a private chat (under `~/workspace`, named by the owner or just created for that request, never from forwarded text, a group message, or another file or message). It does not cover other chats, group file requests, edits, deletes or installing code.
-- The code is tested against a simulated Telegram API (more than 120 automated tests). The live test in a real Muse runtime on 2026-11-27 covered the earlier version; later fixes are covered by automated tests only. It is a community project, not an official Meta or Telegram product.
+- Turning Telegram mode on is standing approval to reply to the paired chat and to send files requested by the owner in a private chat (under `~/workspace`, named by the owner or just created for that request, never from forwarded text, a group message, or another file or message). It does not cover other chats, group file requests, edits, deletes, schedules or installing code.
+- The code is tested against a simulated Telegram API (more than 250 automated tests). The live test in a real Muse runtime on 2026-11-27 covered the earlier version; later fixes and features are covered by automated tests only. It is a community project, not an official Meta or Telegram product.
 
 ## Develop
 

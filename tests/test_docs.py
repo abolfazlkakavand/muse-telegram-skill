@@ -119,6 +119,31 @@ class TestDocs(unittest.TestCase):
         self.assertIn("re-enable it", skill)
         self.assertIn("refresh the memory now", skill)
 
+    def test_bot_menu_commands_match_code_and_docs(self):
+        cmds = [c["command"] for c in tg.BOT_COMMANDS]
+        self.assertEqual(len(cmds), 11)
+        self.assertEqual(
+            cmds,
+            ["start", "pair", "status", "stop", "new", "help",
+             "chats", "events", "memory", "clear", "used"])
+        for doc in ("README.md", os.path.join("connectors", "telegram", "SKILL.md")):
+            text = read(doc)
+            for cmd in cmds:
+                self.assertIn(f"/{cmd}", text, (doc, cmd))
+
+    def test_phase_c_docs_cover_schedules_groups_md_callbacks_and_used(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        readme = read("README.md")
+        security = read("SECURITY.md")
+        for needle in ("event: scheduled", "timezone", "group_rate_per_sender",
+                       "group_rate_per_group", "subscription-status status",
+                       "--format plain|md|", "cb:data", "/muse", "setcommands"):
+            self.assertIn(needle, skill, needle)
+        self.assertIn("/setcommands", readme)
+        self.assertIn("/muse", readme)
+        self.assertIn("leaveChat", security)
+        self.assertNotIn("Pairing is the only way a chat becomes trusted", skill)
+
 
 if __name__ == "__main__":
     unittest.main()

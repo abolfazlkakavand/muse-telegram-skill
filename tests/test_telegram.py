@@ -89,6 +89,22 @@ class FakeTG:
         self.webhook_url = ""
         return True
 
+    def m_setMyCommands(self, b):
+        self.commands = b.get("commands", [])
+        return True
+
+    def m_answerCallbackQuery(self, b):
+        return True
+
+    def m_editMessageReplyMarkup(self, b):
+        return True
+
+    def m_leaveChat(self, b):
+        return True
+
+    def m_getChatMember(self, b):
+        return {"status": "member"}
+
 
 def msg(uid, chat, text, sender=None, **extra):
     """A Telegram update. The sender is separate from the chat: in a group the
