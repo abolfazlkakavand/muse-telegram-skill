@@ -29,7 +29,10 @@ print(json.dumps({"stderr": raw} if raw else {}))' 2>/dev/null || echo '{}'
 # Configuration or runtime problems must not be silent, and must not burn
 # tokens either: wake at most once per hour (always visible in a dry run).
 alert() {
-  local reason="$1" details="${2:-{}}" f="$HOOK_STATE/telegram-hook-alert" now last=0
+  local reason="$1" details="${2-}" f="$HOOK_STATE/telegram-hook-alert" now last=0
+  # Not "${2:-{}}": bash ends that expansion at the first "}", which leaves a
+  # stray "}" after any value and turns the details into invalid JSON.
+  [ -n "$details" ] || details='{}'
   now=$(date +%s)
   log "$reason" "$details"
   if [ -n "$DRY" ]; then
