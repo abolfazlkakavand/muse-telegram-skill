@@ -144,6 +144,16 @@ class TestDocs(unittest.TestCase):
         self.assertIn("leaveChat", security)
         self.assertNotIn("Pairing is the only way a chat becomes trusted", skill)
 
+    def test_skill_documents_hot_mode_rules(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Hot mode", "yield_ms=120000", "up to 120 seconds",
+                       "already running", "10 messages in a row or 10 minutes",
+                       "Do NOT start a new `watch`"):
+            self.assertIn(needle, skill, needle)
+        # Hot mode is a SKILL.md rule only: the watchman lock is the guard,
+        # and no `--hold` option is documented (none exists in the code).
+        self.assertNotIn("--hold", skill)
+
 
 if __name__ == "__main__":
     unittest.main()
