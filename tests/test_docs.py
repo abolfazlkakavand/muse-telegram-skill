@@ -225,6 +225,13 @@ class TestDocs(unittest.TestCase):
                        "never delete it without asking"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_transcript_notes(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("transcript.jsonl", "memory note add",
+                       "Only durable notes",
+                       "quotes are allowed only in `transcript.jsonl`"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()
