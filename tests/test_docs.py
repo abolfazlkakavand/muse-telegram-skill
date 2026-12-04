@@ -154,6 +154,12 @@ class TestDocs(unittest.TestCase):
         # and no `--hold` option is documented (none exists in the code).
         self.assertNotIn("--hold", skill)
 
+    def test_skill_documents_rotation_warning(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("should_warn", "set-rotation-prompt --state warned",
+                       "rot:change:", "rot:later:", "rot:snooze:"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()

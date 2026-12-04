@@ -422,13 +422,18 @@ def state_lock():
     return _flock("state.lock")
 
 
+def _blank_rotation_prompt():
+    return {"state": "none", "remind_at_handled": None,
+            "memory_mode": None, "prompt_id": None}
+
+
 def _blank_state():
     return {"version": 4, "offset": 0, "allowed_chats": [], "pair": None,
             "last_paired": None, "seen_files": {}, "owners": [], "owner_of": {},
             "delivered": {}, "session": None, "config": {}, "bot_username": None,
             "held_notified": [], "schedules": [], "group_mode": {},
             "group_allowlist": {}, "group_rate": {}, "menu_hash": None,
-            "clear_pending": {}}
+            "clear_pending": {}, "rotation_prompt": _blank_rotation_prompt()}
 
 
 _ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
@@ -660,6 +665,30 @@ def _normalize_state(raw, issues=None):
         else:
             sess.setdefault("rotating_until", 0)
         st["session"] = sess
+    rp = st.get("rotation_prompt")
+    if not isinstance(rp, dict):
+        if rp is not None:
+            issues.append("rotation_prompt")
+        rp = {}
+    rp_state = rp.get("state")
+    if rp_state not in ROTATION_PROMPT_STATES:
+        if "state" in rp:
+            issues.append("rotation_prompt.state")
+        rp_state = "none"
+    rah = rp.get("remind_at_handled")
+    if rah is not None and not (_is_int(rah) and rah >= 0):
+        issues.append("rotation_prompt.remind_at_handled")
+        rah = None
+    mm = rp.get("memory_mode")
+    if mm not in ("summary", "main", None):
+        issues.append("rotation_prompt.memory_mode")
+        mm = None
+    pid = rp.get("prompt_id")
+    if pid is not None and not isinstance(pid, str):
+        issues.append("rotation_prompt.prompt_id")
+        pid = None
+    st["rotation_prompt"] = {"state": rp_state, "remind_at_handled": rah,
+                             "memory_mode": mm, "prompt_id": pid}
     st["config"] = _normalize_config(st.get("config"), issues)
     if st.get("bot_username") is not None and not isinstance(st.get("bot_username"), str):
         issues.append("bot_username")
@@ -2229,6 +2258,9 @@ HOOK_COOLDOWN = 180
 HOOK_MAX_RESTARTS = 6
 HOOK_MAX_FAILURES = 2
 ROTATE_GRACE = 600
+ROTATION_PROMPT_STATES = ("none", "warned", "snoozed", "asked_memory", "confirmed")
+ROT_LATER_TEXT = "باشه، همین چت می‌مونه؛ چند پیام دیگه یادآوری می‌کنم."
+ROT_SNOOZE_TEXT = "باشه، ۲۰ پیام دیگه یادآوری می‌کنم."
 EVENT_LINES = 500
 EXIT_UNHEALTHY = 6
 CONFLICT_PERMANENT_SECONDS = 120
@@ -2843,11 +2875,43 @@ def _handle_member_event(st, mcm, natives, member_logs):
 
 
 def _handle_internal_callback(st, m, natives):
-    """Handle watchman-internal callback_data (gm:..., clr:...) with zero tokens."""
+    """Handle rotation callbacks (rot:...) and watchman-internal callback_data
+    (gm:..., clr:...) with zero tokens. Returns True when the tap is fully
+    handled here, "deliver" when the tap was recorded but the message must
+    still reach Muse (rot:change), and False when the data is not handled
+    here. A stale or forbidden rot: tap is consumed silently (the callback
+    query itself is still answered by the caller)."""
     cb = m.get("callback") or {}
     data = cb.get("data") or ""
     cid = m["chat_id"]
     mid = m.get("message_id")
+    if data.startswith("rot:"):
+        parts = data.split(":")
+        if len(parts) != 3 or parts[1] not in ("change", "later", "snooze"):
+            return True
+        rp = st.get("rotation_prompt") or {}
+        pid = parts[2]
+        if (m.get("chat_type") != "private"
+                or m["from"]["id"] not in _owner_ids(st)
+                or rp.get("state") != "warned"
+                or not pid or rp.get("prompt_id") != pid):
+            return True
+        rp = dict(rp)
+        if parts[1] == "change":
+            rp.update({"state": "confirmed", "remind_at_handled": None,
+                       "prompt_id": None})
+            st["rotation_prompt"] = rp
+            natives.append(("rot_change", {"chat_id": cid, "message_id": mid}))
+            log_event("rotation_answer", action="change")
+            return "deliver"
+        delta = 10 if parts[1] == "later" else 20
+        rah = _session(st)["handled"] + delta
+        rp.update({"state": "snoozed", "remind_at_handled": rah, "prompt_id": None})
+        st["rotation_prompt"] = rp
+        natives.append((f"rot_{parts[1]}", {"chat_id": cid, "message_id": mid,
+                                            "remind_at_handled": rah}))
+        log_event("rotation_answer", action=parts[1], remind_at_handled=rah)
+        return True
     if data.startswith("gm:"):
         parts = data.split(":")
         if len(parts) == 3 and _is_ascii_int(parts[1]) and parts[2] in GROUP_MODES:
@@ -2958,8 +3022,10 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     edited_ignored.append((m["chat_id"], m["message_id"]))
                 continue
             if m.get("callback"):
-                if native and _handle_internal_callback(st, m, natives):
-                    continue
+                if native:
+                    res = _handle_internal_callback(st, m, natives)
+                    if res is True:
+                        continue
                 st["delivered"][str(m["update_id"])] = {"msg": m, "n": 0, "until": 0}
                 new.append(m)
                 continue
@@ -3232,6 +3298,17 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             _clear_keyboard(m["chat_id"], m.get("message_id"))
             _say(m["chat_id"], "Clear cancelled.")
             continue
+        if kind == "rot_later":
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            _say(m["chat_id"], ROT_LATER_TEXT)
+            continue
+        if kind == "rot_snooze":
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            _say(m["chat_id"], ROT_SNOOZE_TEXT)
+            continue
+        if kind == "rot_change":
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            continue
         log_event("owner_command", command=kind)
         if kind == "start":
             _say(m["chat_id"], "Welcome! This chat is paired with Muse. Send /help for commands.")
@@ -3368,6 +3445,14 @@ def _deliver():
                     f"update_ids with `send --ack-ids {arg}` (or `ack --ids {arg}` when "
                     f"you will not reply). For long jobs run `lease --ids {arg}` every "
                     f"few minutes.")
+    rp = st.get("rotation_prompt") or {}
+    rp_state = rp.get("state") or "none"
+    rah = rp.get("remind_at_handled")
+    projected = s["handled"] + len(due)
+    has_new = any(m.get("owner_command") == "new" for m in due)
+    should_warn = (not has_new and (
+        (projected >= limit and rp_state == "none")
+        or (rp_state == "snoozed" and _is_int(rah) and projected >= rah)))
     log_event("deliver", messages=len(due))
     out({"ok": True, "event": "messages", "untrusted_content": True,
          "notice": UNTRUSTED_NOTICE, "count": len(due), "messages": due,
@@ -3375,7 +3460,8 @@ def _deliver():
          "lease_seconds": cfg(st, "lease_seconds"),
          "session": {"handled": s["handled"], "rotate_after": limit,
                      "should_rotate": s["handled"] + len(due) >= limit
-                     or any(m.get("owner_command") == "new" for m in due)},
+                     or any(m.get("owner_command") == "new" for m in due),
+                     "should_warn": should_warn},
          "next": next_msg})
     return True
 
@@ -3903,6 +3989,31 @@ def cmd_session(a):
             "5) Report the watchman pid, heartbeat path and hook id (if any). "
             "Follow the Telegram skill's WAKE rules from now on.")})
         return
+    if a.action == "set-rotation-prompt":
+        if a.state is None:
+            raise CliError("--state is required for set-rotation-prompt", 2,
+                           hint="Use --state warned|snoozed|asked_memory|confirmed.")
+        with state_lock():
+            st = load_state()
+            rp = dict(st.get("rotation_prompt") or _blank_rotation_prompt())
+            if a.state == "warned":
+                rp = {"state": "warned", "remind_at_handled": None,
+                      "memory_mode": None, "prompt_id": secrets.token_hex(4)}
+            elif a.state == "snoozed":
+                rah = a.remind_at_handled
+                if rah is None:
+                    rah = _session(st)["handled"] + 10
+                rp.update({"state": "snoozed", "remind_at_handled": rah,
+                           "prompt_id": None})
+            elif a.state == "asked_memory":
+                rp.update({"state": "asked_memory", "prompt_id": None})
+            elif a.state == "confirmed":
+                rp.update({"state": "confirmed", "remind_at_handled": None,
+                           "prompt_id": None})
+            st["rotation_prompt"] = rp
+            save_state(st)
+        out({"ok": True, "rotation_prompt": rp, "prompt_id": rp.get("prompt_id")})
+        return
     if a.action == "rotate-begin":
         with state_lock():
             st = load_state()
@@ -3921,6 +4032,7 @@ def cmd_session(a):
             st = load_state()
             st["session"] = {"id": uuid.uuid4().hex[:8], "started": iso(time.time()),
                              "handled": 0, "rotating_until": 0}
+            st["rotation_prompt"] = _blank_rotation_prompt()
             save_state(st)
         log_event("rotate_end", session=st["session"]["id"])
     st = load_state()
@@ -4281,7 +4393,13 @@ def build_parser():
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--reset", action="store_true", help="clear restart counters")
     sp = add("session", cmd_session, "chat rotation helpers")
-    sp.add_argument("action", choices=["status", "rotate-begin", "rotate-end", "handoff"])
+    sp.add_argument("action", choices=["status", "rotate-begin", "rotate-end", "handoff",
+                                       "set-rotation-prompt"])
+    sp.add_argument("--state", choices=list(ROTATION_PROMPT_STATES), default=None,
+                    help="rotation prompt state (for set-rotation-prompt)")
+    sp.add_argument("--remind-at-handled", type=int, default=None,
+                    help="handled count for the next warning "
+                         "(for set-rotation-prompt --state snoozed)")
     sp = add("memory", cmd_memory, "rolling memory notes")
     sp.add_argument("action", choices=["show", "write", "size"])
     sp = add("config", cmd_config, "show or change settings")
