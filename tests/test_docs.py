@@ -174,6 +174,12 @@ class TestDocs(unittest.TestCase):
                        "confirmation"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_snooze_definition(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("only postpones by 20 messages",
+                       "a snooze at 70 pushes the next warning to 90"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()
