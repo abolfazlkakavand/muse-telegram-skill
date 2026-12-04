@@ -232,6 +232,12 @@ class TestDocs(unittest.TestCase):
                        "quotes are allowed only in `transcript.jsonl`"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_note_merge_flow(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("memory note pending", "memory note mark-refreshed",
+                       "memory note replace", "refresh_watermark"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()

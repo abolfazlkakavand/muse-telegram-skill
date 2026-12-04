@@ -433,7 +433,8 @@ def _blank_state():
             "delivered": {}, "session": None, "config": {}, "bot_username": None,
             "held_notified": [], "schedules": [], "group_mode": {},
             "group_allowlist": {}, "group_rate": {}, "menu_hash": None,
-            "clear_pending": {}, "rotation_prompt": _blank_rotation_prompt()}
+            "clear_pending": {}, "rotation_prompt": _blank_rotation_prompt(),
+            "refresh_watermark": 0}
 
 
 _ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
@@ -523,6 +524,12 @@ def _normalize_state(raw, issues=None):
         st.update(raw)
     st["version"] = 4
     st.pop("done", None)                       # unused leftover of older versions
+    raw_wm = st.get("refresh_watermark")
+    if _is_int(raw_wm) and raw_wm >= 0:
+        st["refresh_watermark"] = raw_wm
+    else:
+        issues.append("refresh_watermark")
+        st["refresh_watermark"] = 0
     raw_off = st.get("offset")
     if _is_int(raw_off) and raw_off >= 0:
         st["offset"] = raw_off
@@ -4241,11 +4248,67 @@ def _memory_note_add(a):
     out({"ok": True, "id": new_id, "entries": len(kept), "dropped": dropped})
 
 
+def _memory_note_pending(a):
+    st = load_state()
+    watermark = st.get("refresh_watermark") or 0
+    entries = [e for e in _read_notes() if e["id"] > watermark]
+    out({"ok": True, "watermark": watermark, "entries": entries})
+
+
+def _memory_note_mark_refreshed(a):
+    if a.upto is None:
+        raise CliError("memory note mark-refreshed needs --upto N", 2)
+    if a.upto < 0:
+        raise CliError("--upto must be 0 or more", 2)
+    with state_lock():
+        st = load_state()
+        watermark = max(st.get("refresh_watermark") or 0, a.upto)
+        st["refresh_watermark"] = watermark
+        save_state(st)
+    log_event("memory_note_mark_refreshed", refresh_watermark=watermark)
+    out({"ok": True, "refresh_watermark": watermark})
+
+
+def _memory_note_replace(a):
+    entries = []
+    for line in sys.stdin.read().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            raise CliError("memory note replace: invalid JSON on stdin", 2,
+                           hint="One JSON object per line, each with an integer id.")
+        if not isinstance(entry, dict) or not _is_int(entry.get("id")):
+            raise CliError("memory note replace: each entry needs an integer id", 2)
+        entries.append(entry)
+    if not entries:
+        raise CliError("memory note replace needs entries on stdin", 2)
+    kept, dropped = _write_notes(entries)
+    watermark = max(e["id"] for e in kept) if kept else 0
+    with state_lock():
+        st = load_state()
+        st["refresh_watermark"] = watermark
+        save_state(st)
+    log_event("memory_note_replace", entries=len(kept), dropped=dropped,
+              refresh_watermark=watermark)
+    out({"ok": True, "entries": len(kept), "dropped": dropped,
+         "refresh_watermark": watermark})
+
+
 def _memory_note(a):
     if a.note_action == "add":
         _memory_note_add(a)
+    elif a.note_action == "pending":
+        _memory_note_pending(a)
+    elif a.note_action == "mark-refreshed":
+        _memory_note_mark_refreshed(a)
+    elif a.note_action == "replace":
+        _memory_note_replace(a)
     else:
-        raise CliError("usage: memory note add --text T --quote Q [--message-id N]", 2)
+        raise CliError(
+            "usage: memory note add|pending|mark-refreshed|replace", 2)
 
 
 def cmd_memory(a):
@@ -4620,7 +4683,8 @@ def build_parser():
                          "(for confirm-rotate)")
     sp = add("memory", cmd_memory, "rolling memory notes")
     sp.add_argument("action", choices=["show", "write", "size", "note"])
-    sp.add_argument("note_action", nargs="?", choices=["add"],
+    sp.add_argument("note_action", nargs="?",
+                    choices=["add", "pending", "mark-refreshed", "replace"],
                     help="note subcommand (for action note)")
     sp.add_argument("--text", default=None,
                     help="note text (for memory note add)")
@@ -4629,6 +4693,9 @@ def build_parser():
     sp.add_argument("--message-id", type=int, default=None,
                     help="Telegram message id of the noted message "
                          "(for memory note add)")
+    sp.add_argument("--upto", type=int, default=None,
+                    help="highest merged note id "
+                         "(for memory note mark-refreshed)")
     sp = add("config", cmd_config, "show or change settings")
     sp.add_argument("action", choices=["show", "set"])
     sp.add_argument("key", nargs="?")
