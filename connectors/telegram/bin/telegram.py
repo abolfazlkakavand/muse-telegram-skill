@@ -437,7 +437,18 @@ def _blank_state():
             "held_notified": [], "schedules": [], "group_mode": {},
             "group_allowlist": {}, "group_rate": {}, "menu_hash": None,
             "clear_pending": {}, "rotation_prompt": _blank_rotation_prompt(),
-            "refresh_watermark": 0}
+            "refresh_watermark": 0, "group_role": {}, "usage": _blank_usage()}
+
+
+def _blank_group_role():
+    return {"role": None, "control_tasks": [], "awaiting_tasks": False,
+            "awaiting_since": None}
+
+
+def _blank_usage():
+    return {"weekly_pct": None, "weekly_reset": None, "weekly_alerted": 0,
+            "token_pct": None, "tokens_left": None, "token_alerted": 0,
+            "weekly_exhausted": False}
 
 
 _ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
@@ -798,6 +809,33 @@ def _normalize_state(raw, issues=None):
     elif gr is not None:
         issues.append("group_rate")
     st["group_rate"] = group_rate
+    grole = st.get("group_role")
+    group_role = {}
+    if isinstance(grole, dict):
+        for k, v in grole.items():
+            if not (_is_ascii_int(k) and isinstance(v, dict)):
+                issues.append("group_role")
+                continue
+            role = v.get("role")
+            if role not in ("qa", "control", None):
+                issues.append("group_role.role")
+                role = None
+            tasks = v.get("control_tasks")
+            if not isinstance(tasks, list):
+                issues.append("group_role.control_tasks")
+                tasks = []
+            tasks = [t for t in tasks if isinstance(t, str)][:50]
+            awaiting = bool(v.get("awaiting_tasks") is True)
+            since = v.get("awaiting_since")
+            if since is not None and not _is_num(since):
+                issues.append("group_role.awaiting_since")
+                since = None
+            group_role[k] = {"role": role, "control_tasks": tasks,
+                             "awaiting_tasks": awaiting,
+                             "awaiting_since": float(since) if since is not None else None}
+    elif grole is not None:
+        issues.append("group_role")
+    st["group_role"] = group_role
     if st.get("menu_hash") is not None and not isinstance(st.get("menu_hash"), str):
         issues.append("menu_hash")
         st["menu_hash"] = None
@@ -2929,6 +2967,7 @@ def _handle_member_event(st, mcm, natives, member_logs):
             st.setdefault("group_mode", {})[str(cid)] = "owner"
             st.setdefault("group_allowlist", {}).pop(str(cid), None)
             st.setdefault("group_rate", {}).pop(str(cid), None)
+            st.setdefault("group_role", {})[str(cid)] = _blank_group_role()
             member_logs.append(("group_joined_by_owner", {"chat_id": cid, "by": actor_id}))
             natives.append(("group_joined_owner", {
                 "chat_id": cid, "title": title, "owner_id": actor_id,
@@ -2943,7 +2982,8 @@ def _handle_member_event(st, mcm, natives, member_logs):
         st["allowed_chats"] = [c for c in st["allowed_chats"] if c != cid]
         st["owner_of"].pop(str(cid), None)
         st["held_notified"] = [c for c in st.get("held_notified", []) if c != cid]
-        for field in ("group_mode", "group_allowlist", "group_rate", "clear_pending"):
+        for field in ("group_mode", "group_allowlist", "group_rate", "group_role",
+                      "clear_pending"):
             st.get(field, {}).pop(str(cid), None)
         st["schedules"] = [sc for sc in st.get("schedules", []) if sc.get("chat_id") != cid]
         for k in [k for k, d in st["delivered"].items()
@@ -3010,6 +3050,28 @@ def _handle_internal_callback(st, m, natives):
         natives.append(("mem_choice", {"chat_id": cid, "message_id": mid}))
         log_event("rotation_answer", action="memory_choice", memory_mode=mode)
         return "deliver"
+    if data.startswith("gr:"):
+        parts = data.split(":")
+        if len(parts) != 3 or not _is_ascii_int(parts[1]) or parts[2] not in ("qa", "control"):
+            return True
+        target_cid = int(parts[1])
+        choice = parts[2]
+        entry = (st.get("group_role") or {}).get(str(target_cid))
+        if (m.get("chat_type") != "private"
+                or m["from"]["id"] not in _owner_ids(st)
+                or target_cid not in st["allowed_chats"]
+                or not isinstance(entry, dict) or entry.get("role") is not None):
+            return True
+        entry = dict(entry)
+        entry["role"] = choice
+        if choice == "control":
+            entry["awaiting_tasks"] = True
+            entry["awaiting_since"] = time.time()
+        st.setdefault("group_role", {})[str(target_cid)] = entry
+        natives.append((f"group_role_{choice}", {
+            "chat_id": cid, "message_id": mid, "target_chat_id": target_cid}))
+        log_event("group_role_set", chat_id=target_cid, role=choice)
+        return True
     if data.startswith("gm:"):
         parts = data.split(":")
         if len(parts) == 3 and _is_ascii_int(parts[1]) and parts[2] in GROUP_MODES:
@@ -3045,6 +3107,33 @@ def _handle_internal_callback(st, m, natives):
             return True
         return True
     return False
+
+
+_CONTROL_TASK_ACCEPT = ("گزارش", "خلاصه", "سؤال", "سوال", "تکراری", "یادآوری",
+                        "یادآور", "report", "summary", "repeated", "reminder")
+_CONTROL_TASK_REJECT = ("حذف", "پاک", "بن", "بلاک", "مسدود", "اخراج", "بیرون",
+                        "تنظیمات", "دستور", "delete", "ban", "kick", "block",
+                        "settings", "restrict")
+
+
+def _classify_control_task(line):
+    """Classify one owner-written control-task line.
+
+    Only periodic group report/summary, answering repeated questions from a
+    registered list, and reminders are acceptable. Anything else — deleting
+    messages, banning, changing group settings, running instructions from
+    message text — is rejected. Unknown lines are rejected too (safe default).
+    Returns True when the line is an acceptable control task."""
+    text = (line or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if any(w in text for w in _CONTROL_TASK_REJECT[:8]):
+        return False
+    if any(w in low for w in _CONTROL_TASK_REJECT[8:]):
+        return False
+    return (any(w in text for w in _CONTROL_TASK_ACCEPT[:7])
+            or any(w in low for w in _CONTROL_TASK_ACCEPT[7:]))
 
 
 def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True,
@@ -3173,6 +3262,33 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                            "prompt_id": None})
                 st["rotation_prompt"] = rp
                 log_event("rotation_answer", action="new")
+            # Control-task registration: the owner picked "group control" for
+            # a group and now writes the tasks in text. Only the acceptable
+            # task types are registered; anything else is rejected and the
+            # owner is told. The message is consumed, never delivered.
+            if (native and m["from_owner"] and m["chat_type"] == "private"
+                    and not cmd_name and m.get("text")):
+                awaiting = [(k, v) for k, v in (st.get("group_role") or {}).items()
+                            if isinstance(v, dict) and v.get("awaiting_tasks")
+                            and v.get("role") == "control"]
+                if awaiting:
+                    awaiting.sort(key=lambda kv: kv[1].get("awaiting_since") or 0)
+                    tcid, entry = awaiting[-1]
+                    lines = [ln.strip() for ln in m["text"].splitlines()
+                             if ln.strip()][:20]
+                    accepted = [ln for ln in lines if _classify_control_task(ln)]
+                    rejected = [ln for ln in lines if ln not in accepted]
+                    entry = dict(entry)
+                    entry["control_tasks"] = (entry.get("control_tasks") or []) + accepted
+                    entry["awaiting_tasks"] = False
+                    entry["awaiting_since"] = None
+                    st.setdefault("group_role", {})[tcid] = entry
+                    natives.append(("group_tasks_registered", {
+                        "chat_id": m["chat_id"], "target_chat_id": int(tcid),
+                        "accepted": accepted, "rejected": rejected}))
+                    log_event("group_control_tasks", chat_id=int(tcid),
+                              accepted=len(accepted), rejected=len(rejected))
+                    continue
             if m["chat_type"] in _GROUP_TYPES and not m["from_owner"]:
                 ok_rate, should_warn = _check_group_rate(st, m["chat_id"], m["from"]["id"], now)
                 if not ok_rate:
@@ -3340,15 +3456,55 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
                 admin_note = ("Make me a group admin (or disable privacy in @BotFather) "
                               "so /muse works mid-message too; otherwise only /muse at "
                               "the start of a message reaches me.")
+            # Phase 4 item 19: on owner-add, FIRST ask what Muse's job is in
+            # the group (role choice). The who-to-answer question (gm:) is
+            # sent only after the owner picks "answering questions".
             txt = (f"Added to group {m['title']} ({cid}). {admin_note}\n"
-                   "Who should I answer when they include /muse?")
+                   "وظیفه Muse در این گروه چیه؟")
             markup = {"inline_keyboard": [
-                [{"text": "Only me (owner)", "callback_data": f"gm:{cid}:owner"}],
-                [{"text": "Everyone", "callback_data": f"gm:{cid}:everyone"}],
-                [{"text": "Allowlist only", "callback_data": f"gm:{cid}:allowlist"}],
+                [{"text": "جواب دادن به سؤال‌ها", "callback_data": f"gr:{cid}:qa"}],
+                [{"text": "کنترل گروه", "callback_data": f"gr:{cid}:control"}],
             ]}
             for oc in _owner_notify_chats(load_state()):
                 _say(oc, txt, reply_markup=markup)
+            continue
+        if kind in ("group_role_qa", "group_role_control"):
+            target_cid = m.get("target_chat_id")
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            if kind == "group_role_qa":
+                # The owner picked answering questions: now ask who to answer.
+                txt = (f"Who should I answer in group {target_cid} "
+                       "when they include /muse?")
+                markup = {"inline_keyboard": [
+                    [{"text": "Only me (owner)", "callback_data": f"gm:{target_cid}:owner"}],
+                    [{"text": "Everyone", "callback_data": f"gm:{target_cid}:everyone"}],
+                    [{"text": "Allowlist only", "callback_data": f"gm:{target_cid}:allowlist"}],
+                ]}
+            else:
+                txt = (f"در یک پیام بنویسید Muse برای کنترل گروه {target_cid} "
+                       "دقیقاً چه کارهایی انجام دهد (هر کار در یک خط).\n"
+                       "کارهای قابل قبول: گزارش یا خلاصه دوره‌ای گروه، "
+                       "جواب دادن به سؤال‌های تکراری از روی فهرست ثبت‌شده، "
+                       "یادآوری.\n"
+                       "کارهایی مثل حذف پیام، بن کردن، تغییر تنظیمات گروه یا "
+                       "اجرای دستور از متن پیام انجام نمی‌شود.")
+                markup = None
+            _say(m["chat_id"], txt, reply_markup=markup)
+            continue
+        if kind == "group_tasks_registered":
+            target_cid = m.get("target_chat_id")
+            lines = [f"وظایف کنترل گروه {target_cid} ثبت شد:"]
+            for task in m.get("accepted") or []:
+                lines.append(f"• {task}")
+            if m.get("rejected"):
+                lines.append("این موارد قابل انجام نیست و ثبت نشد:")
+                for task in m["rejected"]:
+                    lines.append(f"• {task}")
+            if not m.get("accepted"):
+                lines.append("هیچ کار قابل قبولی ثبت نشد. فقط گزارش یا خلاصه "
+                             "دوره‌ای گروه، جواب دادن به سؤال‌های تکراری از روی "
+                             "فهرست ثبت‌شده و یادآوری قابل انجام است.")
+            _say(m["chat_id"], "\n".join(lines))
             continue
         if kind == "group_leave_unauth":
             try:

@@ -45,6 +45,22 @@ def gm_callback(uid, priv_chat, target_group, mode, message_id=105):
     }
 
 
+def gr_callback(uid, priv_chat, target_group, choice, message_id=105):
+    return {
+        "update_id": uid,
+        "callback_query": {
+            "id": f"gr-{uid}",
+            "from": {"id": priv_chat, "first_name": "Owner"},
+            "message": {
+                "message_id": message_id,
+                "chat": {"id": priv_chat, "type": "private"},
+                "date": 1700000000,
+            },
+            "data": f"gr:{target_group}:{choice}",
+        },
+    }
+
+
 class TestGroupControl(W):                                 # Feature 7
     def test_owner_adds_bot_auto_pairs_checks_admin_asks_mode_and_promotion_does_not_repeat(self):
         self.pair(chat=42, uid=1)
@@ -56,14 +72,14 @@ class TestGroupControl(W):                                 # Feature 7
         self.assertIn(-100500, st["allowed_chats"])
         self.assertEqual(st["owner_of"]["-100500"], 42)
         self.assertEqual(st["group_mode"]["-100500"], "owner")
-        # Owner notified privately with 3-button question + admin hint
+        # Owner notified privately with 2-button role question + admin hint (Phase 4 item 19)
         self.assertEqual(len(self.fake.sent), s0 + 1)
         prompt = self.fake.sent[-1]
         self.assertEqual(prompt["chat_id"], 42)
         self.assertIn("admin", prompt["text"].lower())
         kb = prompt["reply_markup"]["inline_keyboard"]
         self.assertEqual([row[0]["callback_data"] for row in kb], [
-            "gm:-100500:owner", "gm:-100500:everyone", "gm:-100500:allowlist"])
+            "gr:-100500:qa", "gr:-100500:control"])
 
         # Promoting bot from member -> administrator must NOT re-send the join prompt
         s1 = len(self.fake.sent)
@@ -71,8 +87,17 @@ class TestGroupControl(W):                                 # Feature 7
         self.watch()
         self.assertEqual(len(self.fake.sent), s1)
 
+        # Choosing "answer questions" asks who gets answers (3-button gm: question)
+        self.fake.updates.append(gr_callback(12, 42, -100500, "qa", message_id=prompt["chat_id"]))
+        self.assertEqual(self.watch()[1]["event"], "idle")
+        self.assertEqual(len(self.fake.sent), s1 + 1)
+        mode_prompt = self.fake.sent[-1]
+        kb = mode_prompt["reply_markup"]["inline_keyboard"]
+        self.assertEqual([row[0]["callback_data"] for row in kb], [
+            "gm:-100500:owner", "gm:-100500:everyone", "gm:-100500:allowlist"])
+
         # Clicking inline button sets mode to allowlist with zero Muse wake and clears keyboard
-        self.fake.updates.append(gm_callback(12, 42, -100500, "allowlist", message_id=prompt["chat_id"]))
+        self.fake.updates.append(gm_callback(13, 42, -100500, "allowlist", message_id=mode_prompt["chat_id"]))
         self.assertEqual(self.watch()[1]["event"], "idle")
         self.assertEqual(tg.load_state()["group_mode"]["-100500"], "allowlist")
 
