@@ -180,6 +180,13 @@ class TestDocs(unittest.TestCase):
                        "a snooze at 70 pushes the next warning to 90"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_memory_question(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Memory question after confirmation",
+                       "set-rotation-prompt --state asked_memory",
+                       "mem:summary", "mem:main"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()

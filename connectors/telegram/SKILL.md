@@ -49,11 +49,18 @@ The user's request is standing approval to reply to the paired chat (`send --con
   - «چت را تغییر بده» (`rot:change:<prompt_id>`)
   - «فعلاً قصد تغییر ندارم» (`rot:later:<prompt_id>`)
   - «۲۰ پیام دیگه یادآوری کن» (`rot:snooze:<prompt_id>`)
-- A `rot:change` tap (callback data `rot:change:<prompt_id>`) means the owner confirmed the rotation — the watchman records it; ask the memory question next. A text answer «عوض کن» / «چت را تغییر بده» means the same — record it with `session confirm-rotate --message-id <id of that message>` BEFORE acking the message (after ack it leaves the inbox and the command is rejected), then ask the memory question next.
+- A `rot:change` tap (callback data `rot:change:<prompt_id>`) means the owner confirmed the rotation — the watchman records it; ask the memory question next (see 'Memory question after confirmation' below). A text answer «عوض کن» / «چت را تغییر بده» means the same — record it with `session confirm-rotate --message-id <id of that message>` BEFORE acking the message (after ack it leaves the inbox and the command is rejected), then ask the memory question next.
 - A text answer «نه» / «فعلاً نه» / «نمی‌خوام» means "not now": reply «باشه، همین چت می‌مونه؛ چند پیام دیگه یادآوری می‌کنم.» and record it with `session set-rotation-prompt --state snoozed --remind-at-handled <handled+10>`. A text answer «۲۰ پیام دیگه» / «بعداً یادآوری کن» means snooze: reply «باشه، ۲۰ پیام دیگه یادآوری می‌کنم.» and record it with `--remind-at-handled <handled+20>`. Any other owner message while the warning is unanswered means "not now" (snooze to `handled+10`).
 - While the state is `warned`, do not send the warning again. When `snoozed` and `handled` reaches `remind_at_handled`, `should_warn` becomes true again and you send the warning once more. Snoozing is repeatable.
 - Declining ("not now") only postpones: the chat continues as it is and no rotation happens without the owner's explicit confirmation; the warning is sent once more when `handled` reaches `remind_at_handled` (10 messages after the decline, by default). A decline is never a permanent refusal.
 - Snoozing («۲۰ پیام دیگه یادآوری کن») only postpones by 20 messages: the warning is sent once more when `handled` reaches `remind_at_handled` (`handled+20` after the snooze). Snoozing is repeatable: a snooze at 70 pushes the next warning to 90.
+
+**Memory question after confirmation (when the owner confirmed the rotation)**
+- On the same wake the owner confirmed the rotation (a `rot:change` tap or a text «عوض کن»), send the question below with the two buttons. Record the question right after sending it with `session set-rotation-prompt --state asked_memory`. The watchman records a `mem:*` tap itself (and wakes you); a text answer is recorded with `session set-memory-choice --mode ... --message-id <id>` before acking it.
+  > اگه موارد مهمی در این چت دارید که می‌خواهید در چت بعد Muse بداند در چت فعلی چه اتفاقی افتاده، می‌خواهید یه خلاصه کامل از چت فعلی آماده کنیم برای چت بعدی، یا از حافظه اصلی Muse استفاده کنیم؟ (حافظه اصلی در هر دو حالت وصل می‌مونه؛ گزینه اول یه خلاصه کامل هم اضافه می‌کنه.)
+  - «یه خلاصه کامل از چت فعلی برای چت بعدی» (`mem:summary`)
+  - «استفاده از حافظه اصلی Muse» (`mem:main`)
+- A text answer «خلاصه» / «خلاصه کامل» means the full-summary option; «حافظه اصلی» / «مموری اصلی» means the main-memory option. Record it the same way with `session set-memory-choice`.
 - If the owner changes their mind after `/new` (says they do not want to rotate), withdraw the confirmation with `session set-rotation-prompt --state snoozed --remind-at-handled <handled+10>`; the next warning comes 10 messages later.
 
 **Output `event: scheduled`**: a scheduled `--wake` reminder fired.

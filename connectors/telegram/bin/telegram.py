@@ -2875,12 +2875,12 @@ def _handle_member_event(st, mcm, natives, member_logs):
 
 
 def _handle_internal_callback(st, m, natives):
-    """Handle rotation callbacks (rot:...) and watchman-internal callback_data
-    (gm:..., clr:...) with zero tokens. Returns True when the tap is fully
-    handled here, "deliver" when the tap was recorded but the message must
-    still reach Muse (rot:change), and False when the data is not handled
-    here. A stale or forbidden rot: tap is consumed silently (the callback
-    query itself is still answered by the caller)."""
+    """Handle rotation callbacks (rot:..., mem:...) and watchman-internal
+    callback_data (gm:..., clr:...) with zero tokens. Returns True when the
+    tap is fully handled here, "deliver" when the tap was recorded but the
+    message must still reach Muse (rot:change, mem:*), and False when the
+    data is not handled here. A stale or forbidden rot:/mem: tap is consumed
+    silently (the callback query itself is still answered by the caller)."""
     cb = m.get("callback") or {}
     data = cb.get("data") or ""
     cid = m["chat_id"]
@@ -2912,6 +2912,22 @@ def _handle_internal_callback(st, m, natives):
                                             "remind_at_handled": rah}))
         log_event("rotation_answer", action=parts[1], remind_at_handled=rah)
         return True
+    if data.startswith("mem:"):
+        mode = data[4:]
+        if mode not in ("summary", "main"):
+            return True
+        rp = st.get("rotation_prompt") or {}
+        if (m.get("chat_type") != "private"
+                or m["from"]["id"] not in _owner_ids(st)
+                or rp.get("state") != "asked_memory"):
+            return True
+        rp = dict(rp)
+        rp.update({"state": "confirmed", "memory_mode": mode,
+                   "remind_at_handled": None, "prompt_id": None})
+        st["rotation_prompt"] = rp
+        natives.append(("mem_choice", {"chat_id": cid, "message_id": mid}))
+        log_event("rotation_answer", action="memory_choice", memory_mode=mode)
+        return "deliver"
     if data.startswith("gm:"):
         parts = data.split(":")
         if len(parts) == 3 and _is_ascii_int(parts[1]) and parts[2] in GROUP_MODES:
@@ -3312,6 +3328,9 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             _say(m["chat_id"], ROT_SNOOZE_TEXT)
             continue
         if kind == "rot_change":
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            continue
+        if kind == "mem_choice":
             _clear_keyboard(m["chat_id"], m.get("message_id"))
             continue
         log_event("owner_command", command=kind)
