@@ -4708,7 +4708,13 @@ def _usage_record(a):
                         alerts.append(f"weekly_{weekly_t}")
                     usage["weekly_alerted"] = weekly_t
                 if token_t is not None:
-                    alerts.append(f"token_{token_t}")
+                    # Tokens hit 100% after the weekly quota already did:
+                    # the free weekly quota is gone too, so this is the
+                    # combined exhaustion, not a token-only one.
+                    if token_t == 100 and usage.get("weekly_exhausted"):
+                        alerts.append("both_exhausted")
+                    else:
+                        alerts.append(f"token_{token_t}")
                     usage["token_alerted"] = token_t
         usage["weekly_pct"] = a.weekly_pct
         usage["weekly_reset"] = a.weekly_reset.strip()

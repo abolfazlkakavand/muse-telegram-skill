@@ -106,6 +106,14 @@ class TestUsageRecord(Base):
         self.assertEqual(res["alerts"], ["both_exhausted"])
         self.assertTrue(self._usage()["weekly_exhausted"])
 
+    def test_weekly_100_then_token_100_is_both_exhausted(self):
+        res = self._record(100, R1, 50, "18B tokens left")
+        self.assertEqual(res["alerts"], ["weekly_100"])
+        self.assertTrue(self._usage()["weekly_exhausted"])
+        res = self._record(100, R1, 100, "0B tokens left")
+        self.assertEqual(res["alerts"], ["both_exhausted"])
+        self.assertEqual(self._usage()["token_alerted"], 100)
+
     def test_reset_detection(self):
         self.assertEqual(self._record(80, R1, 0, "18B")["alerts"],
                          ["weekly_80"])
