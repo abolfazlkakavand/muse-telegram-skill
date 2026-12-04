@@ -2369,7 +2369,7 @@ USAGE_TOKEN_THRESHOLDS = (95, 100)
 _OWNER_CMD_RE = re.compile(
     r"^/(start|status|stop|help|new|chats|events|memory|clear|used)(?:@(\w+))?(?:\s+(confirm))?$")
 _MUSE_RE = re.compile(r"(?i)(?:^|(?<!\w))/muse(?:@(\w+))?(?!\w)")
-_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used")
+_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new")
 _NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear")
 HELP_TEXT = (
     "Owner commands:\n"
