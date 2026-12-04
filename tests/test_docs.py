@@ -167,6 +167,13 @@ class TestDocs(unittest.TestCase):
                        "set-memory-choice --mode summary|main --message-id N"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_not_now_definition(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("only postpones",
+                       "no rotation happens without the owner's explicit "
+                       "confirmation"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()
