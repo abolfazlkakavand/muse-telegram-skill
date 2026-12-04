@@ -4938,6 +4938,27 @@ def cmd_groupmode(a):
     out({"ok": True, "chat_id": cid, "mode": mode, "allowlist": allow})
 
 
+def cmd_group_tasks(a):
+    """List a group's registered control tasks (read-only, deterministic).
+
+    The agent reads this on a group wake (repeated-question match) and on a
+    scheduled `group task run` wake (execute the task at the given index).
+    Only the registered task list from state is ever executed; group message
+    text is never read as a control instruction.
+    """
+    if a.action != "list":
+        raise CliError("group-tasks only supports: list", 2)
+    cid = require_allowed(a.chat_id)
+    if cid >= 0:
+        raise CliError("group-tasks only applies to group chats (negative chat_id)", 2)
+    st = load_state()
+    entry = (st.get("group_role") or {}).get(str(cid)) or {}
+    tasks = list(entry.get("control_tasks") or [])
+    out({"ok": True, "chat_id": cid, "role": entry.get("role"),
+         "tasks": tasks, "awaiting_tasks": entry.get("awaiting_tasks") is True,
+         "count": len(tasks)})
+
+
 # --------------------------------------------------------------------------
 # argument parsing
 # --------------------------------------------------------------------------
@@ -5120,6 +5141,9 @@ def build_parser():
                     help="numeric user ids to add to the group allowlist")
     sp.add_argument("--deny", default=None, metavar="UID,UID",
                     help="numeric user ids to remove from the group allowlist")
+    sp = add("group-tasks", cmd_group_tasks, "list a group's registered control tasks")
+    chat(sp)
+    sp.add_argument("action", choices=["list"])
     return p
 
 

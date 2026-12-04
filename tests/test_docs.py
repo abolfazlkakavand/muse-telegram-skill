@@ -277,6 +277,14 @@ class TestDocs(unittest.TestCase):
                        "هم توکن‌هات و هم سهمیهٔ هفتگیٔ رایگانت تموم شده"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_group_task_execution(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("group-tasks list --chat-id",
+                       "group task run",
+                       "never copy the task text into it",
+                       "execution reads only the registered task list"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()
