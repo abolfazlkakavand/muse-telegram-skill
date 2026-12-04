@@ -3304,7 +3304,10 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
             # Control-task registration: the owner picked "group control" for
             # a group and now writes the tasks in text. Only the acceptable
             # task types are registered; anything else is rejected and the
-            # owner is told. The message is consumed, never delivered.
+            # owner is told. The message is then delivered to Muse with
+            # owner_command "group_tasks" (carrying the group id and the
+            # accepted/rejected tasks) so the agent wakes and sets up
+            # execution in the same turn; the native confirmation stays.
             if (native and m["from_owner"] and m["chat_type"] == "private"
                     and not cmd_name and m.get("text")):
                 awaiting = [(k, v) for k, v in (st.get("group_role") or {}).items()
@@ -3327,7 +3330,12 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                         "accepted": accepted, "rejected": rejected}))
                     log_event("group_control_tasks", chat_id=int(tcid),
                               accepted=len(accepted), rejected=len(rejected))
-                    continue
+                    m["owner_command"] = "group_tasks"
+                    m["group_tasks"] = {"target_chat_id": int(tcid),
+                                        "accepted": accepted,
+                                        "rejected": rejected}
+                    # Fall through to normal delivery: the agent wakes on
+                    # this message and sets up execution in the same turn.
             if m["chat_type"] in _GROUP_TYPES and not m["from_owner"]:
                 ok_rate, should_warn = _check_group_rate(st, m["chat_id"], m["from"]["id"], now)
                 if not ok_rate:

@@ -282,7 +282,8 @@ class TestDocs(unittest.TestCase):
         for needle in ("group-tasks list --chat-id",
                        "group task run",
                        "never copy the task text into it",
-                       "execution reads only the registered task list"):
+                       "execution reads only the registered task list",
+                       "owner_command: group_tasks"):
             self.assertIn(needle, skill, needle)
 
 

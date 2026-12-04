@@ -94,7 +94,7 @@ class TestGroupRole(W):
         self.fake.updates.append(msg(
             20, 42, "گزارش روزانه گروه\nحذف پیام‌های تبلیغاتی\nیادآوری جلسه هفتگی"))
         code, res, _ = self.watch()
-        self.assertEqual(res["event"], "idle")
+        self.assertEqual(res["event"], "messages")
         st = tg.load_state()
         entry = st["group_role"]["-100500"]
         self.assertEqual(entry["control_tasks"], ["گزارش روزانه گروه", "یادآوری جلسه هفتگی"])
@@ -102,8 +102,15 @@ class TestGroupRole(W):
         confirm = self.fake.sent[-1]
         self.assertIn("گزارش روزانه گروه", confirm["text"])
         self.assertIn("حذف پیام‌های تبلیغاتی", confirm["text"])
-        # The task message itself is consumed, never delivered to Muse.
-        self.assertNotIn("20", st["delivered"])
+        # The task message itself wakes Muse: delivered with the
+        # group_tasks flag so the agent sets up execution in the same turn.
+        self.assertEqual(res["messages"][0].get("owner_command"), "group_tasks")
+        dm = st["delivered"]["20"]["msg"]
+        self.assertEqual(dm.get("owner_command"), "group_tasks")
+        self.assertEqual(dm.get("group_tasks"), {
+            "target_chat_id": -100500,
+            "accepted": ["گزارش روزانه گروه", "یادآوری جلسه هفتگی"],
+            "rejected": ["حذف پیام‌های تبلیغاتی"]})
 
     def test_control_task_classifier(self):
         self.assertTrue(tg._classify_control_task("گزارش روزانه گروه"))

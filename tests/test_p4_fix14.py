@@ -29,7 +29,9 @@ class TestGroupTasksList(W):
         self.assertEqual(self.watch()[1]["event"], "idle")
         self.fake.updates.append(msg(20, 42, text))
         code, res, _ = self.watch()
-        self.assertEqual(res["event"], "idle")
+        # Registration wakes Muse with the group_tasks flag (issue-14 fix).
+        self.assertEqual(res["event"], "messages")
+        self.assertEqual(res["messages"][0].get("owner_command"), "group_tasks")
         return tg.load_state()
 
     def _list(self, chat_id):
