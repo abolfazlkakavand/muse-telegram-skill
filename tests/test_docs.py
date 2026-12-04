@@ -194,6 +194,15 @@ class TestDocs(unittest.TestCase):
                        "the default is the main-memory option"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_parallel_watch_and_send(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Start a NEW `watch` in the background and send your "
+                       "reply in parallel",
+                       "unless hot mode is active",
+                       "never both at once",
+                       "end the turn immediately, with no extra text"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_immediate_memory_write(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("After every reply, check whether this exchange had a "
