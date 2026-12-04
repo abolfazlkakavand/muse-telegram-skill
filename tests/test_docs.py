@@ -219,6 +219,12 @@ class TestDocs(unittest.TestCase):
                        "never on every wake"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_memory_survives_reinstall(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("set `memory.md` aside",
+                       "never delete it without asking"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()
