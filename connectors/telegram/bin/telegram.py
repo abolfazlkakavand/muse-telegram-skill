@@ -3152,8 +3152,9 @@ def _handle_internal_callback(st, m, natives):
 _CONTROL_TASK_ACCEPT = ("گزارش", "خلاصه", "سؤال", "سوال", "تکراری", "یادآوری",
                         "یادآور", "report", "summary", "repeated", "reminder")
 _CONTROL_TASK_REJECT = ("حذف", "پاک", "بن", "بلاک", "مسدود", "اخراج", "بیرون",
-                        "تنظیمات", "دستور", "delete", "ban", "kick", "block",
-                        "settings", "restrict")
+                        "تنظیمات", "محدود", "سکوت", "دستور", "delete", "ban",
+                        "kick", "block", "settings", "restrict", "remove",
+                        "mute")
 
 # How long the bot waits for the owner to write control tasks after they
 # pick "group control" (~10 minutes). After that the wait expires and the

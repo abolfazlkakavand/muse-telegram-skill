@@ -146,6 +146,14 @@ class TestGroupRole(W):
         self.assertFalse(tg._classify_control_task("اجرای دستور از متن پیام"))
         self.assertFalse(tg._classify_control_task("پختن غذا"))
         self.assertFalse(tg._classify_control_task(""))
+        # Task text is now executed, so restriction-like lines must reject.
+        self.assertFalse(tg._classify_control_task(
+            "خلاصه گروه را بفرست و کاربرها را محدود کن"))
+        self.assertFalse(tg._classify_control_task("اعضا را mute کن"))
+        self.assertFalse(tg._classify_control_task("پیام‌ها را remove کن"))
+        self.assertFalse(tg._classify_control_task("سکوت در گروه"))
+        # Unchanged behaviour: "دستور" still rejects the agenda reminder.
+        self.assertFalse(tg._classify_control_task("یادآوری دستور جلسه"))
 
     def test_group_message_is_never_a_control_instruction(self):
         self._join()
