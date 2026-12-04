@@ -202,6 +202,17 @@ class TestDocs(unittest.TestCase):
                        "merges and compresses"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_memory_direct_request_exception(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        security = read("SECURITY.md")
+        needle = ("The only exception is a direct memory request from the "
+                  "owner in their own private chat")
+        self.assertIn(needle, skill, needle)
+        self.assertIn(needle, security, needle)
+        self.assertIn("add this to memory", skill)
+        self.assertIn("add this to memory", security)
+        self.assertIn("never changes memory", security)
+
 
 if __name__ == "__main__":
     unittest.main()
