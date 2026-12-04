@@ -120,6 +120,8 @@ class TestMigrationAndHook(W):
         self.assertFalse(os.path.exists(path))
 
     def test_rotate_begin_reports_watchman_state(self):
+        # Phase 4 item 2: rotate-begin needs the owner's confirmation first.
+        self.run_cli("session", "set-rotation-prompt", "--state", "confirmed")
         _, res, _ = self.run_cli("session", "rotate-begin")
         self.assertFalse(res["watchman_still_running"])
 

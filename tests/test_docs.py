@@ -160,6 +160,13 @@ class TestDocs(unittest.TestCase):
                        "rot:change:", "rot:later:", "rot:snooze:"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_rotation_guard(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("ROTATE only after the owner confirmed",
+                       "confirm-rotate --message-id",
+                       "set-memory-choice --mode summary|main --message-id N"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()

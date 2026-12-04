@@ -3068,6 +3068,11 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                 continue
             if cmd_name == "new":
                 m["owner_command"] = "new"
+                rp = dict(st.get("rotation_prompt") or _blank_rotation_prompt())
+                rp.update({"state": "confirmed", "remind_at_handled": None,
+                           "prompt_id": None})
+                st["rotation_prompt"] = rp
+                log_event("rotation_answer", action="new")
             if m["chat_type"] in _GROUP_TYPES and not m["from_owner"]:
                 ok_rate, should_warn = _check_group_rate(st, m["chat_id"], m["from"]["id"], now)
                 if not ok_rate:
@@ -3453,14 +3458,19 @@ def _deliver():
     should_warn = (not has_new and (
         (projected >= limit and rp_state == "none")
         or (rp_state == "snoozed" and _is_int(rah) and projected >= rah)))
+    should_rotate = projected >= limit or has_new
+    if should_rotate and rp_state != "confirmed":
+        next_msg += (" Rotation is not confirmed yet: send the rotation warning "
+                     "(or make sure it was sent) and wait for the owner's answer; "
+                     "do not rotate on your own. `session rotate-begin` fails "
+                     "(code 3) until the owner confirms.")
     log_event("deliver", messages=len(due))
     out({"ok": True, "event": "messages", "untrusted_content": True,
          "notice": UNTRUSTED_NOTICE, "count": len(due), "messages": due,
          "ack_ids": ids, "ack_upto": max(ids),
          "lease_seconds": cfg(st, "lease_seconds"),
          "session": {"handled": s["handled"], "rotate_after": limit,
-                     "should_rotate": s["handled"] + len(due) >= limit
-                     or any(m.get("owner_command") == "new" for m in due),
+                     "should_rotate": should_rotate,
                      "should_warn": should_warn},
          "next": next_msg})
     return True
@@ -3976,6 +3986,23 @@ def cmd_hook_check(a):
     out(decide_hook(time.time(), a.dry_run, a.reset))
 
 
+def _find_inbox_message(st, message_id):
+    """Find an inbox message by update id or Telegram message id.
+
+    The delivered dict is keyed by update id; --message-id accepts either
+    the update id (what ack_ids prints) or the Telegram message id.
+    Returns the message dict, or None when it is no longer in the inbox
+    (for example because it was already acked)."""
+    d = (st.get("delivered") or {}).get(str(message_id))
+    if d is not None:
+        return d.get("msg") or {}
+    for dd in (st.get("delivered") or {}).values():
+        m = dd.get("msg") or {}
+        if m.get("message_id") == message_id:
+            return m
+    return None
+
+
 def cmd_session(a):
     if a.action == "handoff":
         cli = os.path.abspath(__file__)
@@ -4014,9 +4041,67 @@ def cmd_session(a):
             save_state(st)
         out({"ok": True, "rotation_prompt": rp, "prompt_id": rp.get("prompt_id")})
         return
+    if a.action == "confirm-rotate":
+        if a.message_id is None:
+            raise CliError("--message-id is required for confirm-rotate", 2,
+                           hint="Pass the update id (or Telegram message id) of "
+                                "the owner's confirming message.")
+        with state_lock():
+            st = load_state()
+            m = _find_inbox_message(st, a.message_id)
+            if m is None:
+                raise CliError(f"message {a.message_id} is not in the inbox", 3,
+                               hint="The message was already acked, or the id is "
+                                    "wrong. Run confirm-rotate before acking the "
+                                    "confirming message.")
+            if not m.get("from_owner") or m.get("chat_type") != "private":
+                raise CliError("only the owner's own message in a private chat "
+                               "can confirm rotation", 3)
+            rp = dict(st.get("rotation_prompt") or _blank_rotation_prompt())
+            rp.update({"state": "confirmed", "remind_at_handled": None,
+                       "prompt_id": None})
+            if a.memory_mode is not None:
+                rp["memory_mode"] = a.memory_mode
+            st["rotation_prompt"] = rp
+            save_state(st)
+        out({"ok": True, "rotation_prompt": rp})
+        return
+    if a.action == "set-memory-choice":
+        if a.mode is None or a.message_id is None:
+            raise CliError("--mode and --message-id are required for "
+                           "set-memory-choice", 2,
+                           hint="Use --mode summary|main and the update id (or "
+                                "Telegram message id) of the owner's answering "
+                                "message.")
+        with state_lock():
+            st = load_state()
+            m = _find_inbox_message(st, a.message_id)
+            if m is None:
+                raise CliError(f"message {a.message_id} is not in the inbox", 3,
+                               hint="The message was already acked, or the id is "
+                                    "wrong. Run set-memory-choice before acking "
+                                    "the answering message.")
+            if not m.get("from_owner") or m.get("chat_type") != "private":
+                raise CliError("only the owner's own message in a private chat "
+                               "can answer the memory question", 3)
+            rp = dict(st.get("rotation_prompt") or _blank_rotation_prompt())
+            rp.update({"state": "confirmed", "memory_mode": a.mode,
+                       "remind_at_handled": None, "prompt_id": None})
+            st["rotation_prompt"] = rp
+            save_state(st)
+        out({"ok": True, "rotation_prompt": rp})
+        return
     if a.action == "rotate-begin":
         with state_lock():
             st = load_state()
+            rp = st.get("rotation_prompt") or {}
+            if rp.get("state") != "confirmed":
+                raise CliError("rotation is not confirmed yet", 3,
+                               hint="Send the rotation warning and wait for the "
+                                    "owner's answer; confirm with `session "
+                                    "confirm-rotate --message-id <id>` or "
+                                    "`session set-rotation-prompt --state confirmed` "
+                                    "(tests only).")
             _session(st)["rotating_until"] = time.time() + ROTATE_GRACE
             save_state(st)
         killed = _kill_watch(_watch_pid())
@@ -4394,12 +4479,21 @@ def build_parser():
     sp.add_argument("--reset", action="store_true", help="clear restart counters")
     sp = add("session", cmd_session, "chat rotation helpers")
     sp.add_argument("action", choices=["status", "rotate-begin", "rotate-end", "handoff",
-                                       "set-rotation-prompt"])
+                                       "set-rotation-prompt", "set-memory-choice",
+                                       "confirm-rotate"])
     sp.add_argument("--state", choices=list(ROTATION_PROMPT_STATES), default=None,
                     help="rotation prompt state (for set-rotation-prompt)")
     sp.add_argument("--remind-at-handled", type=int, default=None,
                     help="handled count for the next warning "
                          "(for set-rotation-prompt --state snoozed)")
+    sp.add_argument("--mode", choices=["summary", "main"], default=None,
+                    help="memory choice (for set-memory-choice)")
+    sp.add_argument("--message-id", type=int, default=None,
+                    help="update id or Telegram message id of the owner's message "
+                         "(for confirm-rotate and set-memory-choice)")
+    sp.add_argument("--memory-mode", choices=["summary", "main"], default=None,
+                    help="memory mode to record with the confirmation "
+                         "(for confirm-rotate)")
     sp = add("memory", cmd_memory, "rolling memory notes")
     sp.add_argument("action", choices=["show", "write", "size"])
     sp = add("config", cmd_config, "show or change settings")

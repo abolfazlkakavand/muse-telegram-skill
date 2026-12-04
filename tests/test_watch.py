@@ -254,6 +254,8 @@ class TestSessionMemoryConfig(W):
         self.assertTrue(res["should_rotate"])
 
     def test_rotation_flow(self):
+        # Phase 4 item 2: rotate-begin needs the owner's confirmation first.
+        self.run_cli("session", "set-rotation-prompt", "--state", "confirmed")
         self.run_cli("session", "rotate-begin")
         r = tg.decide_hook(tg.time.time(), True)
         self.assertEqual(r["reason"], "rotating")
