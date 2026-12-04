@@ -68,6 +68,13 @@ class TestMemoryNoteRebuild(Base):
         self.assertEqual(code, 0, res)
         self.assertEqual([e["id"] for e in res["entries"]], [51])
 
+    def test_add_caps_note_text_at_1000_chars(self):
+        nid = self._add(text="x" * 1500)
+        self.assertEqual(nid, 1)
+        code, res, _ = self.run_cli("memory", "note", "pending")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(len(res["entries"][0]["text"]), 1000)
+
     def test_mark_refreshed_requires_upto(self):
         code, _, err = self.run_cli("memory", "note", "mark-refreshed")
         self.assertEqual(code, 2)

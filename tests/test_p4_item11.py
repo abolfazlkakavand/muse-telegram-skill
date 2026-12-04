@@ -93,15 +93,17 @@ class TestMemoryNoteAdd(Base):
                          list(range(6, 106)))
 
     def test_bytes_cap_drops_oldest(self):
-        for i in range(20):
+        # Each note text is capped at 1000 chars, so 60 of them are needed
+        # to pass the 64 KB file cap (20 no longer suffice).
+        for i in range(60):
             code, res, _ = self._add(text="x" * 4000)
             self.assertEqual(code, 0, res)
         path = self._path()
         self.assertLessEqual(os.path.getsize(path), 64 * 1024)
         entries = _entries(path)
-        self.assertLess(len(entries), 20)
+        self.assertLess(len(entries), 60)
         self.assertGreater(entries[0]["id"], 1)
-        self.assertEqual(entries[-1]["id"], 20)
+        self.assertEqual(entries[-1]["id"], 60)
 
     def test_gitignore_lists_transcript(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
