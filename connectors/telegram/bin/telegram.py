@@ -598,6 +598,9 @@ def _normalize_state(raw, issues=None):
             if "delivered_at" in d and not _is_num(d.get("delivered_at")):
                 issues.append("delivered.delivered_at")
                 d.pop("delivered_at", None)
+            if "arrived_at" in d and not _is_num(d.get("arrived_at")):
+                issues.append("delivered.arrived_at")
+                d.pop("arrived_at", None)
             if "held" in d:
                 d["held"] = bool(d["held"])
             delivered[k] = d
@@ -2570,6 +2573,53 @@ def _waiting_count(st):
     return len([d for d in st["delivered"].values() if not d.get("held")])
 
 
+def _median(values):
+    """Median of a list, else None. Rounded to 2 decimals."""
+    s = sorted(values)
+    n = len(s)
+    if n == 0:
+        return None
+    mid = n // 2
+    return round(s[mid] if n % 2 else (s[mid - 1] + s[mid]) / 2, 2)
+
+
+def _percentile95(values):
+    """Nearest-rank p95 of a list, else None."""
+    s = sorted(values)
+    if not s:
+        return None
+    k = (95 * len(s) + 99) // 100          # ceil(0.95 * n)
+    return round(s[min(len(s), k) - 1], 2)
+
+
+def _latency_stats():
+    """Median/p95 of arrival->deliver and deliver->ack, from events.log.
+
+    Computed from the event log, not stored in state.json, so state stays small.
+    """
+    arr, ack = [], []
+    path = spath("events.log")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("event") == "deliver":
+                    arr.extend(v for v in rec.get("arrival_to_deliver_s") or []
+                               if _is_num(v))
+                elif rec.get("event") == "ack":
+                    ack.extend(v for v in rec.get("deliver_to_ack_s") or []
+                               if _is_num(v))
+
+    def _one(values):
+        return {"median_s": _median(values), "p95_s": _percentile95(values),
+                "samples": len(values)}
+
+    return {"arrival_to_deliver": _one(arr), "deliver_to_ack": _one(ack)}
+
+
 def gather_status():
     st = load_state()
     now = time.time()
@@ -2608,7 +2658,8 @@ def gather_status():
         "scheduled_count": len(st.get("schedules", [])),
         "hook": {"last_check_age_s": int(now - hs["last_check"]) if hs.get("last_check") else None,
                  "restarts_last_hour": len([t for t in hs.get("restarts", []) if t >= now - 3600]),
-                 "failures": hs.get("failures", 0)}}
+                 "failures": hs.get("failures", 0)},
+        "latency": _latency_stats()}
 
 
 def status_text(i):
@@ -2628,6 +2679,15 @@ def status_text(i):
             lines.append(f"Retrying for {mins} minute(s); last error: {w['last_error']}")
         else:
             lines.append("Last error: " + w["last_error"])
+    lat = i.get("latency") or {}
+    a2d = lat.get("arrival_to_deliver") or {}
+    d2a = lat.get("deliver_to_ack") or {}
+    if a2d.get("samples"):
+        lines.append(f"Latency arrival→deliver: median {a2d['median_s']}s, "
+                     f"p95 {a2d['p95_s']}s ({a2d['samples']} samples)")
+    if d2a.get("samples"):
+        lines.append(f"Latency deliver→ack: median {d2a['median_s']}s, "
+                     f"p95 {d2a['p95_s']}s ({d2a['samples']} samples)")
     return "\n".join(lines)
 
 
@@ -2640,6 +2700,8 @@ def _ack(upto=None, ids=None):
     that Muse is still working on. Telegram's offset is never changed here.
     """
     want = {str(i) for i in ids} if ids is not None else None
+    now = time.time()
+    ack_durations = []
     with state_lock():
         st = load_state()
         s = _session(st)
@@ -2664,11 +2726,16 @@ def _ack(upto=None, ids=None):
                     done += [k for k, d in delivered.items()
                              if d.get("batch") == batch and int(k) < upto]
         for k in done:
+            dat = delivered[k].get("delivered_at")
+            if _is_num(dat):
+                ack_durations.append(round(now - dat, 2))
+        for k in done:
             del delivered[k]
         s["handled"] += len(done)
         save_state(st)
     acked_ids = sorted(int(k) for k in done)
-    log_event("ack", upto=upto, ids=acked_ids, messages=len(done))
+    log_event("ack", upto=upto, ids=acked_ids, messages=len(done),
+              deliver_to_ack_s=ack_durations or None)
     limit = cfg(st, "rotate_after")
     res = {"acked": len(done), "handled": s["handled"], "rotate_after": limit,
            "should_rotate": s["handled"] >= limit}
@@ -3057,7 +3124,8 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     res = _handle_internal_callback(st, m, natives)
                     if res is True:
                         continue
-                st["delivered"][str(m["update_id"])] = {"msg": m, "n": 0, "until": 0}
+                st["delivered"][str(m["update_id"])] = {
+                    "msg": m, "n": 0, "until": 0, "arrived_at": now}
                 new.append(m)
                 continue
             cmd_name, cmd_arg = (_match_owner_cmd(m["text"], bot)
@@ -3070,7 +3138,8 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     private_only_ignored += 1
                     continue
                 m["owner_command"] = "used"
-                st["delivered"][str(m["update_id"])] = {"msg": m, "n": 0, "until": 0}
+                st["delivered"][str(m["update_id"])] = {
+                    "msg": m, "n": 0, "until": 0, "arrived_at": now}
                 new.append(m)
                 continue
             if cmd_name and native and cmd_name in _NATIVE_CMDS:
@@ -3112,7 +3181,8 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                         natives.append(("rate_limited", m))
                     continue
             remember_files(st, m.get("attachments") or [], m["chat_id"])
-            st["delivered"][str(m["update_id"])] = {"msg": m, "n": 0, "until": 0}
+            st["delivered"][str(m["update_id"])] = {
+                "msg": m, "n": 0, "until": 0, "arrived_at": now}
             new.append(m)
         ids = [int(u.get("update_id", 0)) for u in updates]
         if ids:
@@ -3466,9 +3536,16 @@ def _deliver():
     _effects([], [], dropped, [], "none")
     if not due:
         return False
+    now = time.time()
+    arr_durations = []
     with state_lock():
         st = load_state()
         s = _session(st)
+        for m in due:
+            d = (st.get("delivered") or {}).get(str(m["update_id"])) or {}
+            at = d.get("arrived_at")
+            if _is_num(at):
+                arr_durations.append(round(now - at, 2))
         save_state(st)
     limit = cfg(st, "rotate_after")
     ids = sorted(m["update_id"] for m in due)
@@ -3498,7 +3575,8 @@ def _deliver():
                      "(or make sure it was sent) and wait for the owner's answer; "
                      "do not rotate on your own. `session rotate-begin` fails "
                      "(code 3) until the owner confirms.")
-    log_event("deliver", messages=len(due))
+    log_event("deliver", messages=len(due),
+              arrival_to_deliver_s=arr_durations or None)
     out({"ok": True, "event": "messages", "untrusted_content": True,
          "notice": UNTRUSTED_NOTICE, "count": len(due), "messages": due,
          "ack_ids": ids, "ack_upto": max(ids),
@@ -3766,7 +3844,10 @@ def cmd_watch(a):
         _write_text(spath("watchman.pid"), mine)
         _unlink(spath("watchman.stopped"))
         _touch(spath("watchman.alive"))
-        log_event("watch_start", pid=os.getpid())
+        # Gap with no watchman running: time since the previous watchman's
+        # last heartbeat (None on the very first start).
+        gap_s = _age(spath("watchman.heartbeat"))
+        log_event("watch_start", pid=os.getpid(), gap_s=gap_s)
         username_synced = _remember_bot_username(timeout=5.0)
         menu_synced = _sync_bot_commands(force=False, timeout=5.0)
         while not stopping:
