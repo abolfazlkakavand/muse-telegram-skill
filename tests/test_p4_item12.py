@@ -58,6 +58,16 @@ class TestMemoryNoteRebuild(Base):
         self.assertEqual(res["watermark"], 2)
         self.assertEqual([e["id"] for e in res["entries"]], [3])
 
+    def test_add_after_mark_refreshed_uses_id_above_watermark(self):
+        code, res, _ = self.run_cli("memory", "note", "mark-refreshed",
+                                    "--upto", "50")
+        self.assertEqual(code, 0, res)
+        nid = self._add(text="after refresh")
+        self.assertEqual(nid, 51)
+        code, res, _ = self.run_cli("memory", "note", "pending")
+        self.assertEqual(code, 0, res)
+        self.assertEqual([e["id"] for e in res["entries"]], [51])
+
     def test_mark_refreshed_requires_upto(self):
         code, _, err = self.run_cli("memory", "note", "mark-refreshed")
         self.assertEqual(code, 2)

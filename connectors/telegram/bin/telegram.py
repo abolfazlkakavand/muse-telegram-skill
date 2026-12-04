@@ -4571,7 +4571,11 @@ def _memory_note_add(a):
                                hint="Each message is noted at most once.")
     owners = st.get("owners") or []
     chat_id = owners[0] if len(owners) == 1 else None
-    new_id = max([e["id"] for e in entries], default=0) + 1
+    # New ids stay above the refresh watermark: after mark-refreshed --upto
+    # a bigger number (or a deleted file), a fresh note must still show up
+    # in `pending`, which only lists ids above the watermark.
+    watermark = st.get("refresh_watermark") or 0
+    new_id = max(max((e["id"] for e in entries), default=0), watermark) + 1
     entry = {"id": new_id, "ts": iso(time.time()), "chat_id": chat_id,
              "message_id": a.message_id, "text": text, "quote": quote}
     entries.append(entry)
