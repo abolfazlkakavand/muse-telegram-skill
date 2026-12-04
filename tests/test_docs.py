@@ -255,6 +255,28 @@ class TestDocs(unittest.TestCase):
                        "memory note replace", "refresh_watermark"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_used_with_tokens(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("how many tokens are left",
+                       "what percentage of them has been used"):
+            self.assertIn(needle, skill, needle)
+
+    def test_skill_documents_usage_check_at_end_of_turn(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Usage check (end of every turn, owner only)",
+                       "usage record --weekly-pct",
+                       "check weekly usage reset",
+                       "Never run periodic usage checks"):
+            self.assertIn(needle, skill, needle)
+
+    def test_skill_documents_usage_alert_texts(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("از سهمیهٔ هفتگی‌ات استفاده شده",
+                       "۹۵٪ از سهمیهٔ هفتگی‌ات مصرف شده",
+                       "سهمیهٔ هفتگی‌ات ریست شد",
+                       "هم توکن‌هات و هم سهمیهٔ هفتگیٔ رایگانت تموم شده"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()

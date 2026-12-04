@@ -836,6 +836,43 @@ def _normalize_state(raw, issues=None):
     elif grole is not None:
         issues.append("group_role")
     st["group_role"] = group_role
+    raw_usage = st.get("usage")
+    usage = _blank_usage()
+    if isinstance(raw_usage, dict):
+        wp = raw_usage.get("weekly_pct")
+        if wp is None or (_is_int(wp) and 0 <= wp <= 100):
+            usage["weekly_pct"] = wp
+        else:
+            issues.append("usage.weekly_pct")
+        wr = raw_usage.get("weekly_reset")
+        if wr is None or isinstance(wr, str):
+            usage["weekly_reset"] = wr
+        else:
+            issues.append("usage.weekly_reset")
+        wa = raw_usage.get("weekly_alerted")
+        if _is_int(wa) and 0 <= wa <= 100:
+            usage["weekly_alerted"] = wa
+        else:
+            issues.append("usage.weekly_alerted")
+        tp = raw_usage.get("token_pct")
+        if tp is None or (_is_int(tp) and 0 <= tp <= 100):
+            usage["token_pct"] = tp
+        else:
+            issues.append("usage.token_pct")
+        tl = raw_usage.get("tokens_left")
+        if tl is None or isinstance(tl, str):
+            usage["tokens_left"] = tl
+        else:
+            issues.append("usage.tokens_left")
+        ta = raw_usage.get("token_alerted")
+        if _is_int(ta) and 0 <= ta <= 100:
+            usage["token_alerted"] = ta
+        else:
+            issues.append("usage.token_alerted")
+        usage["weekly_exhausted"] = raw_usage.get("weekly_exhausted") is True
+    elif raw_usage is not None:
+        issues.append("usage")
+    st["usage"] = usage
     if st.get("menu_hash") is not None and not isinstance(st.get("menu_hash"), str):
         issues.append("menu_hash")
         st["menu_hash"] = None
@@ -2326,6 +2363,8 @@ MEMORY_HEADER = ("<!-- Notes written by Muse about the owner. Facts only. "
 NOTE_MAX_ENTRIES = 100
 NOTE_MAX_BYTES = 64 * 1024
 NOTE_MAX_QUOTE_CHARS = 200
+USAGE_WEEKLY_THRESHOLDS = (20, 40, 60, 80, 95, 100)
+USAGE_TOKEN_THRESHOLDS = (95, 100)
 _OWNER_CMD_RE = re.compile(
     r"^/(start|status|stop|help|new|chats|events|memory|clear|used)(?:@(\w+))?(?:\s+(confirm))?$")
 _MUSE_RE = re.compile(r"(?i)(?:^|(?<!\w))/muse(?:@(\w+))?(?!\w)")
@@ -4578,6 +4617,89 @@ def _memory_note(a):
             "usage: memory note add|pending|mark-refreshed|replace", 2)
 
 
+def _tokens_absent(tokens_left):
+    """True when the owner has no additional tokens at all."""
+    if tokens_left is None:
+        return True
+    text = str(tokens_left).strip().lower()
+    return text in ("", "0", "none") or text.startswith("0 ")
+
+
+def _usage_record(a):
+    hint = ("usage record --weekly-pct N --weekly-reset <ISO> "
+            "--token-pct N --tokens-left <TEXT>")
+    if a.weekly_pct is None:
+        raise CliError("usage record needs --weekly-pct N", 2, hint=hint)
+    if not 0 <= a.weekly_pct <= 100:
+        raise CliError("--weekly-pct must be between 0 and 100", 2)
+    if not a.weekly_reset or not a.weekly_reset.strip():
+        raise CliError("usage record needs --weekly-reset <ISO>", 2, hint=hint)
+    if a.token_pct is None:
+        raise CliError("usage record needs --token-pct N", 2, hint=hint)
+    if not 0 <= a.token_pct <= 100:
+        raise CliError("--token-pct must be between 0 and 100", 2)
+    if a.tokens_left is None:
+        raise CliError("usage record needs --tokens-left <TEXT>", 2, hint=hint)
+    with state_lock():
+        st = load_state()
+        usage = st.get("usage") or _blank_usage()
+        alerts = []
+        old_reset = usage.get("weekly_reset")
+        if old_reset is not None and old_reset != a.weekly_reset.strip():
+            # Weekly quota reset: only the reset notice goes out. Any pending
+            # weekly alert (including a 100% one) is stale and dropped — the
+            # owner just got fresh quota, so "your quota is exhausted" would
+            # only confuse them.
+            alerts.append("weekly_reset_after_exhaustion"
+                          if usage.get("weekly_exhausted")
+                          else "weekly_reset")
+            usage["weekly_alerted"] = 0
+            usage["weekly_exhausted"] = False
+        else:
+            weekly_t = max([t for t in USAGE_WEEKLY_THRESHOLDS
+                            if a.weekly_pct >= t
+                            and t > (usage.get("weekly_alerted") or 0)],
+                           default=None)
+            token_t = max([t for t in USAGE_TOKEN_THRESHOLDS
+                           if a.token_pct >= t
+                           and t > (usage.get("token_alerted") or 0)],
+                          default=None)
+            if weekly_t == 100 and token_t == 100:
+                alerts.append("both_exhausted")
+                usage["weekly_alerted"] = 100
+                usage["token_alerted"] = 100
+                usage["weekly_exhausted"] = True
+            else:
+                if weekly_t is not None:
+                    if weekly_t == 100:
+                        alerts.append("weekly_100_no_tokens"
+                                      if _tokens_absent(a.tokens_left)
+                                      else "weekly_100")
+                        usage["weekly_exhausted"] = True
+                    else:
+                        alerts.append(f"weekly_{weekly_t}")
+                    usage["weekly_alerted"] = weekly_t
+                if token_t is not None:
+                    alerts.append(f"token_{token_t}")
+                    usage["token_alerted"] = token_t
+        usage["weekly_pct"] = a.weekly_pct
+        usage["weekly_reset"] = a.weekly_reset.strip()
+        usage["token_pct"] = a.token_pct
+        usage["tokens_left"] = a.tokens_left
+        st["usage"] = usage
+        save_state(st)
+    log_event("usage_record", weekly_pct=a.weekly_pct, token_pct=a.token_pct,
+              alerts=alerts)
+    out({"ok": True, "alerts": alerts, "usage": usage})
+
+
+def cmd_usage(a):
+    if a.action == "record":
+        _usage_record(a)
+    else:
+        raise CliError("usage: usage record", 2)
+
+
 def cmd_memory(a):
     path = spath("memory.md")
     st = load_state()
@@ -4963,6 +5085,16 @@ def build_parser():
     sp.add_argument("--upto", type=int, default=None,
                     help="highest merged note id "
                          "(for memory note mark-refreshed)")
+    sp = add("usage", cmd_usage, "weekly and token usage alerts")
+    sp.add_argument("action", choices=["record"])
+    sp.add_argument("--weekly-pct", type=int, default=None,
+                    help="weekly quota used, 0-100 (for usage record)")
+    sp.add_argument("--weekly-reset", default=None,
+                    help="weekly reset time as ISO (for usage record)")
+    sp.add_argument("--token-pct", type=int, default=None,
+                    help="additional tokens used, 0-100 (for usage record)")
+    sp.add_argument("--tokens-left", default=None,
+                    help="additional tokens left, as text (for usage record)")
     sp = add("config", cmd_config, "show or change settings")
     sp.add_argument("action", choices=["show", "set"])
     sp.add_argument("key", nargs="?")
