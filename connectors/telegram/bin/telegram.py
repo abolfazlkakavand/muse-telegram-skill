@@ -4648,8 +4648,10 @@ def _memory_note(a):
             "usage: memory note add|pending|mark-refreshed|replace", 2)
 
 
-def _tokens_absent(tokens_left):
+def _tokens_absent(tokens_left, token_pct=None):
     """True when the owner has no additional tokens at all."""
+    if token_pct is not None and token_pct >= 100:
+        return True
     if tokens_left is None:
         return True
     text = str(tokens_left).strip().lower()
@@ -4704,7 +4706,7 @@ def _usage_record(a):
                 if weekly_t is not None:
                     if weekly_t == 100:
                         alerts.append("weekly_100_no_tokens"
-                                      if _tokens_absent(a.tokens_left)
+                                      if _tokens_absent(a.tokens_left, a.token_pct)
                                       else "weekly_100")
                         usage["weekly_exhausted"] = True
                     else:

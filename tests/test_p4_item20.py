@@ -47,6 +47,12 @@ class TestUsageRecord(Base):
         self.assertTrue(tg._tokens_absent("0 tokens left"))
         self.assertFalse(tg._tokens_absent("18B tokens left"))
         self.assertFalse(tg._tokens_absent("1B"))
+        # The free text "0B tokens left" alone does not say "absent"
+        # (it starts with "0B", not "0 "), so the percentage decides.
+        self.assertFalse(tg._tokens_absent("0B tokens left"))
+        self.assertTrue(tg._tokens_absent("0B tokens left", 100))
+        self.assertTrue(tg._tokens_absent("18B tokens left", 100))
+        self.assertFalse(tg._tokens_absent("0B tokens left", 50))
 
     def test_thresholds_one_by_one(self):
         for pct, key in ((20, "weekly_20"), (40, "weekly_40"),
