@@ -117,7 +117,7 @@ class TestDocs(unittest.TestCase):
         self.assertIn("--text-file", cmd_block)
         self.assertIn("~/workspace/...", cmd_block)
         self.assertIn("re-enable it", skill)
-        self.assertIn("refresh the memory now", skill)
+        self.assertIn("refresh the memory right now", skill)
 
     def test_bot_menu_commands_match_code_and_docs(self):
         cmds = [c["command"] for c in tg.BOT_COMMANDS]
@@ -192,6 +192,14 @@ class TestDocs(unittest.TestCase):
         for needle in ("ask the memory question first",
                        "main Muse memory stays connected in both options",
                        "the default is the main-memory option"):
+            self.assertIn(needle, skill, needle)
+
+    def test_skill_documents_immediate_memory_write(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("After every reply, check whether this exchange had a "
+                       "durable note",
+                       "refresh the memory right now",
+                       "merges and compresses"):
             self.assertIn(needle, skill, needle)
 
 
