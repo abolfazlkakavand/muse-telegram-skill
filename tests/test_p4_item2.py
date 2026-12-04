@@ -14,6 +14,8 @@ class TestRotationGuard(W):
         self.assertEqual(code, 3)
         self.assertIn("not confirmed", err["error"])
         self.assertIn("confirm-rotate", err["hint"])
+        # The guidance must not name the test-only bypass.
+        self.assertNotIn("set-rotation-prompt", err["hint"])
         self.assertEqual(self._session_id(), sid)
 
     def test_rotate_begin_allowed_after_confirmation(self):

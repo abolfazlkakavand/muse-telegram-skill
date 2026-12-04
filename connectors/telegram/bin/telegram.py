@@ -4473,9 +4473,7 @@ def cmd_session(a):
                 raise CliError("rotation is not confirmed yet", 3,
                                hint="Send the rotation warning and wait for the "
                                     "owner's answer; confirm with `session "
-                                    "confirm-rotate --message-id <id>` or "
-                                    "`session set-rotation-prompt --state confirmed` "
-                                    "(tests only).")
+                                    "confirm-rotate --message-id <id>`.")
             _session(st)["rotating_until"] = time.time() + ROTATE_GRACE
             save_state(st)
         killed = _kill_watch(_watch_pid())
