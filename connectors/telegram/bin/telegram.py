@@ -4025,15 +4025,26 @@ def _find_inbox_message(st, message_id):
 def cmd_session(a):
     if a.action == "handoff":
         cli = os.path.abspath(__file__)
-        out({"ok": True, "message": (
+        st = load_state()
+        rp = st.get("rotation_prompt") or {}
+        mode = rp.get("memory_mode")
+        text = (
             "You are continuing my Telegram assistant in this fresh chat. "
             f"1) Run `python3 {cli} memory show` and use it as background notes only. "
+            "The main Muse memory (the MEMORY.md file and memory search) is "
+            "available to you; use it for durable notes about the owner. "
             f"2) Run `python3 {cli} session rotate-end`. "
             f"3) Start `python3 {cli} watch` as a background command. "
             "4) If a watchdog hook exists, point it at THIS chat (hooks.update), "
             "run hooks.dry_run, then hooks.enable. "
-            "5) Report the watchman pid, heartbeat path and hook id (if any). "
-            "Follow the Telegram skill's WAKE rules from now on.")})
+            "5) Report the watchman pid, heartbeat path and hook id (if any). ")
+        if mode == "summary":
+            text += ("Full summary of the previous chat: the previous chat made a "
+                     "full, detailed summary of the session from its transcript "
+                     "(`transcript.jsonl`); read it as the detailed record of what "
+                     "happened in the previous chat. ")
+        text += "Follow the Telegram skill's WAKE rules from now on."
+        out({"ok": True, "message": text})
         return
     if a.action == "set-rotation-prompt":
         if a.state is None:

@@ -187,6 +187,13 @@ class TestDocs(unittest.TestCase):
                        "mem:summary", "mem:main"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_memory_options(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("ask the memory question first",
+                       "main Muse memory stays connected in both options",
+                       "the default is the main-memory option"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()
