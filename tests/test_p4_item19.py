@@ -3,6 +3,7 @@ control-task registration with an acceptable-task whitelist, and role cleanup
 on group removal."""
 import json
 import os
+import time
 import unittest
 
 from test_telegram import tg, msg
@@ -111,6 +112,27 @@ class TestGroupRole(W):
             "target_chat_id": -100500,
             "accepted": ["گزارش روزانه گروه", "یادآوری جلسه هفتگی"],
             "rejected": ["حذف پیام‌های تبلیغاتی"]})
+
+    def test_awaiting_tasks_expires_after_ten_minutes(self):
+        self._join()
+        self.fake.updates.append(gr_callback(11, 42, -100500, "control"))
+        self.assertEqual(self.watch()[1]["event"], "idle")
+        st = tg.load_state()
+        self.assertTrue(st["group_role"]["-100500"]["awaiting_tasks"])
+        # Age the wait past the ~10 minute expiry.
+        st["group_role"]["-100500"]["awaiting_since"] = time.time() - 700
+        tg.save_state(st)
+        # An ordinary private message is delivered, not swallowed as tasks.
+        self.fake.updates.append(msg(20, 42, "سلام حاجی"))
+        code, res, _ = self.watch()
+        self.assertEqual(res["event"], "messages")
+        self.assertEqual(res["messages"][0].get("text"), "سلام حاجی")
+        self.assertIsNone(res["messages"][0].get("owner_command"))
+        st = tg.load_state()
+        entry = st["group_role"]["-100500"]
+        self.assertFalse(entry["awaiting_tasks"])
+        self.assertIsNone(entry["awaiting_since"])
+        self.assertEqual(entry["control_tasks"], [])
 
     def test_control_task_classifier(self):
         self.assertTrue(tg._classify_control_task("گزارش روزانه گروه"))

@@ -3154,6 +3154,11 @@ _CONTROL_TASK_REJECT = ("حذف", "پاک", "بن", "بلاک", "مسدود", "�
                         "تنظیمات", "دستور", "delete", "ban", "kick", "block",
                         "settings", "restrict")
 
+# How long the bot waits for the owner to write control tasks after they
+# pick "group control" (~10 minutes). After that the wait expires and the
+# owner's next private message is delivered normally, not swallowed.
+GROUP_TASKS_AWAIT_SECONDS = 600
+
 
 def _classify_control_task(line):
     """Classify one owner-written control-task line.
@@ -3310,6 +3315,21 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
             # execution in the same turn; the native confirmation stays.
             if (native and m["from_owner"] and m["chat_type"] == "private"
                     and not cmd_name and m.get("text")):
+                # Expire stale waits first: a message that arrives long
+                # after the role question is an ordinary message, not a
+                # task list. Only a numeric awaiting_since can expire; a
+                # missing one is treated as fresh.
+                for k, v in list((st.get("group_role") or {}).items()):
+                    if isinstance(v, dict) and v.get("awaiting_tasks"):
+                        since = v.get("awaiting_since")
+                        if (isinstance(since, (int, float))
+                                and now - since > GROUP_TASKS_AWAIT_SECONDS):
+                            cleared = dict(v)
+                            cleared["awaiting_tasks"] = False
+                            cleared["awaiting_since"] = None
+                            st.setdefault("group_role", {})[k] = cleared
+                            log_event("group_control_tasks_expired",
+                                      chat_id=int(k))
                 awaiting = [(k, v) for k, v in (st.get("group_role") or {}).items()
                             if isinstance(v, dict) and v.get("awaiting_tasks")
                             and v.get("role") == "control"]
