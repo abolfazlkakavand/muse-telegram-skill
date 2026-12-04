@@ -2237,11 +2237,13 @@ def cmd_doctor(a):
 # --------------------------------------------------------------------------
 # v2: watchman, local inbox, owner commands, watchdog logic, sessions
 # --------------------------------------------------------------------------
-DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 3,
+DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 5,
+                  "batch_wait_text": 1, "batch_wait_media": 2,
                   "lease_seconds": 600, "max_errors": 0, "memory_max_chars": 3500,
                   "timezone": None, "group_rate_per_sender": 10,
                   "group_rate_per_group": 40}
 CONFIG_RULES = {"rotate_after": (10, 500), "batch_wait": (0, 10),
+                "batch_wait_text": (0, 10), "batch_wait_media": (0, 10),
                 "lease_seconds": (60, 1800), "max_errors": (0, 100),
                 "memory_max_chars": (1000, 8000),
                 "group_rate_per_sender": (1, 200),
@@ -3505,16 +3507,39 @@ def _deliver():
     return True
 
 
+BATCH_MEDIA_TEXT_CHARS = 3500
+BATCH_TOTAL_SECONDS = 5.0
+
+
+def _is_media_message(m):
+    """True when a delivered message needs the longer batching wait: an
+    album member, a photo/file, a forwarded message, or a long (split) text."""
+    if m.get("media_group_id") or m.get("forward_origin") or m.get("attachments"):
+        return True
+    return len(m.get("text") or "") > BATCH_MEDIA_TEXT_CHARS
+
+
+def _batch_wait_seconds(st, msgs):
+    """Adaptive batching wait for _step: 1s for plain text, 2s for media.
+    The old batch_wait caps both (0 still means no waiting at all)."""
+    cap = cfg(st, "batch_wait")
+    base = (cfg(st, "batch_wait_media") if any(_is_media_message(m) for m in msgs)
+            else cfg(st, "batch_wait_text"))
+    return min(base, cap)
+
+
 def _step(updates):
     """Handle one batch of updates. Returns True when an event was printed."""
+    started = time.monotonic()
     new, natives, paired = _apply(updates, include_edited=True, edits_in_place=True)
     _touch(spath("watchman.heartbeat"))             # only after a clean batch
     st = load_state()
     mode = cfg(st, "ack")
     stop = _effects(new, natives, [], paired, mode)
-    bw = cfg(st, "batch_wait")
+    seen = list(new)
+    bw = _batch_wait_seconds(st, seen) if new else 0
     if new and not stop and bw > 0:
-        deadline = time.monotonic() + 10.0
+        deadline = started + BATCH_TOTAL_SECONDS
         got_new = True
         while got_new and not stop:
             rem = deadline - time.monotonic()
@@ -3529,6 +3554,8 @@ def _step(updates):
                 break
             n2, nat2, p2 = _apply(more, include_edited=True, edits_in_place=True)
             stop = _effects(n2, nat2, [], p2, mode)
+            seen.extend(n2)
+            bw = _batch_wait_seconds(st, seen)
             got_new = bool(n2)
     if stop:
         _write_text(spath("watchman.stopped"), iso(time.time()))
