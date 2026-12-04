@@ -134,7 +134,10 @@ def iso(ts):
 
 
 def out(obj):
-    print(json.dumps(obj, ensure_ascii=False, indent=2))
+    # Compact JSON (no indent): saves ~20-40 tokens per wake on a normal
+    # message. Null fields are kept: existing tests depend on keys such as
+    # heartbeat_age_s, killed_pid and mime_type being present with null.
+    print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
 
 def parse_chat_id(value) -> int:
