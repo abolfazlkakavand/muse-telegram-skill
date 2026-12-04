@@ -213,6 +213,12 @@ class TestDocs(unittest.TestCase):
         self.assertIn("add this to memory", security)
         self.assertIn("never changes memory", security)
 
+    def test_skill_documents_when_memory_is_read(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Read `memory.md` only when",
+                       "never on every wake"):
+            self.assertIn(needle, skill, needle)
+
 
 if __name__ == "__main__":
     unittest.main()
