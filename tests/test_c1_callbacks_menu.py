@@ -1,5 +1,5 @@
 """Phase C: callback buttons (feature 1), native /memory & /clear (feature 5),
-/used wake command (feature 6), and 11-command bot menu (group 5)."""
+/used wake command (feature 6), and 12-command bot menu (group 5)."""
 import io
 from unittest import mock
 
@@ -175,7 +175,7 @@ class TestMemoryClearAndMenu(W):                           # Feature 5 & Group 5
         self.run_cli("doctor")
         set_calls = [b for m, b, _ in self.fake.calls if m == "setMyCommands"]
         self.assertEqual(len(set_calls), 1)
-        self.assertEqual(len(set_calls[0]["commands"]), 11)
+        self.assertEqual(len(set_calls[0]["commands"]), 12)
         # Subsequent watch/pair calls do NOT re-call setMyCommands while hash matches
         self.pair()
         self.watch()
@@ -184,7 +184,7 @@ class TestMemoryClearAndMenu(W):                           # Feature 5 & Group 5
         self.assertEqual(len(set_calls2), 1)
         # Explicit setcommands forces a push
         code, res, _ = self.run_cli("setcommands")
-        self.assertEqual((code, res["count"]), (0, 11))
+        self.assertEqual((code, res["count"]), (0, 12))
         set_calls3 = [b for m, b, _ in self.fake.calls if m == "setMyCommands"]
         self.assertEqual(len(set_calls3), 2)
 

@@ -2346,6 +2346,7 @@ BOT_COMMANDS = [
     {"command": "memory", "description": "Show saved memory notes (private)"},
     {"command": "clear", "description": "Clear stuck inbox messages for this chat"},
     {"command": "used", "description": "Show weekly usage (private, wakes Muse)"},
+    {"command": "task", "description": "Show alarms and today's tasks (private, wakes Muse)"},
 ]
 MAX_DELIVERIES = 3
 HB_STALE = 120
@@ -2372,9 +2373,9 @@ NOTE_MAX_QUOTE_CHARS = 200
 USAGE_WEEKLY_THRESHOLDS = (20, 40, 60, 80, 95, 100)
 USAGE_TOKEN_THRESHOLDS = (95, 100)
 _OWNER_CMD_RE = re.compile(
-    r"^/(start|status|stop|help|new|chats|events|memory|clear|used)(?:@(\w+))?(?:\s+(confirm))?$")
+    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task)(?:@(\w+))?(?:\s+(confirm))?$")
 _MUSE_RE = re.compile(r"(?i)(?:^|(?<!\w))/muse(?:@(\w+))?(?!\w)")
-_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new")
+_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task")
 _NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear")
 HELP_TEXT = (
     "Owner commands:\n"
@@ -2388,7 +2389,8 @@ HELP_TEXT = (
     "/events - recent events log (private chat only)\n"
     "/memory - show saved memory notes (private chat only)\n"
     "/clear - clear stuck inbox messages (requires /clear confirm)\n"
-    "/used - show weekly usage (private chat only, wakes Muse)"
+    "/used - show weekly usage (private chat only, wakes Muse)\n"
+    "/task - show alarms and today's tasks (private chat only, wakes Muse)"
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")
@@ -3278,6 +3280,15 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     private_only_ignored += 1
                     continue
                 m["owner_command"] = "used"
+                st["delivered"][str(m["update_id"])] = {
+                    "msg": m, "n": 0, "until": 0, "arrived_at": now}
+                new.append(m)
+                continue
+            if cmd_name == "task":
+                if not m["from_owner"] or m["chat_type"] != "private":
+                    private_only_ignored += 1
+                    continue
+                m["owner_command"] = "task"
                 st["delivered"][str(m["update_id"])] = {
                     "msg": m, "n": 0, "until": 0, "arrived_at": now}
                 new.append(m)
