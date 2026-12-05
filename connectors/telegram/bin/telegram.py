@@ -2325,7 +2325,7 @@ def cmd_doctor(a):
 # --------------------------------------------------------------------------
 # v2: watchman, local inbox, owner commands, watchdog logic, sessions
 # --------------------------------------------------------------------------
-DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 5,
+DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 0,
                   "batch_wait_text": 1, "batch_wait_media": 2,
                   "lease_seconds": 600, "max_errors": 0, "memory_max_chars": 3500,
                   "timezone": None, "group_rate_per_sender": 10,
@@ -3845,7 +3845,8 @@ def _is_media_message(m):
 
 def _batch_wait_seconds(st, msgs):
     """Adaptive batching wait for _step: 1s for plain text, 2s for media.
-    The old batch_wait caps both (0 still means no waiting at all)."""
+    The old batch_wait caps both; the default cap is 0, so no waiting at
+    all unless the owner raises it."""
     cap = cfg(st, "batch_wait")
     base = (cfg(st, "batch_wait_media") if any(_is_media_message(m) for m in msgs)
             else cfg(st, "batch_wait_text"))

@@ -31,6 +31,7 @@ class TestNetworkAndBotAPI(W):                             # item 16
 
     def test_batch_wait_loops_until_quiet_and_caps_at_ten_seconds(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [
             [msg(10, 111, "one")],
             [msg(11, 111, "two")],

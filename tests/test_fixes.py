@@ -36,6 +36,7 @@ class TestAck(W):                                          # 1, 2, 43
 
     def test_ack_ids_removes_exactly_those_messages(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [[msg(10, 111, "one")], [msg(11, 111, "two")]]
         self.watch()
         _, res, _ = self.run_cli("ack", "--ids", "10")
@@ -48,6 +49,7 @@ class TestAck(W):                                          # 1, 2, 43
 
     def test_ack_upto_covers_the_whole_batch_it_belongs_to(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [[msg(10, 111, "one")], [msg(11, 111, "two")]]
         _, res, _ = self.watch()
         self.assertEqual(res["ack_upto"], 11)

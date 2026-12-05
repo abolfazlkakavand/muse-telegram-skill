@@ -105,6 +105,7 @@ class TestWatch(W):
 
     def test_batching_collects_followups(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [[msg(10, 111, "one")], [msg(11, 111, "two")]]
         _, res, _ = self.watch()
         self.assertEqual((res["count"], res["ack_upto"]), (2, 11))

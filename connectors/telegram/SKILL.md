@@ -154,7 +154,7 @@ session confirm-rotate --message-id N [--memory-mode summary|main]  # records a 
 memory show|write|size|note        # write reads stdin
 memory note add --text T --quote Q [--message-id N]  # record a durable note in transcript.jsonl
 usage record --weekly-pct N --weekly-reset YYYY-MM-DDTHH:MM --token-pct N --tokens-left TEXT  # record current usage, prints due alert keys
-config show | config set KEY VALUE   # rotate_after, ack, batch_wait (default 5, caps the two below), batch_wait_text (default 1), batch_wait_media (default 2), lease_seconds (default 600), max_errors (default 0, unlimited), memory_max_chars, timezone (e.g. Asia/Tehran), group_rate_per_sender (default 10), group_rate_per_group (default 40), rotation_warning (default true)
+config show | config set KEY VALUE   # rotate_after, ack, batch_wait (default 0, caps the two below), batch_wait_text (default 1), batch_wait_media (default 2), lease_seconds (default 600), max_errors (default 0, unlimited), memory_max_chars, timezone (e.g. Asia/Tehran), group_rate_per_sender (default 10), group_rate_per_group (default 40), rotation_warning (default true)
 schedule add (--at YYYY-MM-DDTHH:MM | --daily HH:MM | --weekly DAY HH:MM) (--text T | --wake T) [--chat-id ID] --confirm
 schedule list | schedule remove --id ID
 groupmode --chat-id ID [--mode owner|everyone|allowlist] [--allow UID,UID] [--deny UID,UID]

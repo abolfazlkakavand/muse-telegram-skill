@@ -10,14 +10,14 @@ from test_watch import W
 
 class TestAdaptiveBatching(W):
     def test_config_defaults_and_rules(self):
-        self.assertEqual(tg.DEFAULT_CONFIG["batch_wait"], 5)
+        self.assertEqual(tg.DEFAULT_CONFIG["batch_wait"], 0)
         self.assertEqual(tg.DEFAULT_CONFIG["batch_wait_text"], 1)
         self.assertEqual(tg.DEFAULT_CONFIG["batch_wait_media"], 2)
         self.assertEqual(tg.CONFIG_RULES["batch_wait_text"], (0, 10))
         self.assertEqual(tg.CONFIG_RULES["batch_wait_media"], (0, 10))
         code, res, _ = self.run_cli("config", "show")
         self.assertEqual(code, 0, res)
-        self.assertEqual(res["config"]["batch_wait"], 5)
+        self.assertEqual(res["config"]["batch_wait"], 0)
         self.assertEqual(res["config"]["batch_wait_text"], 1)
         self.assertEqual(res["config"]["batch_wait_media"], 2)
 
@@ -44,11 +44,12 @@ class TestAdaptiveBatching(W):
 
     def test_batch_wait_seconds(self):
         st = tg._blank_state()
-        self.assertEqual(tg._batch_wait_seconds(st, [{"text": "hi"}]), 1)
+        # Default cap is 0: no waiting at all unless the owner raises it.
+        self.assertEqual(tg._batch_wait_seconds(st, [{"text": "hi"}]), 0)
         self.assertEqual(tg._batch_wait_seconds(
-            st, [{"text": "hi", "media_group_id": "g1"}]), 2)
+            st, [{"text": "hi", "media_group_id": "g1"}]), 0)
         self.assertEqual(tg._batch_wait_seconds(
-            st, [{"text": "hi"}, {"text": "x" * 4000}]), 2)
+            st, [{"text": "hi"}, {"text": "x" * 4000}]), 0)
         st["config"] = {"batch_wait": 1}
         self.assertEqual(tg._batch_wait_seconds(
             st, [{"text": "hi", "media_group_id": "g1"}]), 1)
@@ -72,17 +73,20 @@ class TestAdaptiveBatching(W):
 
     def test_step_uses_text_wait_for_plain_text(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         waits = self._step_with_fetch([msg(10, 111, "hello")])
         self.assertEqual(waits, [1])
 
     def test_step_uses_media_wait_for_album_member(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         waits = self._step_with_fetch(
             [msg(10, 111, "pic", media_group_id="album1")])
         self.assertEqual(waits, [2])
 
     def test_step_uses_media_wait_for_forward(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         waits = self._step_with_fetch([msg(
             10, 111, "fwd",
             forward_origin={"type": "user",
@@ -98,6 +102,7 @@ class TestAdaptiveBatching(W):
 
     def test_step_total_cap_five_seconds(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         times = [1000.0, 1004.5, 1005.5]
 
         def fake_monotonic():
@@ -111,6 +116,7 @@ class TestAdaptiveBatching(W):
 
     def test_album_arriving_in_two_fetches_is_delivered_together(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [
             [msg(10, 111, "a", media_group_id="g9")],
             [msg(11, 111, "b", media_group_id="g9")],
@@ -121,6 +127,7 @@ class TestAdaptiveBatching(W):
 
     def test_long_split_text_is_delivered_together(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [
             [msg(10, 111, "x" * 3600)],
             [msg(11, 111, "y" * 3600)],

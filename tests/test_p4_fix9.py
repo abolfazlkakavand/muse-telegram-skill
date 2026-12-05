@@ -48,6 +48,7 @@ class TestSinglePhotoWatchWait(W):
 
     def test_single_photo_through_watch_expects_two_second_wait(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         photo = [{"file_id": "p1", "file_size": 5000,
                   "width": 100, "height": 100}]
         waits = self._step_with_fetch(
