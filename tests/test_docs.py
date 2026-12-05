@@ -282,7 +282,9 @@ class TestDocs(unittest.TestCase):
                        "Alarms live under `/alarms` — never show them here",
                        "ONLY the tasks that are currently IN PROGRESS",
                        "never the full today list, never finished tasks",
-                       "filtered to `status = 'active'`",
+                       "Recency rule",
+                       "within the last 2 hours (7200 seconds)",
+                       "never the raw count of `status = 'active'` rows",
                        "«الان تسک فعالی نیست.»",
                        "ONLY when the owner explicitly asks in text",
                        "never with buttons on the /task view"):
