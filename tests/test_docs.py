@@ -154,6 +154,14 @@ class TestDocs(unittest.TestCase):
         # and no `--hold` option is documented (none exists in the code).
         self.assertNotIn("--hold", skill)
 
+    def test_skill_documents_hot_mode_hold_checklist(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("End-of-turn checklist (mandatory, every turn)",
+                       "The turn is NOT over until the foreground `watch` is running",
+                       "must be started even after the end-of-turn work",
+                       "it is never skipped"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_rotation_warning(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("should_warn", "set-rotation-prompt --state warned",
