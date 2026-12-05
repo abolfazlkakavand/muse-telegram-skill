@@ -174,10 +174,12 @@ class TestDocs(unittest.TestCase):
 
     def test_skill_documents_mid_job_interrupt(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("answer the new message promptly and briefly first",
-                       "resume the long job where it left off",
+        for needle in ("answer the new message promptly and briefly while the long job keeps running in the background",
+                       "never pause, restart, or wait for the job",
+                       "the job's own answer goes when it is ready",
                        "never hold the new message for later",
-                       "never drop or restart the long job",
+                       "never drop the long job",
+                       "hold the foreground `watch` (hot mode) so new messages arrive in the same turn",
                        "delivered as soon as it arrives",
                        "never waits for the previous message",
                        "as soon as it is ready"):
