@@ -248,6 +248,19 @@ class TestDocs(unittest.TestCase):
                        "Read `callback.data` to know which button was tapped"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_task_today_headers(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Today's tasks message",
+                       "as HEADERS only — never the full log",
+                       "activity_monitor_threads",
+                       "newest first",
+                       "task:<uuid>",
+                       "WITHOUT the `activity_thread:` prefix",
+                       "tasks_day:<offset>",
+                       "Next does nothing on today",
+                       "Back goes to older days"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_memory_question(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Memory question after confirmation",
