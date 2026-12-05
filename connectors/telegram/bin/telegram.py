@@ -2122,6 +2122,8 @@ def cmd_edit(a):
     mode = _PARSE[a.format]
     if mode:
         payload["parse_mode"] = mode
+    if a.clear_buttons:
+        payload["reply_markup"] = {"inline_keyboard": []}
     fallback = False
     try:
         api("editMessageText", payload, retry=False)
@@ -5113,6 +5115,8 @@ def build_parser():
     sp.add_argument("--message-id", type=int, required=True)
     sp.add_argument("--text", required=True)
     sp.add_argument("--format", choices=sorted(_PARSE), default="plain")
+    sp.add_argument("--clear-buttons", action="store_true",
+                    help="remove the message's inline keyboard")
 
     sp = add("delete", cmd_delete, "delete a message")
     chat(sp)

@@ -271,6 +271,18 @@ class TestDocs(unittest.TestCase):
                        "Back from page 1 returns to the headers page"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_task_live_logs_and_completion(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Live logs",
+                       "edit it in place as new actions arrive",
+                       "append each new action",
+                       "«تمام شد»",
+                       "edit --clear-buttons",
+                       "Task completion",
+                       "send the result promptly — do not wait for the task view to close",
+                       "remove it from the in-progress list"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_memory_question(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Memory question after confirmation",

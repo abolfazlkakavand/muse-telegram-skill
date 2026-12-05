@@ -43,3 +43,39 @@ class TestTaskCommand(W):
         self.assertIn("task", names)
         self.assertEqual(len(names), 12)
         self.assertEqual(len(set(names)), len(names))
+
+    def test_edit_clear_buttons_removes_keyboard(self):
+        self.pair()
+        code, res, _ = self.run_cli(
+            "edit", "--chat-id", "111", "--message-id", "7",
+            "--text", "done", "--clear-buttons", "--confirm")
+        self.assertEqual(code, 0)
+        edit_calls = [b for m, b, _ in self.fake.calls if m == "editMessageText"]
+        self.assertEqual(len(edit_calls), 1)
+        self.assertEqual(edit_calls[0]["message_id"], 7)
+        self.assertEqual(edit_calls[0]["reply_markup"], {"inline_keyboard": []})
+        self.assertEqual(res["message_id"], 7)
+
+    def test_edit_without_clear_buttons_sends_no_reply_markup(self):
+        self.pair()
+        code, res, _ = self.run_cli(
+            "edit", "--chat-id", "111", "--message-id", "7",
+            "--text", "done", "--confirm")
+        self.assertEqual(code, 0)
+        edit_calls = [b for m, b, _ in self.fake.calls if m == "editMessageText"]
+        self.assertEqual(len(edit_calls), 1)
+        self.assertEqual(edit_calls[0]["message_id"], 7)
+        self.assertNotIn("reply_markup", edit_calls[0])
+
+    def test_edit_rejects_empty_and_oversized_text(self):
+        self.pair()
+        code_empty, _, err_empty = self.run_cli(
+            "edit", "--chat-id", "111", "--message-id", "7",
+            "--text", "   ", "--confirm")
+        self.assertEqual(code_empty, 2)
+        self.assertIn("1-4000", err_empty["error"])
+        code_long, _, err_long = self.run_cli(
+            "edit", "--chat-id", "111", "--message-id", "7",
+            "--text", "x" * 4001, "--confirm")
+        self.assertEqual(code_long, 2)
+        self.assertIn("1-4000", err_long["error"])
