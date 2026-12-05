@@ -167,7 +167,18 @@ class TestDocs(unittest.TestCase):
         for needle in ("answer the new message promptly and briefly first",
                        "resume the long job where it left off",
                        "never hold the new message for later",
-                       "never drop or restart the long job"):
+                       "never drop or restart the long job",
+                       "delivered as soon as it arrives",
+                       "never waits for the previous message",
+                       "as soon as it is ready"):
+            self.assertIn(needle, skill, needle)
+
+    def test_skill_documents_mid_job_app_like_delivery(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("delivered as soon as it arrives",
+                       "answered independently, like the app",
+                       "never waits for the previous message",
+                       "as soon as it is ready"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_rotation_warning(self):
