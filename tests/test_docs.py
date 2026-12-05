@@ -236,6 +236,15 @@ class TestDocs(unittest.TestCase):
                        "a snooze at 70 pushes the next warning to 90"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_callback_limits(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("64-byte limit",
+                       "only the short prefix plus the id",
+                       "never a title or any free text",
+                       "Keep button labels short",
+                       "shorten the label — never work around the limit"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_telegram_reply_formatting(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Reply formatting",
