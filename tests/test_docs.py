@@ -261,6 +261,16 @@ class TestDocs(unittest.TestCase):
                        "Back goes to older days"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_task_detail_log(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Task detail log",
+                       "activity_monitor_thread_actions",
+                       "ordered by `section_order` then `action_index`",
+                       "✓ for finished/passed, ✗ for failed, ⏳ for in progress",
+                       "log:<uuid>:<page>",
+                       "Back from page 1 returns to the headers page"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_memory_question(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Memory question after confirmation",
