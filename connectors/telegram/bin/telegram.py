@@ -2348,7 +2348,7 @@ BOT_COMMANDS = [
     {"command": "memory", "description": "Show saved memory notes (private)"},
     {"command": "clear", "description": "Clear stuck inbox messages for this chat"},
     {"command": "used", "description": "Show weekly usage (private, wakes Muse)"},
-    {"command": "task", "description": "Show alarms and today's tasks (private, wakes Muse)"},
+    {"command": "task", "description": "Show active tasks (private, wakes Muse)"},
 ]
 MAX_DELIVERIES = 3
 HB_STALE = 120
@@ -2392,7 +2392,7 @@ HELP_TEXT = (
     "/memory - show saved memory notes (private chat only)\n"
     "/clear - clear stuck inbox messages (requires /clear confirm)\n"
     "/used - show weekly usage (private chat only, wakes Muse)\n"
-    "/task - show alarms and today's tasks (private chat only, wakes Muse)"
+    "/task - show active tasks (private chat only, wakes Muse)"
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")

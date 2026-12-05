@@ -80,6 +80,19 @@ class TestTaskCommand(W):
         self.assertEqual(code_long, 2)
         self.assertIn("1-4000", err_long["error"])
 
+    def test_no_day_paging_callback_anywhere(self):
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        root = os.path.join(here, "..")
+        for rel in ("connectors/telegram/SKILL.md",
+                    "connectors/telegram/bin/telegram.py"):
+            with open(os.path.join(root, rel), encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertNotIn("tasks_day", text, rel)
+        with open(os.path.join(root, "connectors/telegram/SKILL.md"),
+                  encoding="utf-8") as fh:
+            self.assertNotIn("Day paging", fh.read())
+
     def test_cancel_callback_is_delivered_to_the_agent(self):
         from test_c1_callbacks_menu import cb_update
         self.pair()

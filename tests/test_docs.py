@@ -236,29 +236,28 @@ class TestDocs(unittest.TestCase):
                        "a snooze at 70 pushes the next warning to 90"):
             self.assertIn(needle, skill, needle)
 
-    def test_skill_documents_task_alarms(self):
+    def test_skill_documents_task_active_only(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("owner_command: task",
-                       "`/task` (alarms and today's tasks)",
-                       "non-system crons only",
-                       "never the internal weekly-reset wake",
-                       "alarm_del:<cron-id>", "alarm_edit:<cron-id>",
-                       "the owner's tap on «حذف» IS the confirmation",
-                       "asks the owner in conversation for the new time",
-                       "Read `callback.data` to know which button was tapped"):
+                       "`/task` (active tasks only)",
+                       "send ONE message: the active tasks as headers",
+                       "Alarms live under `/alarms` — never show them here",
+                       "ONLY the tasks that are currently IN PROGRESS",
+                       "never the full today list, never finished tasks",
+                       "filtered to `status = 'active'`",
+                       "«الان تسک فعالی نیست.»",
+                       "ONLY when the owner explicitly asks in text",
+                       "never with buttons on the /task view"):
             self.assertIn(needle, skill, needle)
 
-    def test_skill_documents_task_today_headers(self):
+    def test_skill_documents_task_active_headers(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("Today's tasks message",
-                       "as HEADERS only — never the full log",
+        for needle in ("Active tasks message",
+                       "the active tasks as headers",
                        "activity_monitor_threads",
                        "newest first",
                        "task:<uuid>",
-                       "WITHOUT the `activity_thread:` prefix",
-                       "tasks_day:<offset>",
-                       "Next does nothing on today",
-                       "Back goes to older days"):
+                       "WITHOUT the `activity_thread:` prefix"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_task_detail_log(self):
