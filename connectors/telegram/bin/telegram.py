@@ -4399,15 +4399,23 @@ def cmd_session(a):
         with state_lock():
             st = load_state()
             rp = dict(st.get("rotation_prompt") or _blank_rotation_prompt())
+            snooze_log = None
             if a.state == "warned":
                 rp = {"state": "warned", "remind_at_handled": None,
                       "memory_mode": None, "prompt_id": secrets.token_hex(4)}
             elif a.state == "snoozed":
+                prev_rah = rp.get("remind_at_handled")
                 rah = a.remind_at_handled
                 if rah is None:
                     rah = _session(st)["handled"] + 10
+                # Monotonic: never move an existing snooze remind earlier.
+                # A no-arg snooze (handled+10) after a snooze-20 (handled+20)
+                # must not shorten the later remind.
+                if rp.get("state") == "snoozed" and _is_int(prev_rah):
+                    rah = max(prev_rah, rah)
                 rp.update({"state": "snoozed", "remind_at_handled": rah,
                            "prompt_id": None})
+                snooze_log = (rah, prev_rah)
             elif a.state == "asked_memory":
                 rp.update({"state": "asked_memory", "prompt_id": None})
             elif a.state == "confirmed":
@@ -4415,6 +4423,10 @@ def cmd_session(a):
                            "prompt_id": None})
             st["rotation_prompt"] = rp
             save_state(st)
+        if snooze_log is not None:
+            log_event("rotation_answer", action="snoozed",
+                      remind_at_handled=snooze_log[0],
+                      prev_remind_at_handled=snooze_log[1])
         out({"ok": True, "rotation_prompt": rp, "prompt_id": rp.get("prompt_id")})
         return
     if a.action == "confirm-rotate":

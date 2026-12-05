@@ -201,6 +201,15 @@ class TestDocs(unittest.TestCase):
                        "confirmation"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_not_now_only_while_warned(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("This rule applies ONLY while the prompt state is "
+                       "`warned`",
+                       "check the delivered `rotation_prompt` state first",
+                       "an ordinary message is just a message, not a warning "
+                       "answer"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_snooze_definition(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("only postpones by 20 messages",
