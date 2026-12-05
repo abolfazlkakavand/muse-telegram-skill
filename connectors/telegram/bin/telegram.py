@@ -1920,36 +1920,53 @@ def _reply_extras(a, payload, *, include_reply_to=True):
         payload["disable_notification"] = True
 
 
-def _buttons(specs):
-    if not specs:
+def _one_button(spec):
+    raw_label, sep, raw_target = spec.partition("|")
+    if not sep or any(c in "\r\n" for c in raw_target):
+        raise CliError(
+            f"bad --button {spec!r}; use 'Label|https://url' or 'Label|cb:data'", 2)
+    label, trunc = clean(raw_label.strip(), 64)
+    label = label.strip()
+    target = raw_target.strip()
+    if not label or trunc:
+        raise CliError(
+            f"bad --button {spec!r}; use 'Label|https://url' or 'Label|cb:data'", 2)
+    if target.startswith("cb:"):
+        cb_data = target[3:].strip()
+        cb_clean, _ = clean(cb_data, 200)
+        if (not cb_data or cb_clean != cb_data
+                or len(cb_data.encode("utf-8")) > 64):
+            raise CliError(
+                f"bad --button callback data {spec!r}; must be 1-64 UTF-8 bytes", 2)
+        return {"text": label, "callback_data": cb_data}
+    parsed = urllib.parse.urlsplit(target)
+    if (parsed.scheme != "https" or not parsed.netloc
+            or len(target) > 1000 or any(c.isspace() or ord(c) < 32 for c in target)):
+        raise CliError(
+            f"bad --button {spec!r}; use 'Label|https://url' or 'Label|cb:data'", 2)
+    return {"text": label, "url": target}
+
+
+def _buttons(specs, row_specs=None):
+    """Build an inline keyboard: each --button is its own row; each
+    --button-row is one row of buttons (specs separated by ';', at most 8)."""
+    if specs is None and row_specs is None:
         return None
-    rows = []
-    for s in specs:
-        raw_label, sep, raw_target = s.partition("|")
-        if not sep or any(c in "\r\n" for c in raw_target):
+    rows = [[_one_button(s)] for s in (specs or [])]
+    for row_spec in (row_specs or []):
+        parts = [p.strip() for p in row_spec.split(";")]
+        parts = [p for p in parts if p]
+        if not parts:
             raise CliError(
-                f"bad --button {s!r}; use 'Label|https://url' or 'Label|cb:data'", 2)
-        label, trunc = clean(raw_label.strip(), 64)
-        label = label.strip()
-        target = raw_target.strip()
-        if not label or trunc:
+                f"bad --button-row {row_spec!r}; give at least one button",
+                2)
+        if len(parts) > 8:
             raise CliError(
-                f"bad --button {s!r}; use 'Label|https://url' or 'Label|cb:data'", 2)
-        if target.startswith("cb:"):
-            cb_data = target[3:].strip()
-            cb_clean, _ = clean(cb_data, 200)
-            if (not cb_data or cb_clean != cb_data
-                    or len(cb_data.encode("utf-8")) > 64):
-                raise CliError(
-                    f"bad --button callback data {s!r}; must be 1-64 UTF-8 bytes", 2)
-            rows.append([{"text": label, "callback_data": cb_data}])
-            continue
-        parsed = urllib.parse.urlsplit(target)
-        if (parsed.scheme != "https" or not parsed.netloc
-                or len(target) > 1000 or any(c.isspace() or ord(c) < 32 for c in target)):
-            raise CliError(
-                f"bad --button {s!r}; use 'Label|https://url' or 'Label|cb:data'", 2)
-        rows.append([{"text": label, "url": target}])
+                f"bad --button-row {row_spec!r}; at most 8 buttons per row",
+                2)
+        rows.append([_one_button(p) for p in parts])
+    if not rows:
+        raise CliError("no buttons given", 2)
     return {"inline_keyboard": rows}
 
 
@@ -2001,17 +2018,17 @@ def cmd_send(a):
     start = a.from_part - 1
     if start >= len(parts):
         raise CliError(f"--from-part {a.from_part} is beyond the last part ({len(parts)})", 2)
-    markup = _buttons(a.button)
+    markup = _buttons(a.button, a.button_row)
     plan = _ack_plan(a)
     preview_text = text if start == 0 else "\n\n".join(parts[start:])
     btn_preview = []
     if markup:
         for row in markup["inline_keyboard"]:
-            btn = row[0]
-            if "url" in btn:
-                btn_preview.append({"label": btn["text"], "url": btn["url"]})
-            else:
-                btn_preview.append({"label": btn["text"], "callback_data": btn["callback_data"]})
+            for btn in row:
+                if "url" in btn:
+                    btn_preview.append({"label": btn["text"], "url": btn["url"]})
+                else:
+                    btn_preview.append({"label": btn["text"], "callback_data": btn["callback_data"]})
     require_confirm(a, {"action": "send", "chat_id": cid, "parts": len(parts),
                         "from_part": start + 1, "format": a.format,
                         "buttons": btn_preview,
@@ -2349,6 +2366,7 @@ BOT_COMMANDS = [
     {"command": "clear", "description": "Clear stuck inbox messages for this chat"},
     {"command": "used", "description": "Show weekly usage (private, wakes Muse)"},
     {"command": "task", "description": "Show active tasks (private, wakes Muse)"},
+    {"command": "alarms", "description": "Show alarms (private, wakes Muse)"},
 ]
 MAX_DELIVERIES = 3
 HB_STALE = 120
@@ -2375,9 +2393,9 @@ NOTE_MAX_QUOTE_CHARS = 200
 USAGE_WEEKLY_THRESHOLDS = (20, 40, 60, 80, 95, 100)
 USAGE_TOKEN_THRESHOLDS = (95, 100)
 _OWNER_CMD_RE = re.compile(
-    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task)(?:@(\w+))?(?:\s+(confirm))?$")
+    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms)(?:@(\w+))?(?:\s+(confirm))?$")
 _MUSE_RE = re.compile(r"(?i)(?:^|(?<!\w))/muse(?:@(\w+))?(?!\w)")
-_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task")
+_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms")
 _NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear")
 HELP_TEXT = (
     "Owner commands:\n"
@@ -2392,7 +2410,8 @@ HELP_TEXT = (
     "/memory - show saved memory notes (private chat only)\n"
     "/clear - clear stuck inbox messages (requires /clear confirm)\n"
     "/used - show weekly usage (private chat only, wakes Muse)\n"
-    "/task - show active tasks (private chat only, wakes Muse)"
+    "/task - show active tasks (private chat only, wakes Muse)\n"
+    "/alarms - show alarms (private chat only, wakes Muse)"
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")
@@ -3291,6 +3310,15 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     private_only_ignored += 1
                     continue
                 m["owner_command"] = "task"
+                st["delivered"][str(m["update_id"])] = {
+                    "msg": m, "n": 0, "until": 0, "arrived_at": now}
+                new.append(m)
+                continue
+            if cmd_name == "alarms":
+                if not m["from_owner"] or m["chat_type"] != "private":
+                    private_only_ignored += 1
+                    continue
+                m["owner_command"] = "alarms"
                 st["delivered"][str(m["update_id"])] = {
                     "msg": m, "n": 0, "until": 0, "arrived_at": now}
                 new.append(m)
@@ -5095,6 +5123,9 @@ def build_parser():
     sp.add_argument("--format", choices=sorted(_PARSE), default="plain")
     sp.add_argument("--button", action="append",
                     metavar="'Label|https://url' or 'Label|cb:data'")
+    sp.add_argument("--button-row", action="append",
+                    metavar="'Label|cb:data ; Label|cb:data'",
+                    help="one row of buttons, specs separated by ';'")
     sp.add_argument("--no-preview", action="store_true")
     sp.add_argument("--typing", action="store_true")
     sp.add_argument("--from-part", type=int, default=1,

@@ -121,11 +121,11 @@ class TestDocs(unittest.TestCase):
 
     def test_bot_menu_commands_match_code_and_docs(self):
         cmds = [c["command"] for c in tg.BOT_COMMANDS]
-        self.assertEqual(len(cmds), 12)
+        self.assertEqual(len(cmds), 13)
         self.assertEqual(
             cmds,
             ["start", "pair", "status", "stop", "new", "help",
-             "chats", "events", "memory", "clear", "used", "task"])
+             "chats", "events", "memory", "clear", "used", "task", "alarms"])
         for doc in ("README.md", os.path.join("connectors", "telegram", "SKILL.md")):
             text = read(doc)
             for cmd in cmds:
@@ -234,6 +234,23 @@ class TestDocs(unittest.TestCase):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("only postpones by 20 messages",
                        "a snooze at 70 pushes the next warning to 90"):
+            self.assertIn(needle, skill, needle)
+
+    def test_skill_documents_alarms(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("owner_command: alarms",
+                       "`/alarms`",
+                       "⏰ آلارم‌ها",
+                       "کدوم رو می‌خوای؟",
+                       "alarm:<cron-id>",
+                       "non-system crons only",
+                       "never the internal weekly-reset wake",
+                       "❌ حذف", "✏️ تغییر",
+                       "IN ONE ROW, side by side, never stacked",
+                       "--button-row",
+                       "the owner's tap on «حذف» IS the confirmation",
+                       "asks the owner in conversation for the new time",
+                       "Read `callback.data` to know which button was tapped"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_task_active_only(self):
