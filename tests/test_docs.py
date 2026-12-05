@@ -294,6 +294,16 @@ class TestDocs(unittest.TestCase):
                        "act on it in the same turn, do not queue it behind the job"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_main_chat_uses_main_memory(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("**Main chat:**",
+                       "answer from Muse's own main memory (MEMORY.md, already in your context)",
+                       "do NOT use or build the skill's own `memory.md`",
+                       "The skill's `memory.md` is only for side chats",
+                       "**Main-chat exception:**",
+                       "skip this step — do not build or write the skill's `memory.md` at rotation"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_memory_question(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Memory question after confirmation",
