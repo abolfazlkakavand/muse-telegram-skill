@@ -79,3 +79,18 @@ class TestTaskCommand(W):
             "--text", "x" * 4001, "--confirm")
         self.assertEqual(code_long, 2)
         self.assertIn("1-4000", err_long["error"])
+
+    def test_cancel_callback_is_delivered_to_the_agent(self):
+        from test_c1_callbacks_menu import cb_update
+        self.pair()
+        kb = [[{"text": "لغو", "callback_data": "cancel"}]]
+        self.fake.updates.append(
+            cb_update(10, 111, "cancel", buttons=kb, cb_id="cq-cancel"))
+        code, res, _ = self.watch()
+        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        m = res["messages"][0]
+        self.assertTrue(m["from_owner"])
+        self.assertEqual(m["callback"]["data"], "cancel")
+        self.assertEqual(m["callback"]["message_id"], 50)
+        ans = [b for meth, b, _ in self.fake.calls if meth == "answerCallbackQuery"]
+        self.assertTrue(any(a["callback_query_id"] == "cq-cancel" for a in ans))

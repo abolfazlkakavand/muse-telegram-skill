@@ -283,6 +283,17 @@ class TestDocs(unittest.TestCase):
                        "remove it from the in-progress list"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_task_cancel_button(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Cancel button",
+                       "ONLY under fresh, in-progress messages",
+                       "Never put it under old completed messages",
+                       "REALLY stop the work",
+                       "never just hide the message while the work continues",
+                       "«لغو شد»",
+                       "act on it in the same turn, do not queue it behind the job"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_memory_question(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Memory question after confirmation",
