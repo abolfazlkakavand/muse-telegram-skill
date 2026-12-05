@@ -162,6 +162,14 @@ class TestDocs(unittest.TestCase):
                        "it is never skipped"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_mid_job_interrupt(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("answer the new message promptly and briefly first",
+                       "resume the long job where it left off",
+                       "never hold the new message for later",
+                       "never drop or restart the long job"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_rotation_warning(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("should_warn", "set-rotation-prompt --state warned",
