@@ -24,7 +24,7 @@ class TestCompactJson(Base):
         self.assertNotIn("\n", raw.strip())
 
     def test_persian_is_not_escaped(self):
-        raw = _capture_out({"text": "سلام حاجی"})
+        raw = _capture_out({"text": "سلام دنیا"})
         self.assertIn("سلام", raw)
         self.assertNotIn("\\u", raw)
 
