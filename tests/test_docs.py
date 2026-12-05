@@ -283,7 +283,7 @@ class TestDocs(unittest.TestCase):
                        "ONLY the tasks that are currently IN PROGRESS",
                        "never the full today list, never finished tasks",
                        "Recency rule",
-                       "within the last 2 hours (7200 seconds)",
+                       "within the last 8 hours (28800 seconds)",
                        "never the raw count of `status = 'active'` rows",
                        "«الان تسک فعالی نیست.»",
                        "ONLY when the owner explicitly asks in text",

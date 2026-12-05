@@ -4,14 +4,14 @@ The platform never flips finished work to `finished`, so threads with
 status = 'active' pile up for days after their work ended (verified live
 2026-12-05: 11 of 12 'active' threads were dead, last action Nov 26-Dec 4,
 while only the live Telegram session had fresh actions). /task therefore
-shows a thread ONLY if its most recent action is within the last 2 hours
-(7200 seconds) of now; last real activity is the truth.
+shows a thread ONLY if its most recent action is within the last 8 hours
+(28800 seconds) of now; last real activity is the truth.
 
 The SKILL.md query is Postgres (schema-qualified, `::timestamptz`,
-`now() - interval '2 hours'`). The executable test below runs the same
+`now() - interval '8 hours'`). The executable test below runs the same
 query shape — same JOIN / GROUP BY / HAVING structure, same status filter
 — against an in-memory SQLite database seeded with fixture threads, with
-the 2-hour threshold passed in as an ISO parameter (all fixture times are
+the 8-hour threshold passed in as an ISO parameter (all fixture times are
 Z-normalised ISO strings, so lexicographic comparison is chronological).
 """
 import os
@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Fixed "now" so the fixtures are deterministic, not time-of-run dependent.
 NOW = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
-WINDOW = timedelta(hours=2)
+WINDOW = timedelta(hours=8)
 
 # Same shape as the SKILL.md Postgres query; the threshold is a parameter
 # because SQLite has no `now() - interval` spelling.
@@ -88,9 +88,9 @@ class TestTaskRecencyFilter(unittest.TestCase):
             ("a2", "live-session", "Sent reply", "success",
              _iso(NOW - timedelta(minutes=60))),
             ("a3", "recent-worker", "Did work", "success",
-             _iso(NOW - timedelta(minutes=119))),
+             _iso(NOW - timedelta(minutes=479))),
             ("a4", "stale-worker", "Did work", "success",
-             _iso(NOW - timedelta(minutes=121))),
+             _iso(NOW - timedelta(minutes=541))),
             ("a5", "dead-week", "Did work", "success",
              _iso(NOW - timedelta(days=9))),
             ("a6", "finished-recent", "Did work", "success",
@@ -111,7 +111,7 @@ class TestTaskRecencyFilter(unittest.TestCase):
 
     def test_stale_active_thread_is_hidden(self):
         names = [row[1] for row in self._shown()]
-        self.assertNotIn("Stale worker", names)      # last action 121 min ago
+        self.assertNotIn("Stale worker", names)      # last action 541 min ago
         self.assertNotIn("Start Telegram watch", names)  # last action 9 days ago
 
     def test_active_thread_with_no_actions_is_hidden(self):
@@ -123,7 +123,7 @@ class TestTaskRecencyFilter(unittest.TestCase):
         names = [row[1] for row in rows]
         # The answering thread itself: fresh action 1 minute ago.
         self.assertIn("Send Telegram alerts and tasks", names)
-        # Just inside the 2-hour window (119 minutes).
+        # Just inside the 8-hour window (479 minutes).
         self.assertIn("Recent worker", names)
         # Newest first by last action: the live session acted most recently.
         self.assertEqual(names[0], "Send Telegram alerts and tasks")
@@ -154,11 +154,11 @@ class TestTaskRecencyRuleDocumented(unittest.TestCase):
             skill = fh.read()
         for needle in (
                 "Recency rule",
-                "within the last 2 hours (7200 seconds)",
+                "within the last 8 hours (28800 seconds)",
                 "last real activity is the truth",
                 "activity_monitor_thread_actions",
                 "MAX(a.created_at)",
-                "now() - interval '2 hours'",
+                "now() - interval '8 hours'",
                 "never the raw count of `status = 'active'` rows",
                 "A thread with no actions at all has no evidence of activity",
                 "always has a fresh action, so it stays visible"):
