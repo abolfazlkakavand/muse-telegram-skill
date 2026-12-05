@@ -236,6 +236,18 @@ class TestDocs(unittest.TestCase):
                        "a snooze at 70 pushes the next warning to 90"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_telegram_reply_formatting(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Reply formatting",
+                       "like the Muse app",
+                       "a short title line",
+                       "blank line",
+                       "bold headers or bullets",
+                       "one idea per line",
+                       "emojis sparingly",
+                       "never a wall of unbroken plain text"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_alarms(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("owner_command: alarms",
