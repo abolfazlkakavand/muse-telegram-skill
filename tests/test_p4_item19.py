@@ -192,6 +192,21 @@ class TestGroupRole(W):
         self.assertNotIn("-100500", st["group_role"])
         self.assertNotIn(-100500, st["allowed_chats"])
 
+    def test_group_removed_clears_group_schedules(self):
+        self._join()
+        code, res, _ = self.run_cli("config", "set", "timezone", "Asia/Tehran")
+        self.assertEqual(code, 0, res)
+        code, res, _ = self.run_cli("schedule", "add", "--daily", "09:00",
+                                    "--text", "group summary",
+                                    "--chat-id", "-100500", "--confirm")
+        self.assertEqual(code, 0, res)
+        st = tg.load_state()
+        self.assertEqual(len(st["schedules"]), 1)
+        self.assertEqual(st["schedules"][0]["chat_id"], -100500)
+        self.fake.updates.append(member_update(12, -100500, 42, "member", "kicked", title="Dev"))
+        self.watch()
+        self.assertEqual(tg.load_state()["schedules"], [])
+
     def test_normalize_group_role(self):
         st = tg._normalize_state({"group_role": {
             "-100500": {"role": "control", "control_tasks": ["گزارش روزانه"],

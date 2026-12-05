@@ -283,7 +283,9 @@ class TestDocs(unittest.TestCase):
                        "group task run",
                        "never copy the task text into it",
                        "execution reads only the registered task list",
-                       "owner_command: group_tasks"):
+                       "owner_command: group_tasks",
+                       "--chat-id <group_chat_id>",
+                       "cannot work while the group mode is `owner`"):
             self.assertIn(needle, skill, needle)
 
 
