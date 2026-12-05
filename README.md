@@ -39,6 +39,8 @@ Follow the skill's Auth section: open the secure credential form for my bot toke
 6. Muse will ask permission to install a small watchdog script. **Answer yes.** It is about 50 lines, runs `hook-check` every 60 seconds, and has no network access and no secrets. Muse requires your explicit approval for any executable script, so it will not install it without a yes. If you say no, everything still works, but the watchman stops whenever Muse restarts and you must say "Telegram mode on" again.
 7. Send your bot a message. Send `/status` to see the watchman, the session and the watchdog.
 
+**Main chat or side chat?** If you want the main chat to stay clean, open a dedicated side chat and connect the bot there (step 5). If you want all your work — in the app and in Telegram — to reach each other and be one, connect the bot to the main chat instead.
+
 ## Using it
 
 | You say | What happens |

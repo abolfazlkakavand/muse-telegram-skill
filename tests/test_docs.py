@@ -144,6 +144,16 @@ class TestDocs(unittest.TestCase):
         self.assertIn("leaveChat", security)
         self.assertNotIn("Pairing is the only way a chat becomes trusted", skill)
 
+    def test_readme_documents_main_vs_side_chat_choice(self):
+        readme = read("README.md")
+        for needle in ("Main chat or side chat?",
+                       "If you want the main chat to stay clean, open a "
+                       "dedicated side chat and connect the bot there",
+                       "If you want all your work — in the app and in "
+                       "Telegram — to reach each other and be one, connect "
+                       "the bot to the main chat instead"):
+            self.assertIn(needle, readme, needle)
+
     def test_skill_documents_hot_mode_rules(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Hot mode", "yield_ms=120000", "up to 120 seconds",
