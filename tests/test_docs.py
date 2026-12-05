@@ -187,6 +187,14 @@ class TestDocs(unittest.TestCase):
                        "rot:change:", "rot:later:", "rot:snooze:"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_rotation_warning_side_chats_only(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("Rotation warning (side chats only)",
+                       "config set rotation_warning false",
+                       "the main chat summarizes itself",
+                       "leave the warning enabled (the default is true)"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_rotation_guard(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("ROTATE only after the owner confirmed",

@@ -520,6 +520,11 @@ def _normalize_config(raw_cfg, issues):
                 clean_cfg[k] = v.strip()
             else:
                 issues.append("config.timezone")
+        elif k == "rotation_warning":
+            if isinstance(v, bool):
+                clean_cfg[k] = v
+            else:
+                issues.append("config.rotation_warning")
         else:
             lo, hi = CONFIG_RULES[k]
             if _is_int(v) and lo <= v <= hi:
@@ -2322,7 +2327,7 @@ DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 5,
                   "batch_wait_text": 1, "batch_wait_media": 2,
                   "lease_seconds": 600, "max_errors": 0, "memory_max_chars": 3500,
                   "timezone": None, "group_rate_per_sender": 10,
-                  "group_rate_per_group": 40}
+                  "group_rate_per_group": 40, "rotation_warning": True}
 CONFIG_RULES = {"rotate_after": (10, 500), "batch_wait": (0, 10),
                 "batch_wait_text": (0, 10), "batch_wait_media": (0, 10),
                 "lease_seconds": (60, 1800), "max_errors": (0, 100),
@@ -3791,7 +3796,7 @@ def _deliver():
     rah = rp.get("remind_at_handled")
     projected = s["handled"] + len(due)
     has_new = any(m.get("owner_command") == "new" for m in due)
-    should_warn = (not has_new and (
+    should_warn = bool(cfg(st, "rotation_warning")) and (not has_new and (
         (projected >= limit and rp_state == "none")
         or (rp_state == "snoozed" and _is_int(rah) and projected >= rah)))
     should_rotate = projected >= limit or has_new
@@ -4819,6 +4824,14 @@ def cmd_config(a):
                         f"unknown timezone {val!r} (or system tzdata is missing)", 2,
                         hint="Use an IANA timezone name such as Asia/Tehran or Europe/Berlin.")
                 parsed = val.strip()
+            elif key == "rotation_warning":
+                low = val.strip().lower()
+                if low == "true":
+                    parsed = True
+                elif low == "false":
+                    parsed = False
+                else:
+                    raise CliError("rotation_warning must be true or false", 2)
             else:
                 lo, hi = CONFIG_RULES[key]
                 try:
