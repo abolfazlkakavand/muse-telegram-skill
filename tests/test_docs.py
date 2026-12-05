@@ -304,6 +304,15 @@ class TestDocs(unittest.TestCase):
                        "skip this step — do not build or write the skill's `memory.md` at rotation"):
             self.assertIn(needle, skill, needle)
 
+    def test_skill_documents_rotation_state_check_before_warning_answer(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        for needle in ("**Check `session.should_warn` first:**",
+                       "before treating any message as an answer to the rotation warning",
+                       "if it is false, the warning was already answered",
+                       "a button tap the watchman handled silently, with no agent wake",
+                       "must never be treated as \"not now\" or snoozed"):
+            self.assertIn(needle, skill, needle)
+
     def test_skill_documents_memory_question(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Memory question after confirmation",
