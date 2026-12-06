@@ -437,12 +437,18 @@ def _blank_state():
             "held_notified": [], "schedules": [], "group_mode": {},
             "group_allowlist": {}, "group_rate": {}, "menu_hash": None,
             "clear_pending": {}, "rotation_prompt": _blank_rotation_prompt(),
-            "refresh_watermark": 0, "group_role": {}, "usage": _blank_usage()}
+            "refresh_watermark": 0, "group_role": {}, "usage": _blank_usage(),
+            "browser": _blank_browser()}
 
 
 def _blank_group_role():
     return {"role": None, "control_tasks": [], "awaiting_tasks": False,
             "awaiting_since": None}
+
+
+def _blank_browser():
+    return {"task_id": None, "url": None, "title": None,
+            "opened_at": None, "last_shot_at": None, "chat_id": None}
 
 
 def _blank_usage():
@@ -878,6 +884,38 @@ def _normalize_state(raw, issues=None):
     elif raw_usage is not None:
         issues.append("usage")
     st["usage"] = usage
+    raw_browser = st.get("browser")
+    browser = _blank_browser()
+    if isinstance(raw_browser, dict):
+        tid = raw_browser.get("task_id")
+        if tid is None or isinstance(tid, str):
+            browser["task_id"] = tid
+        else:
+            issues.append("browser.task_id")
+        url = raw_browser.get("url")
+        if url is None or isinstance(url, str):
+            browser["url"] = url
+        else:
+            issues.append("browser.url")
+        title = raw_browser.get("title")
+        if title is None or isinstance(title, str):
+            browser["title"] = title
+        else:
+            issues.append("browser.title")
+        for key in ("opened_at", "last_shot_at"):
+            val = raw_browser.get(key)
+            if val is None or _is_num(val):
+                browser[key] = float(val) if val is not None else None
+            else:
+                issues.append(f"browser.{key}")
+        cid = raw_browser.get("chat_id")
+        if cid is None or _is_int(cid):
+            browser["chat_id"] = cid
+        else:
+            issues.append("browser.chat_id")
+    elif raw_browser is not None:
+        issues.append("browser")
+    st["browser"] = browser
     if st.get("menu_hash") is not None and not isinstance(st.get("menu_hash"), str):
         issues.append("menu_hash")
         st["menu_hash"] = None
@@ -2367,6 +2405,7 @@ BOT_COMMANDS = [
     {"command": "used", "description": "Show weekly usage (private, wakes Muse)"},
     {"command": "task", "description": "Show active tasks (private, wakes Muse)"},
     {"command": "alarms", "description": "Show alarms (private, wakes Muse)"},
+    {"command": "browser", "description": "Open the browser with screenshots (private, wakes Muse)"},
 ]
 MAX_DELIVERIES = 3
 HB_STALE = 120
@@ -2393,9 +2432,9 @@ NOTE_MAX_QUOTE_CHARS = 200
 USAGE_WEEKLY_THRESHOLDS = (20, 40, 60, 80, 95, 100)
 USAGE_TOKEN_THRESHOLDS = (95, 100)
 _OWNER_CMD_RE = re.compile(
-    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms)(?:@(\w+))?(?:\s+(confirm))?$")
+    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms|browser)(?:@(\w+))?(?:\s+(confirm))?$")
 _MUSE_RE = re.compile(r"(?i)(?:^|(?<!\w))/muse(?:@(\w+))?(?!\w)")
-_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms")
+_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms", "browser")
 _NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear")
 HELP_TEXT = (
     "Owner commands:\n"
@@ -2411,7 +2450,8 @@ HELP_TEXT = (
     "/clear - clear stuck inbox messages (requires /clear confirm)\n"
     "/used - show weekly usage (private chat only, wakes Muse)\n"
     "/task - show active tasks (private chat only, wakes Muse)\n"
-    "/alarms - show alarms (private chat only, wakes Muse)"
+    "/alarms - show alarms (private chat only, wakes Muse)\n"
+    "/browser - open the browser with screenshots (private chat only, wakes Muse)"
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")
@@ -3319,6 +3359,15 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     private_only_ignored += 1
                     continue
                 m["owner_command"] = "alarms"
+                st["delivered"][str(m["update_id"])] = {
+                    "msg": m, "n": 0, "until": 0, "arrived_at": now}
+                new.append(m)
+                continue
+            if cmd_name == "browser":
+                if not m["from_owner"] or m["chat_type"] != "private":
+                    private_only_ignored += 1
+                    continue
+                m["owner_command"] = "browser"
                 st["delivered"][str(m["update_id"])] = {
                     "msg": m, "n": 0, "until": 0, "arrived_at": now}
                 new.append(m)
@@ -4792,6 +4841,91 @@ def _usage_record(a):
     out({"ok": True, "alerts": alerts, "usage": usage})
 
 
+BROWSER_SHOTS_DIRNAME = "browser-shots"
+BROWSER_SHOTS_KEEP = 20
+
+
+def browser_shots_dir():
+    """Folder for browser screenshots, under the sendable workspace root.
+
+    It is deliberately NOT under the skill's state folder: safe_file refuses
+    to send anything from there. The agent copies each fresh screenshot
+    (.hatch-browser/snapshots/<task>/<timestamp>/look.0.jpg, a hidden folder
+    that also cannot be sent directly) here and sends it with send-photo.
+    """
+    root = os.environ.get("TELEGRAM_SKILL_FILES_ROOT") or os.path.expanduser(
+        "~/workspace")
+    return os.path.join(root, BROWSER_SHOTS_DIRNAME)
+
+
+def _prune_browser_shots(d=None, keep=BROWSER_SHOTS_KEEP):
+    """Delete all but the newest `keep` screenshots in the shots folder."""
+    d = d or browser_shots_dir()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    files = []
+    for name in names:
+        p = os.path.join(d, name)
+        try:
+            if os.path.isfile(p):
+                files.append((os.path.getmtime(p), p))
+        except OSError:
+            continue
+    files.sort()
+    removed = 0
+    for _, p in files[:max(0, len(files) - keep)]:
+        try:
+            os.unlink(p)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def cmd_browser(a):
+    if a.action == "status":
+        st = load_state()
+        b = st.get("browser") or _blank_browser()
+        out({"ok": True, "browser": b, "open": bool(b.get("task_id"))})
+        return
+    if a.action == "set":
+        if not a.task_id or not a.task_id.strip():
+            raise CliError(
+                "browser set needs --task-id ID", 2,
+                hint="browser set --task-id <id> [--url <url>] "
+                     "[--title <t>] [--chat-id <n>]")
+        with state_lock():
+            st = load_state()
+            b = dict(st.get("browser") or _blank_browser())
+            if not b.get("task_id"):
+                b["opened_at"] = time.time()
+            b["task_id"] = a.task_id.strip()
+            if a.url is not None:
+                b["url"] = a.url
+            if a.title is not None:
+                b["title"] = a.title
+            if a.chat_id is not None:
+                b["chat_id"] = a.chat_id
+            b["last_shot_at"] = time.time()
+            st["browser"] = b
+            save_state(st)
+        pruned = _prune_browser_shots()
+        log_event("browser_set", task_id=b["task_id"])
+        out({"ok": True, "browser": b, "pruned": pruned})
+        return
+    if a.action == "clear":
+        with state_lock():
+            st = load_state()
+            st["browser"] = _blank_browser()
+            save_state(st)
+        log_event("browser_clear")
+        out({"ok": True, "browser": _blank_browser()})
+        return
+    raise CliError("browser: browser status|set|clear", 2)
+
+
 def cmd_usage(a):
     if a.action == "record":
         _usage_record(a)
@@ -5228,6 +5362,16 @@ def build_parser():
                     help="additional tokens used, 0-100 (for usage record)")
     sp.add_argument("--tokens-left", default=None,
                     help="additional tokens left, as text (for usage record)")
+    sp = add("browser", cmd_browser, "browser session state (screenshots mode)")
+    sp.add_argument("action", choices=["status", "set", "clear"])
+    sp.add_argument("--task-id", default=None,
+                    help="browser task id (for browser set)")
+    sp.add_argument("--url", default=None,
+                    help="current page url (for browser set)")
+    sp.add_argument("--title", default=None,
+                    help="current page title (for browser set)")
+    sp.add_argument("--chat-id", type=int, default=None,
+                    help="owner private chat id (for browser set)")
     sp = add("config", cmd_config, "show or change settings")
     sp.add_argument("action", choices=["show", "set"])
     sp.add_argument("key", nargs="?")

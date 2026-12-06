@@ -53,7 +53,7 @@ class TestSkillReviewFixes(unittest.TestCase):
                        "answer it only from facts written in the registered task",
                        "carry out only the report, summary, reminder or repeated-question part",
                        "are removed automatically; check `schedule list`",
-                       "All three wake commands (`/new`, `/used` and `/task`) work only in a private chat"):
+                       "All five wake commands (`/new`, `/used`, `/task`, `/alarms` and `/browser`) work only in a private chat"):
             self.assertIn(needle, self.skill, needle)
         self.assertNotIn("they are not removed automatically", self.skill)
         self.assertNotIn("send the same three `gm:` buttons", self.skill)

@@ -27,6 +27,8 @@ CALLBACK_SHAPES = [
     ("group role control", f"gr:{LONG_CHAT_ID}:control"),
     ("group mode allowlist", f"gm:{LONG_CHAT_ID}:allowlist"),
     ("clear confirm", f"clr:{LONG_CHAT_ID}:yes"),
+    ("browser answer 1", "brw:1"),
+    ("browser answer 12", "brw:12"),
 ]
 
 

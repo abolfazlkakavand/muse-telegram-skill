@@ -121,11 +121,12 @@ class TestDocs(unittest.TestCase):
 
     def test_bot_menu_commands_match_code_and_docs(self):
         cmds = [c["command"] for c in tg.BOT_COMMANDS]
-        self.assertEqual(len(cmds), 13)
+        self.assertEqual(len(cmds), 14)
         self.assertEqual(
             cmds,
             ["start", "pair", "status", "stop", "new", "help",
-             "chats", "events", "memory", "clear", "used", "task", "alarms"])
+             "chats", "events", "memory", "clear", "used", "task", "alarms",
+             "browser"])
         for doc in ("README.md", os.path.join("connectors", "telegram", "SKILL.md")):
             text = read(doc)
             for cmd in cmds:
