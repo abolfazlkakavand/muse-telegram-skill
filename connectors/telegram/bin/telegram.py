@@ -438,7 +438,8 @@ def _blank_state():
             "group_allowlist": {}, "group_rate": {}, "menu_hash": None,
             "clear_pending": {}, "rotation_prompt": _blank_rotation_prompt(),
             "refresh_watermark": 0, "group_role": {}, "usage": _blank_usage(),
-            "browser": _blank_browser()}
+            "browser": _blank_browser(),
+            "server_browser": _blank_server_browser()}
 
 
 def _blank_group_role():
@@ -449,6 +450,19 @@ def _blank_group_role():
 def _blank_browser():
     return {"task_id": None, "url": None, "title": None,
             "opened_at": None, "last_shot_at": None, "chat_id": None}
+
+
+def _blank_server_browser():
+    """Live browser on the owner's own server (relay session).
+
+    The relay secret is stored here too, but it is NEVER printed: status
+    and set outputs strip it (see _public_server_browser). The bot token
+    never goes on the server; the relay authenticates Muse with this
+    secret instead.
+    """
+    return {"session_id": None, "token": None, "url": None,
+            "title": None, "control": None, "opened_at": None,
+            "chat_id": None, "secret": None}
 
 
 def _blank_usage():
@@ -504,6 +518,24 @@ def _valid_timezone(name):
         return False
 
 
+def _valid_relay_url(value):
+    """Relay base URL: https, or plain http only on loopback (local tests
+    and a relay reached on localhost). A relay on the open internet must
+    always be https — the session token and the relay secret cross it."""
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    if not value or len(value) > 1000 or any(c.isspace() for c in value):
+        return False
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme == "https":
+        return bool(parsed.netloc)
+    if parsed.scheme == "http":
+        host = (parsed.hostname or "").lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    return False
+
+
 def _normalize_config(raw_cfg, issues):
     if not isinstance(raw_cfg, dict):
         if raw_cfg is not None:
@@ -531,6 +563,13 @@ def _normalize_config(raw_cfg, issues):
                 clean_cfg[k] = v
             else:
                 issues.append("config.rotation_warning")
+        elif k == "relay_url":
+            if v is None:
+                clean_cfg[k] = None
+            elif _valid_relay_url(v):
+                clean_cfg[k] = v.strip()
+            else:
+                issues.append("config.relay_url")
         else:
             lo, hi = CONFIG_RULES[k]
             if _is_int(v) and lo <= v <= hi:
@@ -916,6 +955,33 @@ def _normalize_state(raw, issues=None):
     elif raw_browser is not None:
         issues.append("browser")
     st["browser"] = browser
+    raw_server_browser = st.get("server_browser")
+    server_browser = _blank_server_browser()
+    if isinstance(raw_server_browser, dict):
+        for key in ("session_id", "token", "url", "title", "secret"):
+            val = raw_server_browser.get(key)
+            if val is None or isinstance(val, str):
+                server_browser[key] = val
+            else:
+                issues.append(f"server_browser.{key}")
+        ctl = raw_server_browser.get("control")
+        if ctl is None or ctl in ("muse", "user"):
+            server_browser["control"] = ctl
+        else:
+            issues.append("server_browser.control")
+        val = raw_server_browser.get("opened_at")
+        if val is None or _is_num(val):
+            server_browser["opened_at"] = float(val) if val is not None else None
+        else:
+            issues.append("server_browser.opened_at")
+        cid = raw_server_browser.get("chat_id")
+        if cid is None or _is_int(cid):
+            server_browser["chat_id"] = cid
+        else:
+            issues.append("server_browser.chat_id")
+    elif raw_server_browser is not None:
+        issues.append("server_browser")
+    st["server_browser"] = server_browser
     if st.get("menu_hash") is not None and not isinstance(st.get("menu_hash"), str):
         issues.append("menu_hash")
         st["menu_hash"] = None
@@ -1387,6 +1453,16 @@ def process_updates(st, updates, include_edited, max_chars, pair=True, migrated=
                     messages.append(_wrong_code_item(u, m, chat))
                 continue
         text, truncated = clean(m.get("text") or m.get("caption") or "", max_chars)
+        # Data sent by a Web App (Mini App): the message itself has no
+        # text, the data arrives in web_app_data instead. Treat the data
+        # as the message text so the wake carries it, and keep it under
+        # its own key so the agent can tell it came from the WebApp.
+        wad = m.get("web_app_data")
+        wad_data = ""
+        if isinstance(wad, dict):
+            wad_data, _ = clean(str(wad.get("data") or ""), 4000)
+            if wad_data and not text:
+                text = wad_data
         sender = m.get("from") or {}
         name, _ = clean(" ".join(filter(None, [sender.get("first_name"),
                                                sender.get("last_name")])), 80)
@@ -1414,6 +1490,8 @@ def process_updates(st, updates, include_edited, max_chars, pair=True, migrated=
             mgid, _ = clean(str(m.get("media_group_id")), 100)
             if mgid:
                 item["media_group_id"] = mgid
+        if wad_data:
+            item["web_app_data"] = wad_data
         if truncated:
             item["truncated"] = True
         if edited:
@@ -1977,6 +2055,17 @@ def _one_button(spec):
             raise CliError(
                 f"bad --button callback data {spec!r}; must be 1-64 UTF-8 bytes", 2)
         return {"text": label, "callback_data": cb_data}
+    if target.startswith("web_app:"):
+        # A Telegram WebApp (Mini App) button: opens the URL in the
+        # Telegram client. Only https, like a plain URL button.
+        url = target[len("web_app:"):].strip()
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.netloc
+                or len(url) > 1000 or any(c.isspace() or ord(c) < 32 for c in url)):
+            raise CliError(
+                f"bad --button web_app url {spec!r}; must be an https URL "
+                "under 1000 characters", 2)
+        return {"text": label, "web_app": {"url": url}}
     parsed = urllib.parse.urlsplit(target)
     if (parsed.scheme != "https" or not parsed.netloc
             or len(target) > 1000 or any(c.isspace() or ord(c) < 32 for c in target)):
@@ -2384,7 +2473,8 @@ DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 0,
                   "batch_wait_text": 1, "batch_wait_media": 2,
                   "lease_seconds": 600, "max_errors": 0, "memory_max_chars": 3500,
                   "timezone": None, "group_rate_per_sender": 10,
-                  "group_rate_per_group": 40, "rotation_warning": True}
+                  "group_rate_per_group": 40, "rotation_warning": True,
+                  "relay_url": None}
 CONFIG_RULES = {"rotate_after": (10, 500), "batch_wait": (0, 10),
                 "batch_wait_text": (0, 10), "batch_wait_media": (0, 10),
                 "lease_seconds": (60, 1800), "max_errors": (0, 100),
@@ -4926,6 +5016,142 @@ def cmd_browser(a):
     raise CliError("browser: browser status|set|clear", 2)
 
 
+def _public_server_browser(sb):
+    """The server_browser state without the relay secret: the secret is
+    never printed by any command output (it would land in chat history)."""
+    sb = dict(sb or _blank_server_browser())
+    sb.pop("secret", None)
+    return sb
+
+
+def _relay_request(st, method, path, data=None, timeout=15.0):
+    """One authenticated call to the owner's relay. The agent never sees
+    the relay secret: this function reads it from state and sends it as a
+    Bearer token. Raises CliError (code 5) when the relay cannot be
+    reached or answers with an error status."""
+    relay_url = cfg(st, "relay_url")
+    if not relay_url:
+        raise CliError("no relay configured", 2,
+                       hint="Set it with `config set relay_url https://<subdomain>` first.")
+    secret = (st.get("server_browser") or _blank_server_browser()).get("secret")
+    if not secret:
+        raise CliError("no relay secret stored", 2,
+                       hint="Run `server-browser set-secret` and paste the relay "
+                            "secret on stdin.")
+    url = relay_url.rstrip("/") + path
+    body = json.dumps(data).encode("utf-8") if data is not None else None
+    req = urllib.request.Request(
+        url, data=body, method=method,
+        headers={"Authorization": "Bearer " + secret,
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8") or "{}"
+            try:
+                return resp.status, json.loads(raw)
+            except ValueError:
+                raise CliError(f"relay {method} {path} returned non-JSON output", 5)
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode("utf-8") or "{}")
+        except ValueError:
+            payload = {}
+        detail = payload.get("error") if isinstance(payload, dict) else ""
+        raise CliError(f"relay {method} {path} failed: HTTP {e.code}"
+                       + (f" {detail}" if detail else ""), 5)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise CliError(f"relay {method} {path} failed: cannot reach "
+                       f"{relay_url} ({e})", 5)
+
+
+def cmd_server_browser(a):
+    if a.action == "status":
+        st = load_state()
+        sb = st.get("server_browser") or _blank_server_browser()
+        out({"ok": True, "server_browser": _public_server_browser(sb),
+             "open": bool(sb.get("session_id")),
+             "relay_url": cfg(st, "relay_url"),
+             "secret_set": bool(sb.get("secret"))})
+        return
+    if a.action == "set":
+        if not a.session_id or not a.session_id.strip():
+            raise CliError(
+                "server-browser set needs --session-id ID", 2,
+                hint="server-browser set --session-id <id> [--token <t>] "
+                     "[--url <url>] [--title <t>] [--control muse|user] "
+                     "[--chat-id <n>]")
+        with state_lock():
+            st = load_state()
+            sb = dict(st.get("server_browser") or _blank_server_browser())
+            if not sb.get("session_id"):
+                sb["opened_at"] = time.time()
+            sb["session_id"] = a.session_id.strip()
+            if a.token is not None:
+                sb["token"] = a.token
+            if a.url is not None:
+                sb["url"] = a.url
+            if a.title is not None:
+                sb["title"] = a.title
+            if a.control is not None:
+                sb["control"] = a.control
+            if a.chat_id is not None:
+                sb["chat_id"] = a.chat_id
+            st["server_browser"] = sb
+            save_state(st)
+        log_event("server_browser_set", session_id=sb["session_id"])
+        out({"ok": True, "server_browser": _public_server_browser(sb)})
+        return
+    if a.action == "clear":
+        # Clears the session only: the relay secret stays stored, so the
+        # owner does not have to paste it again after every session.
+        with state_lock():
+            st = load_state()
+            secret = (st.get("server_browser") or {}).get("secret")
+            st["server_browser"] = _blank_server_browser()
+            st["server_browser"]["secret"] = secret
+            save_state(st)
+        log_event("server_browser_clear")
+        out({"ok": True, "server_browser": _public_server_browser(
+            _blank_server_browser())})
+        return
+    if a.action == "set-secret":
+        secret = sys.stdin.read().strip()
+        if len(secret) < 16:
+            raise CliError("server-browser set-secret needs a secret of at "
+                           "least 16 characters on stdin", 2,
+                           hint="Generate one on the server with "
+                                "`openssl rand -hex 32` and paste it.")
+        with state_lock():
+            st = load_state()
+            sb = dict(st.get("server_browser") or _blank_server_browser())
+            sb["secret"] = secret
+            st["server_browser"] = sb
+            save_state(st)
+        log_event("server_browser_secret_set")
+        out({"ok": True, "secret_set": True})
+        return
+    if a.action == "call":
+        if not a.method or not a.path:
+            raise CliError(
+                "server-browser call needs --method METHOD --path /path", 2,
+                hint="Example: server-browser call POST /sessions "
+                     "--data '{\"url\": \"https://example.com\"}'")
+        data = None
+        if a.data is not None:
+            try:
+                data = json.loads(a.data)
+            except ValueError:
+                raise CliError("server-browser call --data must be valid JSON", 2)
+        if not 1 <= a.timeout <= 120:
+            raise CliError("server-browser call --timeout must be 1-120 seconds", 2)
+        st = load_state()
+        status, response = _relay_request(st, a.method.upper(), a.path,
+                                          data=data, timeout=a.timeout)
+        out({"ok": True, "status": status, "response": response})
+        return
+    raise CliError("server-browser: server-browser status|set|clear|set-secret|call", 2)
+
+
 def cmd_usage(a):
     if a.action == "record":
         _usage_record(a)
@@ -5008,6 +5234,16 @@ def cmd_config(a):
                     parsed = False
                 else:
                     raise CliError("rotation_warning must be true or false", 2)
+            elif key == "relay_url":
+                if val.strip() == "":
+                    parsed = None
+                elif _valid_relay_url(val.strip()):
+                    parsed = val.strip()
+                else:
+                    raise CliError("relay_url must be an https URL", 2,
+                                   hint="Example: config set relay_url "
+                                        "https://browser.example.com "
+                                        "(plain http only on localhost).")
             else:
                 lo, hi = CONFIG_RULES[key]
                 try:
@@ -5372,6 +5608,30 @@ def build_parser():
                     help="current page title (for browser set)")
     sp.add_argument("--chat-id", type=int, default=None,
                     help="owner private chat id (for browser set)")
+    sp = add("server-browser", cmd_server_browser,
+             "live browser session on the owner's server")
+    sp.add_argument("action",
+                    choices=["status", "set", "clear", "set-secret", "call"])
+    sp.add_argument("--session-id", default=None,
+                    help="relay session id (for server-browser set)")
+    sp.add_argument("--token", default=None,
+                    help="one-time session token (for server-browser set)")
+    sp.add_argument("--url", default=None,
+                    help="current page url (for server-browser set)")
+    sp.add_argument("--title", default=None,
+                    help="current page title (for server-browser set)")
+    sp.add_argument("--control", choices=["muse", "user"], default=None,
+                    help="who holds control (for server-browser set)")
+    sp.add_argument("--chat-id", type=int, default=None,
+                    help="owner private chat id (for server-browser set)")
+    sp.add_argument("--method", default=None,
+                    help="HTTP method (for server-browser call)")
+    sp.add_argument("--path", default=None,
+                    help="relay API path, e.g. /sessions (for server-browser call)")
+    sp.add_argument("--data", default=None,
+                    help="JSON body (for server-browser call)")
+    sp.add_argument("--timeout", type=float, default=15.0,
+                    help="relay request timeout in seconds (for server-browser call)")
     sp = add("config", cmd_config, "show or change settings")
     sp.add_argument("action", choices=["show", "set"])
     sp.add_argument("key", nargs="?")

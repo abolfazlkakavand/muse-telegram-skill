@@ -29,6 +29,8 @@ CALLBACK_SHAPES = [
     ("clear confirm", f"clr:{LONG_CHAT_ID}:yes"),
     ("browser answer 1", "brw:1"),
     ("browser answer 12", "brw:12"),
+    ("browser mode live", "brwmode:live"),
+    ("browser mode shot", "brwmode:shot"),
 ]
 
 
