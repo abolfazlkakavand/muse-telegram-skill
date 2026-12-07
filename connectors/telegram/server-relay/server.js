@@ -678,9 +678,12 @@ function resolveAddress(text) {
 
 async function startScreencast(tab) {
   if (tab.screencastOn) return;
+  // Full frame rate: everyNthFrame 2 halved the frames and made scrolling
+  // look steppy on the phone. Quality stays 60, so each frame costs the
+  // same; only more of them flow.
   await tab.cdp.send("Page.startScreencast", {
     format: "jpeg", quality: 60,
-    maxWidth: 1280, maxHeight: 900, everyNthFrame: 2,
+    maxWidth: 1280, maxHeight: 900, everyNthFrame: 1,
   });
   tab.screencastOn = true;
 }

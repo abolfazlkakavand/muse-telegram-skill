@@ -670,6 +670,20 @@ test("tabs: screencast frames come only from the active tab", async () => {
   ws.close();
 });
 
+test("screencast runs at full frame rate with quality kept high", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession(BASE_A, "https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const start = await waitFor(() => fake.calls.find((c) =>
+    c.method === "Page.startScreencast" && c.target === tabId));
+  assert.equal(start.params.everyNthFrame, 1);
+  assert.equal(start.params.quality, 60);
+  ws.close();
+});
+
 test("tabs: activating a tab restarts the screencast on it", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession(BASE_A, "https://example.com");
