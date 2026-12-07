@@ -173,12 +173,31 @@ same port in its firewall too.
 
 In the Muse chat (private, never in a group):
 
-1. `config set relay_url https://browser.example.com:2053`
+1. `config set relay_url https://browser.example.com:2053` — this is
+   the first (default) relay.
 2. `server-browser set-secret` — paste the secret from step 6 on stdin
    (the command never prints it back).
 3. `server-browser call GET /health` — check: `{"ok":true,"chrome":true,...}`
 
-Then say «مرورگر زنده رو باز کن» to the bot and test it live.
+Then say «مرورگر روی سرور خودت رو باز کن» to the bot and test it live.
+
+**More than one server:** you can add as many relays as you want.
+Each relay is its own server with its own secret — install the relay on
+each server exactly as above (steps 1–7), then in the Muse chat:
+
+1. `server-browser relay-add --name <name> --url https://<subdomain>` —
+   a short name, e.g. `سرور دوم` (keep it short: it travels inside a
+   button tap).
+2. `server-browser set-secret --relay <name>` — paste that server's
+   secret on stdin.
+3. `server-browser relay-list` — lists the relays (names and URLs only,
+   never secrets). `server-browser relay-remove --name <name>` removes one.
+
+The first relay you added stays the default: `server-browser call`
+without `--relay` uses it, and `config relay_url` always mirrors its
+URL. When the owner taps `/browser` and picks the own-server browser,
+the bot lists the relays by name to choose from; `/openmebrowser`
+always opens the browser that was picked last.
 
 **Relay-client note (why the skill reaches the relay at all):** the Muse
 VM reaches the internet only through an authenticated egress proxy, and
@@ -191,7 +210,7 @@ look — never paste the relay secret in chat.
 
 ## 9. Live test (do all four)
 
-1. **Muse drives it:** «مرورگر زنده رو باز کن و فلان سایت رو سرچ کن» —
+1. **Muse drives it:** «مرورگر روی سرور خودت رو باز کن و فلان سایت رو سرچ کن» —
    the page changes in the WebApp without you touching it.
 2. **Takeover:** tap/type in the WebApp — control flips to you and
    Muse's commands pause (it tells you so); tap «برگردان به میوز» and

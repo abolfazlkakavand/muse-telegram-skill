@@ -33,10 +33,37 @@ localhost only), `CHROME_PROFILE` (default `./chrome-profile`),
 defaults: 5 failures in 5 min lock an IP out for 15 min),
 `TELEGRAM_BOT_TOKEN_SHA256` / `TELEGRAM_OWNER_ID` (optional initData
 binding — only the SHA-256 of the bot token, never the token itself),
-`WS_HEARTBEAT_MS` (default 30000).
+`WS_HEARTBEAT_MS` (default 30000), `NOTTE_KEEPALIVE_MS` (default
+60000, remote sessions only — see below), `ALLOW_LOCAL_CDP_URL`
+(test-only: `"1"` lets a remote session use a loopback `ws://` CDP
+URL; never set in production).
 
 Full install steps for Ubuntu 24 over Termius SSH are in
 `../docs/server-browser-setup.md`.
+
+## Remote browser (Notte cloud browser)
+
+`POST /sessions` with `{ "url": ..., "cdp_url": "wss://..." }` drives
+a remote Chrome over its browser-level CDP WebSocket instead of
+local Chrome: no local Chrome is spawned, no `/json/new` tab is
+created. The relay creates one target with `Target.createTarget`,
+attaches to it with `Target.attachToTarget` (`flatten: true`) and
+drives it as a flattened session — the same WebApp, screencast,
+input and tabs as a local session. The response carries
+`"remote": true` (and `GET /sessions/<id>` reports it too).
+
+- `cdp_url` must be `wss://` to a public host: localhost, private
+  addresses and non-`wss://` URLs are refused with 400 before
+  anything connects. Treat it like a credential: it is full control
+  of the remote browser — never log it or send it to the phone.
+- Closing a remote session detaches and closes its targets only.
+  The remote (Notte) session itself is never stopped by the relay:
+  its lifecycle belongs to the caller (the skill, through the Notte
+  API).
+- Keepalive: while a viewer is connected, the relay sends one
+  trivial `Runtime.evaluate` every `NOTTE_KEEPALIVE_MS` so Notte's
+  idle timer does not close the session while the user is only
+  reading. With no viewer — or on a local session — it stays silent.
 
 ## Control lock
 

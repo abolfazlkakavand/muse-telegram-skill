@@ -439,7 +439,41 @@ def _blank_state():
             "clear_pending": {}, "rotation_prompt": _blank_rotation_prompt(),
             "refresh_watermark": 0, "group_role": {}, "usage": _blank_usage(),
             "browser": _blank_browser(),
-            "server_browser": _blank_server_browser()}
+            "server_browser": _blank_server_browser(),
+            "notte_browser": _blank_notte_browser(),
+            "active_browser": _blank_active_browser()}
+
+
+def _blank_active_browser():
+    """Which browser /openmebrowser opens: the owner's last pick. kind is
+    "muse" (screenshots, no WebApp), "server" (own relay) or "notte"
+    (Notte cloud browser); relay_name is the relay for server/notte-live;
+    notte_mode is "live" (relay WebApp) or "shot" (Muse drives Notte and
+    sends photos) for kind "notte"."""
+    return {"kind": None, "relay_name": None, "notte_mode": None}
+
+
+def _blank_notte_browser():
+    """Notte cloud-browser session. viewer_url is the live viewer link:
+    it opens the running browser, so it is never printed by any command
+    output (the native /openmebrowser handler reads it from state)."""
+    return {"session_id": None, "country": None, "url": None,
+            "title": None, "viewer_url": None, "opened_at": None,
+            "chat_id": None}
+
+
+def _public_notte_browser(nb):
+    """The notte_browser state without the viewer URL."""
+    nb = dict(nb or _blank_notte_browser())
+    nb.pop("viewer_url", None)
+    return nb
+
+
+def _clear_notte_browser_session():
+    with state_lock():
+        st = load_state()
+        st["notte_browser"] = _blank_notte_browser()
+        save_state(st)
 
 
 def _blank_group_role():
@@ -458,11 +492,13 @@ def _blank_server_browser():
     The relay secret is stored here too, but it is NEVER printed: status
     and set outputs strip it (see _public_server_browser). The bot token
     never goes on the server; the relay authenticates Muse with this
-    secret instead.
+    secret instead. relay_name is the relay this session runs on (see
+    config.relays); None means the default (first) relay.
     """
     return {"session_id": None, "token": None, "url": None,
             "title": None, "control": None, "opened_at": None,
-            "chat_id": None, "secret": None, "token_at": None}
+            "chat_id": None, "secret": None, "token_at": None,
+            "relay_name": None}
 
 
 def _clear_server_browser_session():
@@ -569,11 +605,35 @@ def _normalize_config(raw_cfg, issues):
                 clean_cfg[k] = v.strip()
             else:
                 issues.append("config.timezone")
-        elif k == "rotation_warning":
+        elif k in ("rotation_warning", "notte_configured"):
             if isinstance(v, bool):
                 clean_cfg[k] = v
             else:
-                issues.append("config.rotation_warning")
+                issues.append(f"config.{k}")
+        elif k == "relays":
+            if v is None:
+                clean_cfg[k] = None
+            elif isinstance(v, list):
+                relays = []
+                for item in v:
+                    if (isinstance(item, dict)
+                            and isinstance(item.get("name"), str)
+                            and item["name"].strip()
+                            and isinstance(item.get("relay_url"), str)
+                            and _valid_relay_url(item["relay_url"])
+                            and (item.get("secret") is None
+                                 or isinstance(item.get("secret"), str))
+                            and item["name"].strip() not in
+                            [r["name"] for r in relays]):
+                        relays.append(
+                            {"name": item["name"].strip(),
+                             "relay_url": item["relay_url"].strip(),
+                             "secret": item.get("secret")})
+                    else:
+                        issues.append("config.relays")
+                clean_cfg[k] = relays
+            else:
+                issues.append("config.relays")
         elif k == "relay_url":
             if v is None:
                 clean_cfg[k] = None
@@ -969,7 +1029,8 @@ def _normalize_state(raw, issues=None):
     raw_server_browser = st.get("server_browser")
     server_browser = _blank_server_browser()
     if isinstance(raw_server_browser, dict):
-        for key in ("session_id", "token", "url", "title", "secret"):
+        for key in ("session_id", "token", "url", "title", "secret",
+                    "relay_name"):
             val = raw_server_browser.get(key)
             if val is None or isinstance(val, str):
                 server_browser[key] = val
@@ -998,6 +1059,49 @@ def _normalize_state(raw, issues=None):
     elif raw_server_browser is not None:
         issues.append("server_browser")
     st["server_browser"] = server_browser
+    raw_active = st.get("active_browser")
+    active_browser = _blank_active_browser()
+    if isinstance(raw_active, dict):
+        kind = raw_active.get("kind")
+        if kind is None or kind in ("muse", "server", "notte"):
+            active_browser["kind"] = kind
+        else:
+            issues.append("active_browser.kind")
+        rn = raw_active.get("relay_name")
+        if rn is None or isinstance(rn, str):
+            active_browser["relay_name"] = rn
+        else:
+            issues.append("active_browser.relay_name")
+        nm = raw_active.get("notte_mode")
+        if nm is None or nm in ("live", "shot"):
+            active_browser["notte_mode"] = nm
+        else:
+            issues.append("active_browser.notte_mode")
+    elif raw_active is not None:
+        issues.append("active_browser")
+    st["active_browser"] = active_browser
+    raw_notte = st.get("notte_browser")
+    notte_browser = _blank_notte_browser()
+    if isinstance(raw_notte, dict):
+        for key in ("session_id", "country", "url", "title", "viewer_url"):
+            val = raw_notte.get(key)
+            if val is None or isinstance(val, str):
+                notte_browser[key] = val
+            else:
+                issues.append(f"notte_browser.{key}")
+        val = raw_notte.get("opened_at")
+        if val is None or _is_num(val):
+            notte_browser["opened_at"] = float(val) if val is not None else None
+        else:
+            issues.append("notte_browser.opened_at")
+        cid = raw_notte.get("chat_id")
+        if cid is None or _is_int(cid):
+            notte_browser["chat_id"] = cid
+        else:
+            issues.append("notte_browser.chat_id")
+    elif raw_notte is not None:
+        issues.append("notte_browser")
+    st["notte_browser"] = notte_browser
     if st.get("menu_hash") is not None and not isinstance(st.get("menu_hash"), str):
         issues.append("menu_hash")
         st["menu_hash"] = None
@@ -2509,7 +2613,8 @@ DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 0,
                   "lease_seconds": 600, "max_errors": 0, "memory_max_chars": 3500,
                   "timezone": None, "group_rate_per_sender": 10,
                   "group_rate_per_group": 40, "rotation_warning": True,
-                  "relay_url": None}
+                  "relay_url": None, "relays": None,
+                  "notte_configured": False}
 CONFIG_RULES = {"rotate_after": (10, 500), "batch_wait": (0, 10),
                 "batch_wait_text": (0, 10), "batch_wait_media": (0, 10),
                 "lease_seconds": (60, 1800), "max_errors": (0, 100),
@@ -2533,8 +2638,9 @@ BOT_COMMANDS = [
     {"command": "browser", "description": "Open the browser with screenshots (private, wakes Muse)"},
 ]
 # /openmebrowser and /closemebrowser are NOT in the base menu: they
-# appear only when the server browser is configured (relay_url set), so
-# a default install without a server never shows them. See
+# appear only when a browser with a WebApp exists — at least one relay
+# configured, or Notte configured (its viewer link opens as a WebApp
+# button) — so a default install never shows them. See
 # _effective_bot_commands.
 OPENMEBROWSER_COMMAND = {"command": "openmebrowser",
                      "description": "Open the live browser WebApp (private, no wake)"}
@@ -2547,14 +2653,15 @@ TOKEN_FRESH_SECONDS = 110 * 60
 
 def _effective_bot_commands(st=None):
     """The bot menu: the base 14 commands plus /openmebrowser and
-    /closemebrowser when the server browser is configured. The menu stays
-    global (this bot has one owner): a per-chat scope would need a second
-    sync path and could leave a stale chat-scoped menu behind if the relay
-    is later disconnected, so the conditional global menu is the safer shape."""
+    /closemebrowser when a browser with a WebApp is configured — at
+    least one relay, or Notte. The menu stays global (this bot has one
+    owner): a per-chat scope would need a second sync path and could
+    leave a stale chat-scoped menu behind if the relay is later
+    disconnected, so the conditional global menu is the safer shape."""
     cmds = list(BOT_COMMANDS)
     if st is None:
         st = load_state()
-    if cfg(st, "relay_url"):
+    if _relays(st) or cfg(st, "notte_configured"):
         cmds.append(dict(OPENMEBROWSER_COMMAND))
         cmds.append(dict(CLOSEMEBROWSER_COMMAND))
     return cmds
@@ -2603,8 +2710,8 @@ HELP_TEXT = (
     "/task - show active tasks (private chat only, wakes Muse)\n"
     "/alarms - show alarms (private chat only, wakes Muse)\n"
     "/browser - open the browser with screenshots (private chat only, wakes Muse)\n"
-    "/openmebrowser - open the live browser WebApp directly (private chat only, no Muse wake; only when the server browser is connected)\n"
-    "/closemebrowser - close the live browser directly (private chat only, no Muse wake; only when the server browser is connected)"
+    "/openmebrowser - open the live browser WebApp directly (private chat only, no Muse wake; only when a server browser or Notte is connected)\n"
+    "/closemebrowser - close the live browser directly (private chat only, no Muse wake; only when a server browser or Notte is connected)"
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")
@@ -2617,6 +2724,16 @@ def spath(name):
 
 def cfg(st, key):
     return (st.get("config") or {}).get(key, DEFAULT_CONFIG[key])
+
+
+def _public_config(st):
+    """config show output: relay secrets are never printed."""
+    pub = {k: cfg(st, k) for k in sorted(DEFAULT_CONFIG)}
+    relays = pub.get("relays")
+    if isinstance(relays, list):
+        pub["relays"] = [{"name": r["name"], "relay_url": r["relay_url"]}
+                         for r in relays]
+    return pub
 
 
 def _read_json_file(path, default):
@@ -3741,25 +3858,60 @@ def _bot_is_group_admin(chat_id, fallback=False):
 
 def _native_openmebrowser(m):
     """Native /openmebrowser: one tap opens the live WebApp directly — no
-    wake, no tokens. The watchman answers in-process. The button carries
-    a fresh token: a stale one (tokens live 2h) is refreshed first."""
+    wake, no tokens. The watchman answers in-process. Which browser opens
+    is the owner's last pick (state active_browser): the relay WebApp for
+    an own-server or Notte-live session, Notte's viewer link for a
+    Notte screenshots session, and nothing for the Muse browser (it has
+    no WebApp). No pick yet means the legacy single-relay flow."""
     cid = m["chat_id"]
     st = load_state()
-    relay_url = cfg(st, "relay_url")
-    if not relay_url:
+    active = st.get("active_browser") or _blank_active_browser()
+    kind = active.get("kind")
+    if kind == "muse":
+        _say(cid, "مرورگر میوز وب‌اپ نداره — عکس‌هاش رو با /browser می‌بینی.")
+        return
+    if kind == "notte" and active.get("notte_mode") == "shot":
+        nb = st.get("notte_browser") or _blank_notte_browser()
+        viewer_url = nb.get("viewer_url")
+        if not nb.get("session_id") or not viewer_url:
+            _say(cid, "مرورگر Notte باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
+            return
+        try:
+            markup = _buttons([f"☁️ مرورگر Notte|web_app:{viewer_url}"])
+        except CliError:
+            _say(cid, "مرورگر Notte بازه — برای ورود مستقیم این لینک رو بزن:\n" + viewer_url)
+            log_event("openmebrowser_sent", session_id=nb.get("session_id"))
+            return
+        _say(cid, "مرورگر Notte بازه — برای ورود مستقیم بزن روش 👇",
+             reply_markup=markup)
+        log_event("openmebrowser_sent", session_id=nb.get("session_id"))
+        return
+    _native_openmebrowser_server(cid, st)
+
+
+def _native_openmebrowser_server(cid, st):
+    """The relay WebApp button for the open live session (own server or
+    Notte-live): the button carries a fresh token — a stale one (tokens
+    live 2h) is refreshed first. The session runs on its own relay
+    (server_browser.relay_name), or the default relay when unset."""
+    sb = st.get("server_browser") or _blank_server_browser()
+    relay_name = sb.get("relay_name")
+    try:
+        relay_cfg = _resolve_relay(st, relay_name)
+    except CliError:
         _say(cid, "مرورگر روی سرور وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
         return
-    sb = st.get("server_browser") or _blank_server_browser()
+    relay_url = relay_cfg["relay_url"]
     sid = sb.get("session_id")
     token = sb.get("token")
     if not sid or not token:
-        _say(cid, "مرورگر زنده باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
+        _say(cid, "مرورگر روی سرور خودت باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
         return
     token_at = sb.get("token_at") or sb.get("opened_at")
     if not _is_num(token_at) or time.time() - float(token_at) > TOKEN_FRESH_SECONDS:
         try:
             _, resp = _relay_request(
-                st, "POST", f"/sessions/{sid}/refresh-token")
+                st, "POST", f"/sessions/{sid}/refresh-token", relay=relay_name)
         except CliError:
             log_event("openmebrowser_refresh_failed", session_id=sid)
             _say(cid, "نتونستم توکن مرورگر رو تازه کنم. دوباره با /browser بازش کن.")
@@ -3778,39 +3930,62 @@ def _native_openmebrowser(m):
             save_state(st)
     app_url = f"{relay_url.rstrip('/')}/app/?s={sid}&t={token}"
     try:
-        markup = _buttons([f"🌐 مرورگر زنده|web_app:{app_url}"])
+        markup = _buttons([f"🌐 مرورگر روی سرور خودت|web_app:{app_url}"])
     except CliError:
         # A WebApp button needs an https URL; a loopback relay over plain
         # http (local testing) cannot have one. The link still opens the
         # same browser view in the phone's browser — and this never kills
         # the watchman.
-        _say(cid, "مرورگر زنده بازه — برای ورود مستقیم این لینک رو بزن:\n" + app_url)
+        _say(cid, "مرورگر روی سرور خودت بازه — برای ورود مستقیم این لینک رو بزن:\n" + app_url)
         log_event("openmebrowser_sent", session_id=sid)
         return
-    _say(cid, "مرورگر زنده بازه — برای ورود مستقیم بزن روش 👇", reply_markup=markup)
+    _say(cid, "مرورگر روی سرور خودت بازه — برای ورود مستقیم بزن روش 👇", reply_markup=markup)
     log_event("openmebrowser_sent", session_id=sid)
 
 
 def _native_closemebrowser(m):
     """Native /closemebrowser: one tap closes the live browser — no
     wake, no tokens. The tap IS the order: no second confirmation (same
-    pattern as alarm delete). The relay session is closed first, then the
-    local session state is cleared (the stored secret stays). A 404 from
-    the relay means the session is already gone (for example the relay
-    restarted) — the local state is cleared anyway."""
+    pattern as alarm delete). For an own-server or Notte-live session the
+    relay session is closed first, then the local session state is
+    cleared (the stored secret stays). A 404 from the relay means the
+    session is already gone (for example the relay restarted) — the local
+    state is cleared anyway. For a Notte screenshots session there is no
+    relay session to close: the native handler cannot run the Notte
+    helper (it needs the Notte API key and network, which belong to the
+    agent path), so it clears the local record and tells the owner the
+    Notte session itself closes on its own idle timeout, or at once if
+    they ask Muse. For the Muse browser there is no WebApp to close."""
     cid = m["chat_id"]
     st = load_state()
-    relay_url = cfg(st, "relay_url")
-    if not relay_url:
-        _say(cid, "مرورگر روی سرور وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
+    active = st.get("active_browser") or _blank_active_browser()
+    kind = active.get("kind")
+    if kind == "muse":
+        _say(cid, "مرورگر میوز رو با «مرورگر رو ببند» یا /browser close ببند.")
+        return
+    if kind == "notte" and active.get("notte_mode") == "shot":
+        nb = st.get("notte_browser") or _blank_notte_browser()
+        if not nb.get("session_id"):
+            _say(cid, "مرورگر Notte باز نیست — چیزی برای بستن نیست.")
+            return
+        _clear_notte_browser_session()
+        log_event("closemebrowser_notte_cleared",
+                  session_id=nb.get("session_id"))
+        _say(cid, "مرورگر Notte بسته شد ✅ جلسهٔ Notte خودش بعد چند دقیقه بی‌کاری بسته می‌شه؛ اگه می‌خوای همین الان متوقف بشه به میوز بگو.")
         return
     sb = st.get("server_browser") or _blank_server_browser()
+    try:
+        _resolve_relay(st, sb.get("relay_name"))
+    except CliError:
+        _say(cid, "مرورگر روی سرور وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
+        return
     sid = sb.get("session_id")
     if not sid:
-        _say(cid, "مرورگر زنده باز نیست — چیزی برای بستن نیست.")
+        _say(cid, "مرورگر روی سرور خودت باز نیست — چیزی برای بستن نیست.")
         return
     try:
-        _relay_request(st, "POST", f"/sessions/{sid}/close")
+        _relay_request(st, "POST", f"/sessions/{sid}/close",
+                       relay=sb.get("relay_name"))
     except CliError as e:
         if "HTTP 404" not in str(e):
             log_event("closemebrowser_close_failed", session_id=sid)
@@ -3819,7 +3994,7 @@ def _native_closemebrowser(m):
         log_event("closemebrowser_already_closed", session_id=sid)
     _clear_server_browser_session()
     log_event("closemebrowser_closed", session_id=sid)
-    _say(cid, "مرورگر زنده بسته شد ✅")
+    _say(cid, "مرورگر روی سرور خودت بسته شد ✅")
 
 
 def _effects(fresh, natives, dropped, paired, ack_mode):
@@ -5188,6 +5363,149 @@ def _public_server_browser(sb):
     return sb
 
 
+def _relays(st):
+    """The configured relays, in order. config.relays is the store; when
+    it is absent, the legacy single relay (config relay_url plus the
+    secret in server_browser.secret) is migrated on the fly as one relay
+    named «سرور خودت» — the owner never re-pastes anything. Each entry
+    is {"name", "relay_url", "secret"} (the secret may be None)."""
+    cfgd = (st or {}).get("config") or {}
+    relays = cfgd.get("relays")
+    if isinstance(relays, list):
+        return [dict(r) for r in relays]
+    relay_url = cfgd.get("relay_url")
+    if isinstance(relay_url, str) and relay_url:
+        secret = ((st or {}).get("server_browser") or {}).get("secret")
+        return [{"name": "سرور خودت", "relay_url": relay_url,
+                 "secret": secret}]
+    return []
+
+
+def _public_relays(st):
+    """The relays without secrets, for command output."""
+    return [{"name": r["name"], "relay_url": r["relay_url"],
+             "secret_set": bool(r.get("secret"))} for r in _relays(st)]
+
+
+def _ensure_relays(st):
+    """Materialize config.relays from the legacy single relay (if any),
+    so relay commands can mutate the list. Returns the live list."""
+    cfgd = st.setdefault("config", {})
+    if cfgd.get("relays") is None:
+        cfgd["relays"] = _relays(st)
+    return cfgd["relays"]
+
+
+def _sync_relay_url_mirror(st):
+    """Keep the legacy config.relay_url slot mirroring the first
+    (default) relay's URL, so old references keep working."""
+    cfgd = st.setdefault("config", {})
+    relays = cfgd.get("relays")
+    if isinstance(relays, list):
+        cfgd["relay_url"] = relays[0]["relay_url"] if relays else None
+
+
+def _sync_first_relay(st, relay_url):
+    """Keep the first relay in step with a `config set relay_url` change:
+    the legacy slot IS the default relay's URL. No-op while relays are
+    still unmaterialized (the lazy legacy view reads relay_url directly)."""
+    cfgd = st.setdefault("config", {})
+    relays = cfgd.get("relays")
+    if not isinstance(relays, list):
+        return
+    if relay_url is None:
+        cfgd["relays"] = [r for r in relays
+                          if r.get("name") != "سرور خودت"]
+        return
+    if relays:
+        relays[0] = dict(relays[0], relay_url=relay_url)
+    else:
+        secret = ((st or {}).get("server_browser") or {}).get("secret")
+        cfgd["relays"] = [{"name": "سرور خودت", "relay_url": relay_url,
+                           "secret": secret}]
+
+
+def _resolve_relay(st, name=None):
+    """Pick a relay: by name, or the first (default) one when name is
+    None. Raises CliError (code 2) when there is no relay at all or the
+    named one does not exist."""
+    relays = _relays(st)
+    if name is not None:
+        for r in relays:
+            if r.get("name") == name:
+                return r
+        raise CliError(f"unknown relay {name!r}", 2,
+                       hint="List the relays with "
+                            "`server-browser relay-list`.")
+    if not relays:
+        raise CliError(
+            "no relay configured", 2,
+            hint="Set it with `config set relay_url https://<subdomain>` "
+                 "first, or add one with `server-browser relay-add "
+                 "--name NAME --url URL`.")
+    return relays[0]
+
+
+# ---------------------------------------------------------------------------
+# Notte country names (data/countries.json): Persian/English -> two-letter
+# ---------------------------------------------------------------------------
+_COUNTRIES_CACHE = None
+
+
+def _countries_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                        "data", "countries.json")
+
+
+def _normalize_country_name(text):
+    """Forgiving country-name match: drops all whitespace and invisible
+    marks, unifies Arabic/Persian Yeh and Kaf, lowercases Latin text."""
+    t = (text or "")
+    t = t.replace("\u200c", "").replace("\u200d", "").replace("\ufeff", "")
+    t = t.replace("\u0654", "").replace("\u0640", "")
+    t = t.replace("ي", "ی").replace("ك", "ک")
+    t = "".join(t.split())
+    return t.casefold()
+
+
+def _load_countries():
+    global _COUNTRIES_CACHE
+    if _COUNTRIES_CACHE is None:
+        table = {}
+        try:
+            with open(_countries_path(), encoding="utf-8") as fh:
+                data = json.load(fh)
+            for entry in data.get("countries", []):
+                code = entry.get("code")
+                if not (isinstance(code, str) and len(code) == 2):
+                    continue
+                for name in list(entry.get("fa", [])) + list(entry.get("en", [])):
+                    if isinstance(name, str) and name.strip():
+                        table.setdefault(_normalize_country_name(name),
+                                         code.lower())
+        except (OSError, ValueError):
+            table = {}
+        _COUNTRIES_CACHE = table
+    return _COUNTRIES_CACHE
+
+
+def _resolve_country(text):
+    """Map a Persian/English country name (or a two-letter code) to the
+    Notte proxy country code. Returns None for «هر کشور» / «تصادفی»
+    (no country: default proxies). Raises ValueError for an unknown name."""
+    if text is None or not str(text).strip():
+        raise ValueError("empty country name")
+    t = _normalize_country_name(str(text))
+    if t in ("هرکشور", "تصادفی", "any", "random", "anycountry"):
+        return None
+    if len(t) == 2 and t.isascii() and t.isalpha():
+        return t
+    code = _load_countries().get(t)
+    if code is None:
+        raise ValueError(f"unknown country {text!r}")
+    return code
+
+
 _RELAY_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
@@ -5213,21 +5531,21 @@ def _relay_opener():
     return urllib.request.build_opener(*handlers)
 
 
-def _relay_request(st, method, path, data=None, timeout=15.0):
+def _relay_request(st, method, path, data=None, timeout=15.0, relay=None):
     """One authenticated call to the owner's relay. The agent never sees
     the relay secret: this function reads it from state and sends it as a
-    Bearer token. Raises CliError (code 5) when the relay cannot be
-    reached or answers with an error status. A dropped connection
-    (proxy hiccup, Cloudflare edge restart) is retried exactly once;
-    an HTTP error is an answer, not a drop, so it is never retried."""
-    relay_url = cfg(st, "relay_url")
-    if not relay_url:
-        raise CliError("no relay configured", 2,
-                       hint="Set it with `config set relay_url https://<subdomain>` first.")
-    secret = (st.get("server_browser") or _blank_server_browser()).get("secret")
+    Bearer token. `relay` selects a relay by name; without it the first
+    (default) relay is used. Raises CliError (code 5) when the relay
+    cannot be reached or answers with an error status. A dropped
+    connection (proxy hiccup, Cloudflare edge restart) is retried exactly
+    once; an HTTP error is an answer, not a drop, so it is never retried."""
+    relay_cfg = _resolve_relay(st, relay)
+    relay_url = relay_cfg["relay_url"]
+    secret = relay_cfg.get("secret")
     if not secret:
         raise CliError("no relay secret stored", 2,
-                       hint="Run `server-browser set-secret` and paste the relay "
+                       hint=f"Run `server-browser set-secret --relay "
+                            f"{relay_cfg['name']}` and paste the relay "
                             "secret on stdin.")
     url = relay_url.rstrip("/") + path
     body = json.dumps(data).encode("utf-8") if data is not None else None
@@ -5264,10 +5582,25 @@ def cmd_server_browser(a):
     if a.action == "status":
         st = load_state()
         sb = st.get("server_browser") or _blank_server_browser()
+        relays = _relays(st)
+        if a.relay is not None:
+            relay = _resolve_relay(st, a.relay)
+        else:
+            relay = relays[0] if relays else None
+        if relay is not None:
+            secret_set = bool(relay.get("secret"))
+            relay_url = relay["relay_url"]
+            relay_pub = {"name": relay["name"], "relay_url": relay_url}
+        else:
+            secret_set = bool(sb.get("secret"))
+            relay_url = None
+            relay_pub = None
         out({"ok": True, "server_browser": _public_server_browser(sb),
              "open": bool(sb.get("session_id")),
-             "relay_url": cfg(st, "relay_url"),
-             "secret_set": bool(sb.get("secret"))})
+             "relay_url": relay_url,
+             "secret_set": secret_set,
+             "relay": relay_pub,
+             "relays": _public_relays(st)})
         return
     if a.action == "set":
         if not a.session_id or not a.session_id.strip():
@@ -5275,9 +5608,11 @@ def cmd_server_browser(a):
                 "server-browser set needs --session-id ID", 2,
                 hint="server-browser set --session-id <id> [--token <t>] "
                      "[--url <url>] [--title <t>] [--control muse|user] "
-                     "[--chat-id <n>]")
+                     "[--chat-id <n>] [--relay <name>]")
         with state_lock():
             st = load_state()
+            if a.relay is not None:
+                _resolve_relay(st, a.relay)  # unknown relay is an error
             sb = dict(st.get("server_browser") or _blank_server_browser())
             if not sb.get("session_id"):
                 sb["opened_at"] = time.time()
@@ -5293,6 +5628,8 @@ def cmd_server_browser(a):
                 sb["control"] = a.control
             if a.chat_id is not None:
                 sb["chat_id"] = a.chat_id
+            if a.relay is not None:
+                sb["relay_name"] = a.relay
             st["server_browser"] = sb
             save_state(st)
         log_event("server_browser_set", session_id=sb["session_id"])
@@ -5315,9 +5652,34 @@ def cmd_server_browser(a):
                                 "`openssl rand -hex 32` and paste it.")
         with state_lock():
             st = load_state()
-            sb = dict(st.get("server_browser") or _blank_server_browser())
-            sb["secret"] = secret
-            st["server_browser"] = sb
+            if (a.relay is not None
+                    or (st.get("config") or {}).get("relays") is not None):
+                relays = _ensure_relays(st)
+                if a.relay is not None:
+                    target = next((r for r in relays
+                                   if r["name"] == a.relay), None)
+                    if target is None:
+                        raise CliError(f"unknown relay {a.relay!r}", 2,
+                                       hint="List the relays with "
+                                            "`server-browser relay-list`.")
+                elif relays:
+                    target = relays[0]
+                else:
+                    # No relay exists yet: keep the secret as the pending
+                    # legacy secret; it is picked up when a relay is added.
+                    sb = dict(st.get("server_browser")
+                              or _blank_server_browser())
+                    sb["secret"] = secret
+                    st["server_browser"] = sb
+                    save_state(st)
+                    log_event("server_browser_secret_set")
+                    out({"ok": True, "secret_set": True})
+                    return
+                target["secret"] = secret
+            else:
+                sb = dict(st.get("server_browser") or _blank_server_browser())
+                sb["secret"] = secret
+                st["server_browser"] = sb
             save_state(st)
         log_event("server_browser_secret_set")
         out({"ok": True, "secret_set": True})
@@ -5338,10 +5700,164 @@ def cmd_server_browser(a):
             raise CliError("server-browser call --timeout must be 1-120 seconds", 2)
         st = load_state()
         status, response = _relay_request(st, a.method.upper(), a.path,
-                                          data=data, timeout=a.timeout)
+                                          data=data, timeout=a.timeout,
+                                          relay=a.relay)
         out({"ok": True, "status": status, "response": response})
         return
-    raise CliError("server-browser: server-browser status|set|clear|set-secret|call", 2)
+    if a.action == "relay-list":
+        st = load_state()
+        out({"ok": True, "relays": _public_relays(st)})
+        return
+    if a.action == "relay-add":
+        if not a.name or not a.name.strip():
+            raise CliError("server-browser relay-add needs --name NAME", 2,
+                           hint="server-browser relay-add --name <name> "
+                                "--url https://<subdomain>")
+        if not a.url or not _valid_relay_url(a.url.strip()):
+            raise CliError(
+                "server-browser relay-add needs a valid --url URL", 2,
+                hint="An https URL, e.g. "
+                     "https://browser.example.com:2053 (plain http only "
+                     "on localhost).")
+        with state_lock():
+            st = load_state()
+            relays = _ensure_relays(st)
+            if any(r["name"] == a.name.strip() for r in relays):
+                raise CliError(f"relay {a.name.strip()!r} already exists", 2,
+                               hint="List the relays with "
+                                    "`server-browser relay-list`.")
+            relays.append({"name": a.name.strip(),
+                           "relay_url": a.url.strip(), "secret": None})
+            _sync_relay_url_mirror(st)
+            save_state(st)
+        log_event("server_browser_relay_added", relay=a.name.strip())
+        out({"ok": True, "relays": _public_relays(st)})
+        return
+    if a.action == "relay-remove":
+        if not a.name or not a.name.strip():
+            raise CliError("server-browser relay-remove needs --name NAME", 2,
+                           hint="server-browser relay-remove --name <name>")
+        with state_lock():
+            st = load_state()
+            relays = _ensure_relays(st)
+            kept = [r for r in relays if r["name"] != a.name.strip()]
+            if len(kept) == len(relays):
+                raise CliError(f"unknown relay {a.name.strip()!r}", 2,
+                               hint="List the relays with "
+                                    "`server-browser relay-list`.")
+            st["config"]["relays"] = kept
+            sb = st.get("server_browser") or _blank_server_browser()
+            if sb.get("relay_name") == a.name.strip():
+                # The open session ran on the removed relay: drop it.
+                secret = sb.get("secret")
+                st["server_browser"] = _blank_server_browser()
+                st["server_browser"]["secret"] = secret
+            ab = st.get("active_browser") or _blank_active_browser()
+            if ab.get("relay_name") == a.name.strip():
+                st["active_browser"] = _blank_active_browser()
+            _sync_relay_url_mirror(st)
+            save_state(st)
+        log_event("server_browser_relay_removed", relay=a.name.strip())
+        out({"ok": True, "relays": _public_relays(st)})
+        return
+    raise CliError("server-browser: server-browser status|set|clear|"
+                   "set-secret|call|relay-list|relay-add|relay-remove", 2)
+
+
+def cmd_notte_browser(a):
+    """Notte cloud-browser session (screenshots mode) and the country
+    resolver. The viewer URL is never printed: it opens the running
+    browser, so only the native /openmebrowser handler reads it from
+    state. The Notte API key itself lives in the custom.notte connector
+    and never passes through here."""
+    if a.action == "status":
+        st = load_state()
+        nb = st.get("notte_browser") or _blank_notte_browser()
+        out({"ok": True, "notte_browser": _public_notte_browser(nb),
+             "open": bool(nb.get("session_id"))})
+        return
+    if a.action == "resolve-country":
+        if not a.name:
+            raise CliError("notte-browser resolve-country needs a country "
+                           "name", 2,
+                           hint="A Persian or English country name, a "
+                                "two-letter code (us, de, jp), or "
+                                "«هر کشور» for any country.")
+        try:
+            code = _resolve_country(a.name)
+        except ValueError as exc:
+            raise CliError(str(exc), 2,
+                           hint="Try a Persian or English country name, a "
+                                "two-letter code (us, de, jp), or "
+                                "«هر کشور» for any country.")
+        out({"ok": True, "input": a.name, "code": code})
+        return
+    if a.action == "set":
+        if not a.session_id or not a.session_id.strip():
+            raise CliError(
+                "notte-browser set needs --session-id ID", 2,
+                hint="notte-browser set --session-id <id> "
+                     "[--country <code>] [--url <url>] [--title <t>] "
+                     "[--viewer-url <url>] [--chat-id <n>]")
+        with state_lock():
+            st = load_state()
+            nb = dict(st.get("notte_browser") or _blank_notte_browser())
+            if not nb.get("session_id"):
+                nb["opened_at"] = time.time()
+            nb["session_id"] = a.session_id.strip()
+            if a.country is not None:
+                nb["country"] = a.country
+            if a.url is not None:
+                nb["url"] = a.url
+            if a.title is not None:
+                nb["title"] = a.title
+            if a.viewer_url is not None:
+                nb["viewer_url"] = a.viewer_url
+            if a.chat_id is not None:
+                nb["chat_id"] = a.chat_id
+            st["notte_browser"] = nb
+            save_state(st)
+        log_event("notte_browser_set", session_id=nb["session_id"])
+        out({"ok": True, "notte_browser": _public_notte_browser(nb)})
+        return
+    if a.action == "clear":
+        _clear_notte_browser_session()
+        log_event("notte_browser_clear")
+        out({"ok": True, "notte_browser": _public_notte_browser(
+            _blank_notte_browser())})
+        return
+    raise CliError("notte-browser: notte-browser status|set|clear|"
+                   "resolve-country", 2)
+
+
+def cmd_active_browser(a):
+    """Which browser /openmebrowser opens: the owner's last pick."""
+    if a.action == "status":
+        st = load_state()
+        out({"ok": True,
+             "active_browser": st.get("active_browser")
+             or _blank_active_browser()})
+        return
+    if a.action == "set":
+        if a.kind is None:
+            raise CliError("active-browser set needs --kind muse|server|"
+                           "notte", 2,
+                           hint="active-browser set --kind <kind> "
+                                "[--relay <name>] [--notte-mode live|shot]")
+        if a.notte_mode is not None and a.kind != "notte":
+            raise CliError("--notte-mode only applies to --kind notte", 2)
+        with state_lock():
+            st = load_state()
+            if a.relay is not None:
+                _resolve_relay(st, a.relay)  # unknown relay is an error
+            ab = {"kind": a.kind, "relay_name": a.relay,
+                  "notte_mode": a.notte_mode}
+            st["active_browser"] = ab
+            save_state(st)
+        log_event("active_browser_set", kind=a.kind)
+        out({"ok": True, "active_browser": ab})
+        return
+    raise CliError("active-browser: active-browser status|set", 2)
 
 
 def cmd_usage(a):
@@ -5418,14 +5934,19 @@ def cmd_config(a):
                         f"unknown timezone {val!r} (or system tzdata is missing)", 2,
                         hint="Use an IANA timezone name such as Asia/Tehran or Europe/Berlin.")
                 parsed = val.strip()
-            elif key == "rotation_warning":
+            elif key in ("rotation_warning", "notte_configured"):
                 low = val.strip().lower()
                 if low == "true":
                     parsed = True
                 elif low == "false":
                     parsed = False
                 else:
-                    raise CliError("rotation_warning must be true or false", 2)
+                    raise CliError(f"{key} must be true or false", 2)
+            elif key == "relays":
+                raise CliError(
+                    "relays are managed with server-browser relay-add / "
+                    "relay-remove, not config set", 2,
+                    hint="List them with `server-browser relay-list`.")
             elif key == "relay_url":
                 if val.strip() == "":
                     parsed = None
@@ -5436,6 +5957,10 @@ def cmd_config(a):
                                    hint="Example: config set relay_url "
                                         "https://browser.example.com "
                                         "(plain http only on localhost).")
+                # The legacy slot IS the default relay's URL: keep the
+                # first relay in step (no-op while relays are still
+                # unmaterialized).
+                _sync_first_relay(st, parsed)
             else:
                 lo, hi = CONFIG_RULES[key]
                 try:
@@ -5446,7 +5971,7 @@ def cmd_config(a):
                     raise CliError(f"{key} must be between {lo} and {hi}", 2)
             st.setdefault("config", {})[key] = parsed
             save_state(st)
-    out({"ok": True, "config": {k: cfg(st, k) for k in sorted(DEFAULT_CONFIG)}})
+    out({"ok": True, "config": _public_config(st)})
 
 
 def cmd_events(a):
@@ -5804,13 +6329,15 @@ def build_parser():
     sp = add("server-browser", cmd_server_browser,
              "live browser session on the owner's server")
     sp.add_argument("action",
-                    choices=["status", "set", "clear", "set-secret", "call"])
+                    choices=["status", "set", "clear", "set-secret", "call",
+                             "relay-list", "relay-add", "relay-remove"])
     sp.add_argument("--session-id", default=None,
                     help="relay session id (for server-browser set)")
     sp.add_argument("--token", default=None,
                     help="one-time session token (for server-browser set)")
     sp.add_argument("--url", default=None,
-                    help="current page url (for server-browser set)")
+                    help="current page url (for server-browser set) or relay "
+                         "url (for server-browser relay-add)")
     sp.add_argument("--title", default=None,
                     help="current page title (for server-browser set)")
     sp.add_argument("--control", choices=["muse", "user"], default=None,
@@ -5825,6 +6352,39 @@ def build_parser():
                     help="JSON body (for server-browser call)")
     sp.add_argument("--timeout", type=float, default=15.0,
                     help="relay request timeout in seconds (for server-browser call)")
+    sp.add_argument("--relay", default=None,
+                    help="relay name: which relay a call/session/secret "
+                         "belongs to (default: the first relay)")
+    sp.add_argument("--name", default=None,
+                    help="relay name (for server-browser relay-add, "
+                         "relay-remove)")
+    sp = add("notte-browser", cmd_notte_browser,
+             "Notte cloud browser session and country resolver")
+    sp.add_argument("action",
+                    choices=["status", "set", "clear", "resolve-country"])
+    sp.add_argument("name", nargs="?", default=None,
+                    help="country name (for notte-browser resolve-country)")
+    sp.add_argument("--session-id", default=None,
+                    help="Notte session id (for notte-browser set)")
+    sp.add_argument("--country", default=None,
+                    help="two-letter proxy country code (for notte-browser set)")
+    sp.add_argument("--url", default=None,
+                    help="current page url (for notte-browser set)")
+    sp.add_argument("--title", default=None,
+                    help="current page title (for notte-browser set)")
+    sp.add_argument("--viewer-url", default=None,
+                    help="live viewer url (for notte-browser set; never printed)")
+    sp.add_argument("--chat-id", type=int, default=None,
+                    help="owner private chat id (for notte-browser set)")
+    sp = add("active-browser", cmd_active_browser,
+             "which browser /openmebrowser opens")
+    sp.add_argument("action", choices=["status", "set"])
+    sp.add_argument("--kind", choices=["muse", "server", "notte"],
+                    default=None, help="browser kind (for active-browser set)")
+    sp.add_argument("--relay", default=None,
+                    help="relay name (for active-browser set)")
+    sp.add_argument("--notte-mode", choices=["live", "shot"], default=None,
+                    help="live or shot (for active-browser set --kind notte)")
     sp = add("config", cmd_config, "show or change settings")
     sp.add_argument("action", choices=["show", "set"])
     sp.add_argument("key", nargs="?")

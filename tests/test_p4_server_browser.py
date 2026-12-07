@@ -36,9 +36,9 @@ class TestInstallText(W):
 class TestWebAppButton(W):
     def test_web_app_button_builds(self):
         kb = tg._buttons(
-            ["🌐 مرورگر زنده|web_app:https://browser.example.com/app/?s=abc&t=tok"])
+            ["🌐 مرورگر روی سرور خودت|web_app:https://browser.example.com/app/?s=abc&t=tok"])
         btn = kb["inline_keyboard"][0][0]
-        self.assertEqual(btn["text"], "🌐 مرورگر زنده")
+        self.assertEqual(btn["text"], "🌐 مرورگر روی سرور خودت")
         self.assertEqual(btn["web_app"],
                          {"url": "https://browser.example.com/app/?s=abc&t=tok"})
         self.assertNotIn("callback_data", btn)
@@ -363,11 +363,11 @@ class TestLiveModeDocs(W):
             "`/browser` live mode (own server)",
             "brwmode:shot",
             "brwmode:live",
-            "server-browser call POST /sessions",
+            "server-browser call --relay <name> POST /sessions",
             "control_held_by_user",
             "Closing the WebApp does NOT close the session",
             "refresh-token",
-            "server-browser call POST /sessions/<id>/close",
+            "server-browser call --relay <name> POST /sessions/<id>/close",
             "server-browser clear",
             "connectors/telegram/docs/server-browser-setup.md",
             "typing in the WebApp goes straight to the browser",
@@ -378,7 +378,7 @@ class TestLiveModeDocs(W):
 
     def test_screenshots_section_points_at_the_live_section(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        self.assertIn("live mode, see '`/browser` live mode (own server)' below",
+        self.assertIn("live mode, see '`/browser` live mode (own server)' above",
                       skill)
         self.assertNotIn("live mode, added later", skill)
 

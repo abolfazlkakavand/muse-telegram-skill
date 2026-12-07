@@ -17,7 +17,7 @@ function titleFor(url) {
 
 export async function startFakeChrome(opts = {}) {
   const targets = new Map();
-  const calls = []; // {target, method, params} in arrival order
+  const calls = []; // {target, method, params, sessionId} in arrival order
   const navigations = []; // URLs passed to Page.navigate, in order
   const touchEvents = []; // Input.dispatchTouchEvent params, in order
   let startScreencastCalls = 0;
@@ -25,6 +25,18 @@ export async function startFakeChrome(opts = {}) {
   let failNextNavigate = false;
   let failNavigateCount = 0;
   let activeElementIsTextField = false;
+  let jsonNewCalls = 0; // PUT /json/new (local tab creation)
+  // Browser-level (remote/Notte mode) counters: the Target domain.
+  let createTargetCalls = 0;
+  let attachCalls = 0;
+  let detachCalls = 0;
+  let closeTargetCalls = 0;
+  // A non-Target method arriving on the browser socket with no
+  // sessionId has nowhere to go: real Chrome errors it, and the
+  // relay must never send one.
+  let unroutedTargetCalls = 0;
+  const sessionTargets = new Map(); // flattened sessionId -> targetId
+  let browserSessionSeq = 0;
 
   const wss = new WebSocketServer({ noServer: true });
 
@@ -66,7 +78,7 @@ export async function startFakeChrome(opts = {}) {
     const target = targets.get(targetId);
     if (!target) throw new Error(`unknown target ${targetId}`);
     if (!target.fetchEnabled) throw new Error("Fetch not enabled on target");
-    if (!target.ws || target.ws.readyState !== 1) {
+    if (!targetSocketOpen(target)) {
       throw new Error("target CDP socket not open");
     }
     const requestId = `req-${++requestSeq}`;
@@ -79,22 +91,44 @@ export async function startFakeChrome(opts = {}) {
         }
       }, 5000);
     });
-    target.ws.send(JSON.stringify({
+    sendToTarget(target, {
       method: "Fetch.requestPaused",
       params: {
         requestId,
         request: { url, method: "GET" },
         resourceType,
       },
-    }));
+    });
     return verdict;
+  }
+
+  // Send a CDP message to a target: a local target has its own
+  // socket; a remote target's messages travel on the browser socket,
+  // tagged with the target's flattened sessionId — exactly like real
+  // Chrome in flattened mode.
+  function sendToTarget(target, obj) {
+    if (target.sessionId && target.browserWs
+        && target.browserWs.readyState === 1) {
+      target.browserWs.send(JSON.stringify(
+        { sessionId: target.sessionId, ...obj }));
+      return;
+    }
+    if (target.ws && target.ws.readyState === 1) {
+      target.ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function targetSocketOpen(target) {
+    return (target.ws && target.ws.readyState === 1)
+      || (target.browserWs && target.browserWs.readyState === 1);
   }
 
   function handleCdpMessage(target, raw) {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     const { id, method, params } = msg;
-    calls.push({ target: target.id, method, params: params || {} });
+    calls.push({ target: target.id, method, params: params || {},
+      sessionId: msg.sessionId || null });
     let result = {};
     let error = null;
     if (!KNOWN_METHODS.has(method)) {
@@ -158,19 +192,100 @@ export async function startFakeChrome(opts = {}) {
       const resolve = pausedRequests.get(params.requestId);
       if (resolve) { pausedRequests.delete(params.requestId); resolve("failed"); }
     }
-    if (id !== undefined && target.ws && target.ws.readyState === 1) {
-      target.ws.send(JSON.stringify(
-        error ? { id, error } : { id, result }));
+    if (id !== undefined) {
+      const reply = error ? { id, error } : { id, result };
+      // A flattened session's replies carry its sessionId, like real
+      // Chrome — the relay routes the reply back by it, so a reply
+      // without it would never resolve the sender's promise.
+      if (msg.sessionId) reply.sessionId = msg.sessionId;
+      sendToTarget(target, reply);
+    }
+  }
+
+  // Browser-level CDP (remote/Notte mode): one socket per browser.
+  // Speaks the Target domain and routes flattened-session messages
+  // (those carrying a sessionId) to the target's handler, which
+  // answers on this same socket.
+  function handleBrowserMessage(ws, raw) {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+    const { id, method, params } = msg;
+    if (msg.sessionId) {
+      const targetId = sessionTargets.get(msg.sessionId);
+      const target = targetId && targets.get(targetId);
+      if (!target) {
+        ws.send(JSON.stringify({ id, sessionId: msg.sessionId,
+          error: { code: -32602, message: "No session with the given id" } }));
+        return;
+      }
+      handleCdpMessage(target, raw);
+      return;
+    }
+    calls.push({ target: (params && params.targetId) || null, method,
+      params: params || {}, sessionId: null });
+    let result = {};
+    let error = null;
+    if (method === "Target.createTarget") {
+      createTargetCalls++;
+      // Like the local PUT quirk, the URL in the call is ignored: the
+      // target starts blank and the relay navigates it with CDP.
+      const targetId = crypto.randomUUID();
+      targets.set(targetId, {
+        id: targetId, url: "about:blank", title: "", ws: null,
+        browserWs: null, sessionId: null, screencastOn: false,
+        fetchEnabled: false,
+        history: [newHistoryEntry("about:blank")], historyIndex: 0,
+      });
+      result = { targetId };
+    } else if (method === "Target.attachToTarget") {
+      attachCalls++;
+      const target = targets.get(params && params.targetId);
+      if (!target) {
+        error = { code: -32602, message: "No target with the given id" };
+      } else {
+        const sessionId = `remote-session-${++browserSessionSeq}`;
+        target.sessionId = sessionId;
+        target.browserWs = ws;
+        sessionTargets.set(sessionId, target.id);
+        result = { sessionId };
+      }
+    } else if (method === "Target.detachFromTarget") {
+      detachCalls++;
+      const targetId = sessionTargets.get(params && params.sessionId);
+      if (targetId) {
+        const target = targets.get(targetId);
+        if (target) { target.sessionId = null; target.browserWs = null; }
+        sessionTargets.delete(params.sessionId);
+      }
+      result = {};
+    } else if (method === "Target.closeTarget") {
+      closeTargetCalls++;
+      const target = targets.get(params && params.targetId);
+      if (target) {
+        if (target.sessionId) sessionTargets.delete(target.sessionId);
+        targets.delete(params.targetId);
+      }
+      result = { success: true };
+    } else if (method === "Target.getTargets") {
+      result = { targetInfos: [...targets.values()].map((t) => ({
+        targetId: t.id, type: "page", title: t.title, url: t.url,
+      })) };
+    } else if (method) {
+      unroutedTargetCalls++;
+      error = { code: -32601, message: `'${method}' wasn't found` };
+    }
+    if (id !== undefined && ws.readyState === 1) {
+      ws.send(JSON.stringify(error ? { id, error } : { id, result }));
     }
   }
 
   function emitFrame(targetId, dataLen) {
     const target = targets.get(targetId);
-    if (!target || !target.ws || target.ws.readyState !== 1) return;
-    target.ws.send(JSON.stringify({
+    if (!target || !targetSocketOpen(target)) return;
+    sendToTarget(target, {
       method: "Page.screencastFrame",
       params: { sessionId: "fake-session", data: "A".repeat(dataLen || 4) },
-    }));
+    });
   }
 
   // A link tapped on the page: Chrome navigates by itself, so the
@@ -179,16 +294,16 @@ export async function startFakeChrome(opts = {}) {
   // real navigation would, then emit the event.
   function emitNavigation(targetId, url) {
     const target = targets.get(targetId);
-    if (!target || !target.ws || target.ws.readyState !== 1) return;
+    if (!target || !targetSocketOpen(target)) return;
     target.url = url;
     target.title = titleFor(url);
     target.history = target.history.slice(0, target.historyIndex + 1);
     target.history.push(newHistoryEntry(url));
     target.historyIndex = target.history.length - 1;
-    target.ws.send(JSON.stringify({
+    sendToTarget(target, {
       method: "Page.frameNavigated",
       params: { frame: { id: `frame-${target.id}`, url } },
-    }));
+    });
   }
 
   function emitFrameToAll() {
@@ -205,6 +320,7 @@ export async function startFakeChrome(opts = {}) {
       return;
     }
     if (req.method === "PUT" && url.pathname === "/json/new") {
+      jsonNewCalls++;
       // Drain the body, then ignore it: like Chrome 158, the URL in
       // the PUT body does not reach the new tab.
       req.resume();
@@ -243,6 +359,24 @@ export async function startFakeChrome(opts = {}) {
 
   server.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/devtools/browser") {
+      // Browser-level CDP (remote/Notte mode): one socket per browser.
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (raw) => handleBrowserMessage(ws, raw));
+        ws.on("close", () => {
+          // A dropped browser socket detaches its sessions.
+          for (const [sid, tid] of [...sessionTargets.entries()]) {
+            const t = targets.get(tid);
+            if (t && t.browserWs === ws) {
+              t.sessionId = null;
+              t.browserWs = null;
+              sessionTargets.delete(sid);
+            }
+          }
+        });
+      });
+      return;
+    }
     const m = url.pathname.match(/^\/devtools\/page\/(.+)$/);
     if (!m || !targets.has(m[1])) {
       socket.destroy();
@@ -261,11 +395,18 @@ export async function startFakeChrome(opts = {}) {
 
   return {
     port,
+    browserUrl: `ws://127.0.0.1:${port}/devtools/browser`,
     calls,
     navigations,
     touchEvents,
     get startScreencastCalls() { return startScreencastCalls; },
     get stopScreencastCalls() { return stopScreencastCalls; },
+    get jsonNewCalls() { return jsonNewCalls; },
+    get createTargetCalls() { return createTargetCalls; },
+    get attachCalls() { return attachCalls; },
+    get detachCalls() { return detachCalls; },
+    get closeTargetCalls() { return closeTargetCalls; },
+    get unroutedTargetCalls() { return unroutedTargetCalls; },
     get targets() { return targets; },
     armFailNextNavigate() { failNextNavigate = true; },
     armFailNavigations(n) { failNavigateCount = n; },

@@ -1,8 +1,13 @@
 // Relay: live browser on the owner's own server (Muse Telegram skill).
 //
 // What it does:
-//   - Spawns (or attaches to) headless Google Chrome on localhost only and
-//     drives it over CDP (Chrome DevTools Protocol).
+//   - Spawns (or attaches to) headless Google Chrome on localhost and
+//     drives it over CDP (Chrome DevTools Protocol) — or drives a
+//     REMOTE Chrome over a caller-supplied browser-level CDP WebSocket
+//     (a Notte cloud browser: POST /sessions with cdp_url). Remote
+//     mode uses one browser socket with flattened Target sessions
+//     (see Cdp.attachSession); the remote browser itself is never
+//     stopped by the relay — its lifecycle belongs to the caller.
 //   - HTTP API for Muse: create a session, navigate, click, type, key,
 //     scroll, screenshot, take/return control, close. Authenticated with
 //     RELAY_SECRET (Bearer). The Telegram bot token NEVER goes on this
@@ -48,10 +53,21 @@
 //                    (the token itself NEVER goes on this server)
 //   TELEGRAM_OWNER_ID  optional: Telegram user id the initData must
 //                    belong to (empty = any genuine Telegram account)
+//   NOTTE_KEEPALIVE_MS default 60000: remote (Notte) sessions only —
+//                    while a viewer is connected, a trivial
+//                    Runtime.evaluate is sent every interval so
+//                    Notte's idle timer does not close the session
+//                    while the user is only reading
+//   ALLOW_LOCAL_CDP_URL  test-only: "1" lets a remote session use a
+//                    loopback ws:// CDP URL (the fake remote Chrome
+//                    in the tests). Never set in production: a
+//                    remote cdp_url must be wss:// to a public host.
 
 import http from "node:http";
 import https from "node:https";
 import fs from "node:fs";
+import dns from "node:dns/promises";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
@@ -59,7 +75,7 @@ import crypto from "node:crypto";
 import WebSocket, { WebSocketServer } from "ws";
 import { createAuthLimiter, isTokenExpired } from "./lib/auth.js";
 import { verifyInitData } from "./lib/initdata.js";
-import { assertSafeNavigationUrl } from "./lib/ssrf.js";
+import { assertSafeNavigationUrl, isBlockedIp } from "./lib/ssrf.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -95,6 +111,8 @@ const SCREENCAST_IDLE_MS = Number(process.env.SCREENCAST_IDLE_MS || 3000);
 // a fresh one is issued on refresh-token. Two hours comfortably covers a
 // live browsing session; an expired token means reopening from the bot.
 const TOKEN_TTL_MS = Number(process.env.TOKEN_TTL_MS || 2 * 60 * 60 * 1000);
+// Remote (Notte) keepalive interval, see startRemoteKeepalive.
+const NOTTE_KEEPALIVE_MS = Number(process.env.NOTTE_KEEPALIVE_MS || 60000);
 const AUTH_MAX_FAILURES = Number(process.env.AUTH_MAX_FAILURES || 5);
 const AUTH_WINDOW_MS = Number(process.env.AUTH_WINDOW_MS || 5 * 60 * 1000);
 const AUTH_LOCK_MS = Number(process.env.AUTH_LOCK_MS || 15 * 60 * 1000);
@@ -294,9 +312,19 @@ async function ensureChrome() {
 // ---------------------------------------------------------------------------
 
 class Cdp {
-  constructor(wsUrl) {
+  // wsUrl: a target-level WebSocket URL (local Chrome) or a
+  // browser-level one (remote Chrome, see attachSession).
+  // sessionId: when set, this Cdp drives ONE flattened target session
+  // multiplexed over the parent's browser socket: every send carries
+  // the sessionId, and incoming messages tagged with it are routed
+  // to this child. A child never owns a socket — close() on it is a
+  // no-op; the parent's socket is closed by the parent only.
+  constructor(wsUrl, sessionId = null) {
     this.wsUrl = wsUrl;
+    this.sessionId = sessionId;
     this.ws = null;
+    this.parent = null;
+    this.children = new Map(); // sessionId -> child Cdp
     this.nextId = 1;
     this.pending = new Map();
     this.eventHandlers = new Map();
@@ -311,24 +339,66 @@ class Cdp {
       this.ws.on("message", (raw) => {
         let msg;
         try { msg = JSON.parse(raw.toString()); } catch { return; }
-        if (msg.id !== undefined && this.pending.has(msg.id)) {
-          const { resolve: res, reject: rej } = this.pending.get(msg.id);
-          this.pending.delete(msg.id);
-          if (msg.error) rej(new Error(msg.error.message || "cdp error"));
-          else res(msg.result || {});
-        } else if (msg.method) {
-          for (const fn of this.eventHandlers.get(msg.method) || []) {
-            try { fn(msg.params || {}); } catch { /* ignore handler errors */ }
-          }
-        }
+        // Flattened mode tags every message for a target with its
+        // sessionId (replies and events alike). Route it to that
+        // target's child; a message with no sessionId belongs to
+        // this (browser-level or local-target) connection. A
+        // sessionId with no child is a detached session: drop it —
+        // its events must never reach another tab's handlers.
+        const owner = msg.sessionId
+          ? this.children.get(msg.sessionId) : this;
+        if (!owner) return;
+        owner._dispatch(msg);
       });
       this.ws.on("close", () => {
-        for (const { reject: rej } of this.pending.values()) {
-          rej(new Error("cdp closed"));
-        }
-        this.pending.clear();
+        const fail = (cdp) => {
+          for (const { reject: rej } of cdp.pending.values()) {
+            rej(new Error("cdp closed"));
+          }
+          cdp.pending.clear();
+        };
+        fail(this);
+        for (const child of this.children.values()) fail(child);
       });
     });
+  }
+
+  // One message's handling: resolve/reject a pending send by id, or
+  // dispatch an event to this connection's handlers.
+  _dispatch(msg) {
+    if (msg.id !== undefined && this.pending.has(msg.id)) {
+      const { resolve: res, reject: rej } = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      if (msg.error) rej(new Error(msg.error.message || "cdp error"));
+      else res(msg.result || {});
+    } else if (msg.method) {
+      for (const fn of this.eventHandlers.get(msg.method) || []) {
+        try { fn(msg.params || {}); } catch { /* ignore handler errors */ }
+      }
+    }
+  }
+
+  // Attach a flattened target session multiplexed over this socket.
+  // The child shares this connection's id counter, so ids stay
+  // unique across the socket while each child's pending map stays
+  // its own (a reply is routed back by its sessionId).
+  attachSession(sessionId) {
+    const child = new Cdp(this.wsUrl, sessionId);
+    child.parent = this;
+    this.children.set(sessionId, child);
+    return child;
+  }
+
+  // Forget a flattened session: later messages tagged with it are
+  // dropped instead of reaching a dead tab's handlers.
+  detachSession(sessionId) {
+    const child = this.children.get(sessionId);
+    if (!child) return;
+    this.children.delete(sessionId);
+    for (const { reject: rej } of child.pending.values()) {
+      rej(new Error("cdp session detached"));
+    }
+    child.pending.clear();
   }
 
   on(method, fn) {
@@ -338,13 +408,18 @@ class Cdp {
 
   send(method, params = {}) {
     return new Promise((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      // A child sends through the parent's socket, with its
+      // sessionId on the message; the parent's own sends carry none.
+      const owner = this.parent || this;
+      if (!owner.ws || owner.ws.readyState !== WebSocket.OPEN) {
         reject(new Error("cdp not connected"));
         return;
       }
-      const id = this.nextId++;
+      const id = owner.nextId++;
       this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const msg = { id, method, params };
+      if (this.sessionId) msg.sessionId = this.sessionId;
+      owner.ws.send(JSON.stringify(msg));
       setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
@@ -355,6 +430,7 @@ class Cdp {
   }
 
   close() {
+    if (this.parent) return; // multiplexed: the socket is the parent's
     try { this.ws && this.ws.close(); } catch { /* already closed */ }
   }
 }
@@ -368,6 +444,51 @@ async function cdpHttp(method, path, body) {
   });
   if (!res.ok) throw new Error(`chrome ${method} ${path}: HTTP ${res.status}`);
   return res.json();
+}
+
+// A remote browser is driven over its browser-level CDP WebSocket,
+// and CDP is full control of the browser (cookies, logged-in
+// sessions) — so the URL is held to the same bar as a navigation
+// target, plus a scheme rule: it must be wss:// to a public host.
+// A cdp_url pointing at localhost or a private address would connect
+// the relay to an internal DevTools endpoint, and plain ws:// would
+// carry the session in the clear. ALLOW_LOCAL_CDP_URL=1 lifts the
+// check for tests only (the fake remote Chrome runs on loopback over
+// plain ws://) — never set it in production.
+async function assertSafeCdpUrl(urlString) {
+  if (typeof urlString !== "string" || !urlString
+      || urlString.length > 2048) {
+    throw new Error("bad cdp_url");
+  }
+  let u;
+  try { u = new URL(urlString); } catch { throw new Error("bad cdp_url"); }
+  const allowLocal = process.env.ALLOW_LOCAL_CDP_URL === "1";
+  if (u.protocol !== "wss:" && u.protocol !== "ws:") {
+    throw new Error("cdp_url must be wss://");
+  }
+  if (u.protocol === "ws:" && !allowLocal) {
+    throw new Error("cdp_url must be wss://");
+  }
+  const host = u.hostname.toLowerCase();
+  if (allowLocal && isLoopbackAddr(host)) return u;
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    throw new Error("blocked host");
+  }
+  if (net.isIP(host)) {
+    if (isBlockedIp(host)) throw new Error("blocked address");
+    return u;
+  }
+  let addrs;
+  try {
+    addrs = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error("cannot resolve host");
+  }
+  if (!addrs || addrs.length === 0) throw new Error("cannot resolve host");
+  for (const a of addrs) {
+    if (isBlockedIp(a.address)) throw new Error("blocked address");
+  }
+  return u;
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +527,10 @@ async function applyStealth(cdp) {
   });
 }
 
-async function createSession(url) {
+async function createSession(url, opts = {}) {
+  if (opts.cdpUrl !== undefined && opts.cdpUrl !== null) {
+    return createRemoteSession(url, opts.cdpUrl);
+  }
   if (url) {
     try {
       await assertSafeNavigationUrl(url, SSRF_OPTS);
@@ -438,11 +562,13 @@ async function createSession(url) {
     viewers: new Set(),
     url: url || "about:blank",
     title: "",
+    remote: null, // local Chrome; a remote session carries { cdpUrl, browserCdp }
+    keepaliveTimer: null, // remote sessions only (see startRemoteKeepalive)
   };
   sessions.set(id, session);
   let tab;
   try {
-    tab = await addTab(session, url);
+    tab = await addTabForSession(session, url);
   } catch (err) {
     await closeSession(session);
     throw err;
@@ -457,10 +583,91 @@ async function createSession(url) {
   return session;
 }
 
+// A session on a REMOTE Chrome (a Notte cloud browser): the caller
+// supplies the browser-level CDP WebSocket URL, the relay connects
+// to it, creates one target on it and drives that target as a
+// flattened session — no local Chrome is spawned and no /json/new
+// tab is created. The remote browser itself is never stopped here:
+// closing the session only detaches and closes its targets, and
+// the Notte session's lifecycle belongs to the caller (the skill).
+async function createRemoteSession(url, cdpUrl) {
+  // Validate the remote endpoint before touching anything else: a
+  // bad cdp_url fails fast with 400 and never reaches the browser.
+  try {
+    await assertSafeCdpUrl(cdpUrl);
+  } catch (err) {
+    err.status = 400;
+    throw err;
+  }
+  if (url) {
+    try {
+      await assertSafeNavigationUrl(url, SSRF_OPTS);
+    } catch (err) {
+      err.status = 403;
+      throw err;
+    }
+  }
+  const id = crypto.randomUUID();
+  const session = {
+    id,
+    token: newToken(),
+    tokenIssuedAt: Date.now(),
+    tabs: [],
+    activeTabId: null,
+    targetId: null,
+    cdp: null,
+    control: "muse",
+    createdAt: Date.now(),
+    lastSeen: Date.now(),
+    lastInputAt: Date.now(),
+    viewers: new Set(),
+    url: url || "about:blank",
+    title: "",
+    remote: { cdpUrl, browserCdp: null },
+    keepaliveTimer: null,
+  };
+  sessions.set(id, session);
+  try {
+    const browserCdp = new Cdp(cdpUrl);
+    await browserCdp.connect();
+    session.remote.browserCdp = browserCdp;
+    const tab = await addRemoteTab(session, url);
+    if (!(await guardFinalUrl(tab))) {
+      await closeSession(session);
+      const err = new Error("blocked address");
+      err.status = 403;
+      throw err;
+    }
+    startRemoteKeepalive(session);
+    log(`remote session created ${id}`);
+    return session;
+  } catch (err) {
+    await closeSession(session);
+    throw err;
+  }
+}
+
+// Remote (Notte) sessions die on Notte's idle timer even while the
+// user is only reading — the relay's idle screencast pause means no
+// CDP traffic at all in that state. While a viewer is connected,
+// send one trivial evaluate per interval so the session stays alive.
+// Local sessions need none of this: local Chrome has no idle timer.
+// The timer is cleared in closeSession.
+function startRemoteKeepalive(session) {
+  if (session.keepaliveTimer) return;
+  session.keepaliveTimer = setInterval(() => {
+    if (session.viewers.size === 0) return;
+    const tab = activeTab(session);
+    if (!tab) return;
+    tab.cdp.send("Runtime.evaluate", {
+      expression: "1", returnByValue: true,
+    }).catch(() => { /* tab gone: the next tick retries */ });
+  }, NOTTE_KEEPALIVE_MS);
+  session.keepaliveTimer.unref();
+}
+
 // One tab of a session: a Chrome target plus its own CDP connection.
-// The screencast frame handler is registered per tab and only forwards
-// frames from the ACTIVE tab (an inactive tab's screencast is stopped
-// on switch; any stray frame is dropped here).
+// Local Chrome only; remote sessions use addRemoteTab below.
 async function addTab(session, url) {
   if (url) {
     try {
@@ -481,6 +688,46 @@ async function addTab(session, url) {
   }
   const cdp = new Cdp(target.webSocketDebuggerUrl);
   await cdp.connect();
+  return finishTab(session, target.id, cdp, url);
+}
+
+// One tab on a REMOTE Chrome: create the target through the session's
+// browser-level CDP connection and attach to it as a flattened
+// session (the target's commands and events flow over the one
+// browser socket, tagged with its sessionId). No local Chrome and
+// no /json/new are involved.
+async function addRemoteTab(session, url) {
+  if (url) {
+    try {
+      await assertSafeNavigationUrl(url, SSRF_OPTS);
+    } catch (err) {
+      err.status = 403;
+      throw err;
+    }
+  }
+  const browserCdp = session.remote.browserCdp;
+  const { targetId } = await browserCdp.send("Target.createTarget",
+    { url: "about:blank" });
+  const { sessionId } = await browserCdp.send("Target.attachToTarget",
+    { targetId, flatten: true });
+  const cdp = browserCdp.attachSession(sessionId);
+  const tab = await finishTab(session, targetId, cdp, url);
+  tab.remoteSessionId = sessionId;
+  return tab;
+}
+
+// The tab to add, local or remote — the rest of the driving code
+// never needs to know which one it is.
+async function addTabForSession(session, url) {
+  return session.remote ? addRemoteTab(session, url) : addTab(session, url);
+}
+
+// Wire a fresh target up as a tab: enable the domains, apply
+// stealth, turn on Fetch interception, register the screencast and
+// navigation handlers, and navigate to the requested URL. The cdp
+// is a per-target socket (local) or a flattened child of the
+// browser socket (remote) — both speak the same send/on surface.
+async function finishTab(session, targetId, cdp, url) {
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
   try {
@@ -503,7 +750,7 @@ async function addTab(session, url) {
     void handleFetchPaused(cdp, params);
   });
   const tab = {
-    id: target.id,
+    id: targetId,
     cdp,
     url: url || "about:blank",
     title: "",
@@ -513,6 +760,9 @@ async function addTab(session, url) {
     canGoBack: false,
     canGoForward: false,
   };
+  // The screencast frame handler is registered per tab and only
+  // forwards frames from the ACTIVE tab (an inactive tab's screencast
+  // is stopped on switch; any stray frame is dropped here).
   cdp.on("Page.screencastFrame", async (params) => {
     if (tab.id !== session.activeTabId) return;
     tab.lastFrameAt = Date.now();
@@ -611,7 +861,7 @@ function stateMessage(session) {
 
 // Open a new tab on Google and switch to it.
 async function newTab(session) {
-  const tab = await addTab(session, "https://www.google.com");
+  const tab = await addTabForSession(session, "https://www.google.com");
   await activateTab(session, tab.id);
   return tab;
 }
@@ -664,8 +914,12 @@ async function closeTab(session, tabId) {
   if (wasActive) {
     try { await stopScreencast(tab); } catch { /* ignore */ }
   }
-  try { tab.cdp.close(); } catch { /* ignore */ }
-  try { await cdpHttp("GET", `/json/close/${tab.id}`); } catch { /* ignore */ }
+  if (session.remote) {
+    await closeRemoteTab(session, tab);
+  } else {
+    try { tab.cdp.close(); } catch { /* ignore */ }
+    try { await cdpHttp("GET", `/json/close/${tab.id}`); } catch { /* ignore */ }
+  }
   session.tabs.splice(idx, 1);
   if (!wasActive) {
     broadcastState(session);
@@ -675,7 +929,7 @@ async function closeTab(session, tabId) {
   // Google tab instead.
   if (session.tabs.length === 0) {
     session.activeTabId = null;
-    const fresh = await addTab(session, "https://www.google.com");
+    const fresh = await addTabForSession(session, "https://www.google.com");
     session.activeTabId = fresh.id;
     syncSessionFromTab(session);
     if (session.viewers.size > 0) {
@@ -691,6 +945,23 @@ async function closeTab(session, tabId) {
   }
   const next = session.tabs[Math.min(idx, session.tabs.length - 1)];
   await activateTab(session, next.id);
+}
+
+// Detach and close one remote target. The remote (Notte) session
+// itself is NEVER stopped here: its lifecycle belongs to the caller
+// (the skill), which closes it through the Notte API — the relay
+// only ever gives its own targets back.
+async function closeRemoteTab(session, tab) {
+  const browserCdp = session.remote && session.remote.browserCdp;
+  if (!browserCdp) return;
+  try {
+    await browserCdp.send("Target.detachFromTarget",
+      { sessionId: tab.remoteSessionId });
+  } catch { /* target already gone */ }
+  try {
+    await browserCdp.send("Target.closeTarget", { targetId: tab.id });
+  } catch { /* target already gone */ }
+  browserCdp.detachSession(tab.remoteSessionId);
 }
 
 // Navigate with CDP and check the tab really landed somewhere other
@@ -930,13 +1201,27 @@ async function closeSession(session) {
     try { viewer.close(); } catch { /* ignore */ }
   }
   session.viewers.clear();
+  if (session.keepaliveTimer) {
+    clearInterval(session.keepaliveTimer);
+    session.keepaliveTimer = null;
+  }
   for (const tab of [...session.tabs]) {
     try { await stopScreencast(tab); } catch { /* ignore */ }
-    try { tab.cdp.close(); } catch { /* ignore */ }
-    try { await cdpHttp("GET", `/json/close/${tab.id}`); } catch { /* ignore */ }
+    if (session.remote) {
+      await closeRemoteTab(session, tab);
+    } else {
+      try { tab.cdp.close(); } catch { /* ignore */ }
+      try { await cdpHttp("GET", `/json/close/${tab.id}`); } catch { /* ignore */ }
+    }
   }
   session.tabs = [];
   session.activeTabId = null;
+  if (session.remote && session.remote.browserCdp) {
+    // The browser socket goes away; the remote (Notte) session does
+    // not — the caller closes that through the Notte API.
+    try { session.remote.browserCdp.close(); } catch { /* ignore */ }
+    session.remote.browserCdp = null;
+  }
   sessions.delete(session.id);
   log(`session closed ${session.id}`);
 }
@@ -1125,15 +1410,30 @@ async function handleApi(req, res) {
   }
 
   // POST /sessions — create a session (and a Chrome target).
+  // Body: { url? } for a local-Chrome session, or
+  // { url?, cdp_url } to drive a REMOTE Chrome (a Notte cloud
+  // browser) over its browser-level CDP WebSocket instead of local
+  // Chrome. cdp_url must be wss:// to a public host (validated in
+  // createRemoteSession); a non-string cdp_url is a 400.
   if (req.method === "POST" && parts.length === 1 && parts[0] === "sessions") {
     try {
+      let cdpUrl;
+      if (body && body.cdp_url !== undefined && body.cdp_url !== null) {
+        if (typeof body.cdp_url !== "string") {
+          sendJson(res, 400, { error: "cdp_url must be a string" });
+          return;
+        }
+        cdpUrl = body.cdp_url;
+      }
       const session = await createSession(
-        body && typeof body.url === "string" ? body.url : undefined);
+        body && typeof body.url === "string" ? body.url : undefined,
+        { cdpUrl });
       sendJson(res, 200, {
         session_id: session.id,
         token: session.token,
         app_url: `${appBaseUrl(req)}/app/?s=${session.id}&t=${session.token}`,
         control: session.control,
+        remote: !!session.remote,
       });
     } catch (err) {
       sendJson(res, err.status || 500, { error: err.message || "create_failed" });
@@ -1156,7 +1456,7 @@ async function handleApi(req, res) {
       const tab = activeTab(session);
       sendJson(res, 200, {
         session_id: session.id, url: session.url, title: session.title,
-        control: session.control,
+        control: session.control, remote: !!session.remote,
         tabs: tabList(session),
         active_tab_id: session.activeTabId,
         can_go_back: !!(tab && tab.canGoBack),
