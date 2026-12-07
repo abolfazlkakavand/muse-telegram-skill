@@ -199,3 +199,79 @@ class TestSchedules(W):                                    # Feature 2
         _, st_out, _ = self.run_cli("status")
         self.assertEqual(st_out["scheduled_count"], 1)
         self.assertIn("schedules: 1", tg.status_text(st_out))
+
+    def test_recurring_schedule_survives_missing_timezone_and_fires_once(self):
+        self.pair()
+        self.run_cli("config", "set", "timezone", "UTC")
+        base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        with mock.patch.object(tg.time, "time", return_value=base):
+            code, _, _ = self.run_cli(
+                "schedule", "add", "--daily", "10:05",
+                "--text", "tz-proof reminder", "--confirm")
+        self.assertEqual(code, 0)
+        # Break the timezone lookup: an unknown zone name makes
+        # ZoneInfo raise, so _run_due_schedules sees tz=None.
+        st = tg.load_state()
+        st["config"]["timezone"] = "Not/AZone"
+        tg.save_state(st)
+        # 1. Due now, but tz missing: nothing is sent and the schedule
+        #    is still there, unchanged.
+        s0 = len(self.fake.sent)
+        with mock.patch.object(tg.time, "time", return_value=base + 360):
+            code, res, _ = self.watch(1)
+        self.assertEqual((code, res["event"]), (0, "idle"))
+        self.assertEqual(len(self.fake.sent), s0)
+        scheds = tg.load_state()["schedules"]
+        self.assertEqual(len(scheds), 1)
+        self.assertEqual(scheds[0]["next_run"], base + 300)
+        # Never marked fired: the occurrence is still owed.
+        self.assertIsNone(scheds[0].get("fired_at"))
+        # 2. Timezone back: the same occurrence fires exactly once and
+        #    next_run advances to tomorrow.
+        st = tg.load_state()
+        st["config"]["timezone"] = "UTC"
+        tg.save_state(st)
+        with mock.patch.object(tg.time, "time", return_value=base + 360):
+            code, res, _ = self.watch(1)
+        self.assertEqual((code, res["event"]), (0, "idle"))
+        self.assertEqual(len(self.fake.sent), s0 + 1)
+        self.assertEqual(self.fake.sent[s0]["text"], "tz-proof reminder")
+        scheds = tg.load_state()["schedules"]
+        self.assertEqual(len(scheds), 1)
+        self.assertGreater(scheds[0]["next_run"], base + 3600 * 20)
+        # 3. No duplicate on the next loop.
+        with mock.patch.object(tg.time, "time", return_value=base + 420):
+            self.watch(1)
+        self.assertEqual(len(self.fake.sent), s0 + 1)
+
+    def test_late_recurring_schedule_survives_missing_timezone(self):
+        self.pair()
+        self.run_cli("config", "set", "timezone", "UTC")
+        base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        with mock.patch.object(tg.time, "time", return_value=base):
+            code, _, _ = self.run_cli(
+                "schedule", "add", "--daily", "10:05",
+                "--text", "late one", "--confirm")
+        self.assertEqual(code, 0)
+        st = tg.load_state()
+        st["schedules"][0]["next_run"] = base - 7 * 3600  # > 6h late
+        st["config"]["timezone"] = "Not/AZone"
+        tg.save_state(st)
+        s0 = len(self.fake.sent)
+        with mock.patch.object(tg.time, "time", return_value=base):
+            self.watch(1)
+        scheds = tg.load_state()["schedules"]
+        self.assertEqual(len(scheds), 1)
+        self.assertEqual(scheds[0]["next_run"], base - 7 * 3600)
+        self.assertEqual(len(self.fake.sent), s0)
+        # Timezone back: skipped as late, but the schedule survives
+        # with next_run advanced to tomorrow.
+        st = tg.load_state()
+        st["config"]["timezone"] = "UTC"
+        tg.save_state(st)
+        with mock.patch.object(tg.time, "time", return_value=base):
+            self.watch(1)
+        self.assertEqual(len(self.fake.sent), s0)
+        scheds = tg.load_state()["schedules"]
+        self.assertEqual(len(scheds), 1)
+        self.assertGreater(scheds[0]["next_run"], base)

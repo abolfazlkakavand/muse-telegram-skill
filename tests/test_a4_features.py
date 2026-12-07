@@ -17,6 +17,7 @@ def edited_msg(update_id, message_id, chat, text, sender=None, **extra):
 class TestEditedMessagesLive(W):                           # item 34
     def test_edit_to_unacked_undelivered_message_updates_in_place(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [
             [msg(10, 111, "draft")],
             [edited_msg(11, 10, 111, "final text")],

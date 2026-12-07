@@ -3,3 +3,6 @@ __pycache__/
 telegram-state/
 state.json
 state.lock
+transcript.jsonl
+
+node_modules/

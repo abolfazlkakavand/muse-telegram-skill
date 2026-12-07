@@ -1,0 +1,309 @@
+# Live browser on your own server — install guide (Ubuntu 24)
+
+For the owner, from the phone (Termius SSH). Do it once; after that the
+relay runs by itself. Use the **bigger server** (more than 1 GB RAM free).
+Nothing here touches the Telegram bot or the Muse VM — everything runs
+on your own server.
+
+What you need before you start:
+
+- A subdomain for the browser, e.g. `browser.example.com` (a free
+  Let's Encrypt certificate is issued for it below; it is separate from
+  any certificate another site on the same server already has).
+- DNS: point that subdomain at the server (an `A` record to the server's
+  IPv4). Wait a few minutes until `ping browser.example.com` answers
+  from the server's IP.
+- One main HTTPS port free on the server — **443 is preferred** (cleanest
+  URL, never blocked by networks). If 443 is busy, use **8443 or 2053**;
+  both work behind the Cloudflare proxy. **7443 does NOT work behind the
+  proxy**: Cloudflare's HTTPS ports are only 443, 2053, 2083, 2087, 2096, 8443 — with the proxy off (DNS only) any free port works. If
+  443 is already used by something else (for example Xray), that is
+  fine: just use 2053 or 8443 with direct TLS, no nginx sharing needed.
+  The examples below use port **2053**.
+
+## 1. Chrome
+
+```sh
+sudo apt update && sudo apt install -y wget gnupg
+wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+sudo apt install -y ./google-chrome-stable_current_amd64.deb
+google-chrome --version   # check: prints a version like 158.x
+```
+
+## 2. Node.js 22 (the relay needs Node 22 or newer; Ubuntu 24 ships 18)
+
+```sh
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+node --version            # check: prints v22.x
+```
+
+## 3. DNS + Cloudflare (the proxy dance)
+
+Your domain is already in Cloudflare, so use it — it hides the origin IP
+(harder to filter from Iran) and filters attacks:
+
+1. In the Cloudflare dashboard, set the `browser` subdomain DNS record to
+   **Proxied** (orange cloud).
+2. To get the certificate (step 4), the proxy must be **OFF** for a
+   moment: set the record to **DNS only** (grey cloud). Let's Encrypt
+   checks the domain directly and cannot do that through the proxy.
+3. After the certificate is issued, set the record back to **Proxied**
+   (orange cloud) and leave it there.
+4. SSL/TLS → Overview → leave it on **Full** — do NOT switch the zone to
+   **Full (strict)**. That setting applies to your whole domain and would
+   break any other subdomain whose origin has no valid certificate.
+   "Full" is enough here: the relay's own certificate is valid and the
+   connection is still encrypted.
+5. Network → **WebSockets: On** (it is on by default).
+
+Note: Cloudflare closes a WebSocket after ~100 seconds with no data in either direction, and may drop it when its edge restarts. The relay sends heartbeats and the WebApp reconnects automatically to the same session, so a drop looks like a brief pause, not a lost browser.
+
+## 4. Certificate (proxy OFF, port 80 free)
+
+```sh
+sudo apt install -y certbot
+sudo certbot certonly --standalone -d browser.example.com
+```
+
+certbot asks for an email (for expiry notices). It saves the certificate
+at `/etc/letsencrypt/live/browser.example.com/fullchain.pem` (+
+`privkey.pem`). **Now set the Cloudflare record back to Proxied (orange
+cloud).**
+
+## 5. The relay code
+
+```sh
+cd ~
+git clone --branch v3.5.0 https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay
+cd browser-relay/connectors/telegram/server-relay
+npm install
+```
+
+## 6. Secret + certificate copy + systemd service
+
+Generate the relay secret (Muse uses it to authenticate; the bot token
+never goes on this server):
+
+```sh
+openssl rand -hex 32
+```
+
+Save that value — you will paste it to Muse once (step 8).
+
+The Let's Encrypt files are root-only and the relay runs as your user, so
+copy them — and refresh the copy on every renewal with a deploy hook:
+
+```sh
+sudo mkdir -p /etc/ssl/browser-relay
+sudo cp /etc/letsencrypt/live/browser.example.com/fullchain.pem /etc/ssl/browser-relay/
+sudo cp /etc/letsencrypt/live/browser.example.com/privkey.pem /etc/ssl/browser-relay/
+sudo chown -R $USER:$USER /etc/ssl/browser-relay
+sudo chmod 600 /etc/ssl/browser-relay/privkey.pem
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/browser-relay.sh > /dev/null <<'EOF'
+#!/bin/sh
+cp /etc/letsencrypt/live/browser.example.com/fullchain.pem /etc/ssl/browser-relay/
+cp /etc/letsencrypt/live/browser.example.com/privkey.pem /etc/ssl/browser-relay/
+chown -R ubuntu:ubuntu /etc/ssl/browser-relay
+chmod 600 /etc/ssl/browser-relay/privkey.pem
+systemctl restart muse-browser-relay
+EOF
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/browser-relay.sh
+```
+
+(Replace `ubuntu` in the hook with your SSH login name if it is different.)
+
+Create the service file (replace `USERNAME` with your SSH login name, and
+`browser.example.com` with your subdomain). The relay serves direct TLS
+on 2053 — no nginx in front:
+
+```sh
+sudo tee /etc/systemd/system/muse-browser-relay.service > /dev/null <<'EOF'
+[Unit]
+Description=Muse Telegram live browser relay
+After=network.target
+
+[Service]
+Type=simple
+User=USERNAME
+WorkingDirectory=/home/USERNAME/browser-relay/connectors/telegram/server-relay
+Environment=RELAY_HOST=0.0.0.0
+Environment=RELAY_PORT=2053
+Environment=RELAY_PUBLIC_URL=https://browser.example.com:2053
+Environment=RELAY_SECRET=PASTE_THE_SECRET_HERE
+Environment=RELAY_TLS_CERT=/etc/ssl/browser-relay/fullchain.pem
+Environment=RELAY_TLS_KEY=/etc/ssl/browser-relay/privkey.pem
+Environment=CHROME_BIN=google-chrome
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now muse-browser-relay
+```
+
+Check it:
+
+```sh
+curl -sk https://127.0.0.1:2053/health
+# check: {"ok":true,"chrome":true,"sessions":0,...}
+sudo journalctl -u muse-browser-relay -f   # logs; Ctrl+C to leave
+```
+
+If `chrome` is `false`, Chrome did not start: run
+`google-chrome --version` again and check the log lines above.
+
+Check from the phone browser: `https://browser.example.com:2053/health`
+should show `{"ok":true,"chrome":true,...}`.
+
+## 7. Firewall
+
+```sh
+sudo ufw allow 2053/tcp
+sudo ufw allow 80/tcp   # only for certbot renewals
+```
+
+If the server is on a cloud panel (for example AWS Lightsail), open the
+same port in its firewall too.
+
+## 8. Connect the skill
+
+In the Muse chat (private, never in a group):
+
+1. `config set relay_url https://browser.example.com:2053` — this is
+   the first (default) relay.
+2. `server-browser set-secret` — paste the secret from step 6 on stdin
+   (the command never prints it back).
+3. `server-browser call --method GET --path /health` — check: `{"ok":true,"chrome":true,...}`
+
+Then say «مرورگر روی سرور خودت رو باز کن» to the bot and test it live.
+
+**More than one server:** you can add as many relays as you want.
+Each relay is its own server with its own secret — install the relay on
+each server exactly as above (steps 1–7), then in the Muse chat:
+
+1. `server-browser relay-add --name <name> --url https://<subdomain>` —
+   a short name, e.g. `سرور دوم` (keep it short: it travels inside a
+   button tap).
+2. `server-browser set-secret --relay <name>` — paste that server's
+   secret on stdin.
+3. `server-browser relay-list` — lists the relays (names and URLs only,
+   never secrets). `server-browser relay-remove --name <name>` removes one.
+
+The first relay you added stays the default: `server-browser call`
+without `--relay` uses it, and `config relay_url` always mirrors its
+URL. When the owner taps `/browser` and picks the own-server browser,
+the bot lists the relays by name to choose from; `/openmebrowser`
+always opens the browser that was picked last.
+
+**Relay-client note (why the skill reaches the relay at all):** the Muse
+VM reaches the internet only through an authenticated egress proxy, and
+Cloudflare refuses the default Python-urllib user agent (error 1010).
+The skill's relay client therefore goes through the environment proxy
+with its credentials and sends a browser User-Agent (`_relay_opener()`
+in `bin/telegram.py`). If a relay call fails from the skill while `curl`
+from the server works, the proxy or the user agent is the first place to
+look — never paste the relay secret in chat.
+
+## 9. Live test (do all four)
+
+1. **Muse drives it:** «مرورگر روی سرور خودت رو باز کن و فلان سایت رو سرچ کن» —
+   the page changes in the WebApp without you touching it.
+2. **Takeover:** tap/type in the WebApp — control flips to you and
+   Muse's commands pause (it tells you so); tap «برگردان به میوز» and
+   Muse continues.
+3. **Close and reopen:** close the WebApp, tap the button again — the
+   same browser and page are still there. (Or tap `/openmebrowser`: it sends
+   the button again with a fresh token, no Muse wake.)
+4. **Password typing:** open a login page and type the password in the
+   WebApp — it goes straight to the browser, never through chat.
+
+**Browser controls:** the WebApp works like a desktop browser. The top
+row is a tab strip — tap a tab to switch to it, × to close it, ＋ to
+open a new Google tab (closing the last tab opens a fresh one, so the
+browser is never left with no tab). Below it, the toolbar has one back
+← button — it walks the tab's real history and is greyed out when
+there is nothing to go back to — and reload ↻, an address bar — type
+a URL to open it, or search words to Google them — and a ☰ menu (open
+the page in the phone's browser, reconnect, close the browser). The
+bottom button is a toggle: while you hold control it reads «برگردان
+به میوز», and while Muse holds it, «برگردان به کنترل دستی». Only the
+active tab's picture is streamed to your phone; Muse's commands and
+the skill's `server-browser call` actions (back/forward/reload,
+navigate, tabs) always act on the active tab too.
+
+## 10. Other ports (443 free? 8443?)
+
+- **443 free on your server:** prefer it — the URL has no port in it.
+  Same direct-TLS setup, only the service file changes:
+  `RELAY_PORT=443` and `RELAY_PUBLIC_URL=https://browser.example.com`
+  (no `:443`), plus `sudo ufw allow 443/tcp`. No nginx is needed either.
+- **8443:** the other fallback behind the proxy — same as 2053, only the
+  port number changes.
+- **Behind the proxy you must pick from 443, 2053, 2083, 2087, 2096, 8443.**
+  With the proxy off (DNS only) any free port works in principle.
+  Note: the WebApp page is loaded by your phone, not by Telegram's
+  servers, so the webhook port list (443/80/88/8443) does not apply here.
+
+## 11. Optional: bind the WebApp to your Telegram account (initData check)
+
+By default the session link (id + token) is the only thing guarding
+the WebApp. This step adds a second check: the relay also verifies
+Telegram's own signature (`initData`), so even if a session link ever
+leaks, only your Telegram account can open the socket.
+
+The relay must NEVER hold the bot token itself — only its SHA-256
+hash, which can verify signatures but cannot call the Bot API:
+
+```sh
+set +o history   # keep the token out of the shell history
+printf '%s' 'PASTE_BOT_TOKEN_HERE' | sha256sum
+set -o history
+# copy only the 64-hex output, never the token itself
+```
+
+Get the token from @BotFather (`/mybots` → your bot → API Token).
+Then add two lines to the service file (`Environment=` section) and
+restart the relay:
+
+```
+Environment=TELEGRAM_BOT_TOKEN_SHA256=<the 64-hex hash>
+Environment=TELEGRAM_OWNER_ID=<your Telegram user id>
+```
+
+`TELEGRAM_OWNER_ID` is optional: without it, any genuine Telegram
+account with the link can connect; with it, only yours can. Your user
+id is the id of your private chat with the bot.
+
+```sh
+sudo systemctl restart muse-browser-relay
+```
+
+## Why no nginx here
+
+The relay serves direct TLS itself (TLS 1.2 minimum, TLS 1.3 preferred,
+Mozilla intermediate ciphers, HSTS and security headers sent by the
+relay), so no reverse proxy is needed. Cloudflare's Authenticated Origin
+Pulls needs a proxy in front that verifies the client certificate, so it
+does not apply to this direct-TLS setup; the relay's per-session tokens,
+short-lived WebApp tokens, auth lockout, WSS-only WebSockets and Origin
+check cover the connection instead.
+
+## Day-to-day
+
+```sh
+sudo systemctl status muse-browser-relay   # is it running?
+sudo systemctl restart muse-browser-relay  # restart it
+sudo journalctl -u muse-browser-relay -n 50  # recent logs
+```
+
+- Updating the relay: `cd ~/browser-relay && git pull && cd
+  connectors/telegram/server-relay && npm install && sudo systemctl
+  restart muse-browser-relay`.
+- The Chrome profile (logins) lives in `chrome-profile/` next to
+  `server.js`; it survives relay restarts.
+- A relay restart loses open sessions (in-memory); Chrome keeps
+  running and the relay re-attaches to it.

@@ -31,6 +31,7 @@ class TestNetworkAndBotAPI(W):                             # item 16
 
     def test_batch_wait_loops_until_quiet_and_caps_at_ten_seconds(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [
             [msg(10, 111, "one")],
             [msg(11, 111, "two")],
@@ -197,6 +198,8 @@ class TestFilesTextAndCLI(W):                              # item 17
             observed.append(tg.load_state()["session"]["rotating_until"])
             return None
 
+        # Phase 4 item 2: rotate-begin needs the owner's confirmation first.
+        self.run_cli("session", "set-rotation-prompt", "--state", "confirmed")
         with mock.patch.object(tg, "_watch_pid", return_value=4242), \
                 mock.patch.object(tg, "_kill_watch", side_effect=fake_kill):
             _, res, _ = self.run_cli("session", "rotate-begin")

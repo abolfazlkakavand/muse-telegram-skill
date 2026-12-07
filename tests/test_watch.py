@@ -105,6 +105,7 @@ class TestWatch(W):
 
     def test_batching_collects_followups(self):
         self.pair()
+        self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [[msg(10, 111, "one")], [msg(11, 111, "two")]]
         _, res, _ = self.watch()
         self.assertEqual((res["count"], res["ack_upto"]), (2, 11))
@@ -254,6 +255,8 @@ class TestSessionMemoryConfig(W):
         self.assertTrue(res["should_rotate"])
 
     def test_rotation_flow(self):
+        # Phase 4 item 2: rotate-begin needs the owner's confirmation first.
+        self.run_cli("session", "set-rotation-prompt", "--state", "confirmed")
         self.run_cli("session", "rotate-begin")
         r = tg.decide_hook(tg.time.time(), True)
         self.assertEqual(r["reason"], "rotating")

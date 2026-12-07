@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>مرورگر زنده</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #111; }
+  body { font-family: sans-serif; color: #eee; display: flex; flex-direction: column; }
+  #status {
+    padding: 6px 10px; font-size: 13px; background: #222;
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 8px; min-height: 32px;
+  }
+  #status .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #888; margin-left: 5px; }
+  #status .dot.on { background: #4caf50; }
+  #status .dot.user { background: #ff9800; }
+  #state {
+    display: inline-flex; align-items: center; background: #2a2a2a;
+    border-radius: 999px; padding: 4px 10px;
+  }
+  button { transition: transform 0.15s, background 0.15s, opacity 0.15s; }
+  button:active { transform: scale(0.96); }
+  button:disabled { opacity: 0.4; }
+  #tabs {
+    display: flex; gap: 4px; padding: 6px 6px 0; background: #1a1a1a;
+    overflow-x: auto; align-items: stretch;
+  }
+  #tabs .tab {
+    display: flex; align-items: center; gap: 6px; max-width: 180px;
+    min-width: 0; padding: 7px 8px; font-size: 13px; border: none;
+    border-radius: 8px 8px 0 0; background: #2a2a2a; color: #999;
+    cursor: pointer; flex: none;
+    transition: transform 0.15s, background 0.15s, opacity 0.15s;
+  }
+  #tabs .tab.active { background: #4a4a4a; color: #fff; }
+  #tabs .tab.active .t { font-weight: 700; }
+  #tabs .tab .t {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; text-align: right;
+  }
+  #tabs .tab .x {
+    flex: none; width: 20px; height: 20px; border: none;
+    border-radius: 50%; background: transparent; color: #aaa;
+    font-size: 13px; cursor: pointer; padding: 0;
+  }
+  #tabs .tab .x:hover { background: #555; color: #fff; }
+  #tabs .newtab {
+    flex: none; width: 32px; border: none; border-radius: 8px 8px 0 0;
+    background: transparent; color: #ccc; font-size: 18px; cursor: pointer;
+  }
+  #view { flex: 1; position: relative; overflow: hidden; touch-action: none; }
+  #nav {
+    display: flex; gap: 8px; padding: 8px 10px; background: #222;
+    position: relative; align-items: center;
+  }
+  #nav button {
+    flex: none; width: 44px; height: 44px; font-size: 19px; border: none;
+    border-radius: 12px; background: #333; color: #fff; cursor: pointer;
+    padding: 0;
+  }
+  #nav button:disabled { opacity: 0.4; }
+  #addr-form { flex: 1; min-width: 0; display: flex; }
+  #addr {
+    flex: 1; min-width: 0; height: 44px; padding: 0 12px; font-size: 15px;
+    border: 1px solid #444; border-radius: 12px; background: #111;
+    color: #eee; outline: none;
+  }
+  #addr:focus { border-color: #2f6fb2; }
+  #menu {
+    position: absolute; top: calc(100% + 4px); left: 8px; min-width: 230px;
+    background: #2a2a2a; border-radius: 12px; z-index: 10;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6); overflow: hidden; padding: 4px;
+  }
+  #menu button {
+    display: block; width: 100%; height: auto; padding: 11px 14px;
+    font-size: 14px; text-align: right; background: transparent;
+    border-radius: 8px;
+  }
+  #menu button:hover { background: #3a3a3a; }
+  #frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #hint {
+    position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; text-align: center; padding: 20px;
+    color: #aaa; font-size: 15px; pointer-events: none;
+  }
+  #bar { display: flex; gap: 10px; padding: 10px; background: #222; }
+  #bar button {
+    flex: 1; padding: 12px 4px; font-size: 15px; border: none;
+    border-radius: 10px; background: #2f6fb2; color: #fff; cursor: pointer;
+  }
+  #bar button.secondary { background: #444; }
+  #bar button:disabled { opacity: 0.45; }
+  #kbd {
+    position: absolute; bottom: 8px; right: 8px; width: 1px; height: 1px;
+    opacity: 0.01; border: none; outline: none;
+  }
+</style>
+</head>
+<body>
+  <div id="tabs"></div>
+  <div id="nav">
+    <button id="btn-back" type="button" title="برگرد">←</button>
+    <button id="btn-reload" type="button" title="رفرش">↻</button>
+    <form id="addr-form"><input id="addr" type="text" placeholder="جستجو یا آدرس" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go"></form>
+    <button id="btn-menu" type="button" title="منو">☰</button>
+    <div id="menu" style="display:none">
+      <button id="menu-open" type="button">🌐 باز کردن در مرورگر گوشی</button>
+      <button id="menu-reconnect" type="button">🔄 وصل دوباره</button>
+      <button id="menu-close" type="button">❌ بستن مرورگر</button>
+    </div>
+  </div>
+  <div id="status"><span id="state">… وصل شدن</span><span id="who"></span></div>
+  <div id="view">
+    <img id="frame" alt="">
+    <div id="hint">در حال وصل شدن به مرورگر…</div>
+    <input id="kbd" type="text" autocomplete="off" autocapitalize="off" autocorrect="off">
+  </div>
+  <div id="bar">
+    <button id="btn-kbd" type="button">⌨️ صفحه‌کلید</button>
+    <button id="btn-muse" type="button">↩️ برگردان به میوز</button>
+    <button id="btn-reconnect" type="button" class="secondary">🔄 وصل دوباره</button>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
