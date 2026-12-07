@@ -5510,13 +5510,78 @@ _RELAY_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 
+def _keep_alive_do_open(self, http_class, req, **http_conn_args):
+    """do_open without urllib's forced ``Connection: close``.
+
+    Stock urllib always sends ``Connection: close`` (see
+    ``urllib.request.AbstractHTTPHandler.do_open``). The relay sits
+    behind Cloudflare and the Muse VM's egress proxy, and that chain
+    tears the connection down as soon as the response is sent — while
+    a large body (a ~68 KB base64 screenshot) is still in flight, so
+    the client loses the tail and raises ``IncompleteRead``. curl,
+    which keeps the connection alive, reads the same response fine.
+    Omitting the header (HTTP/1.1 defaults to keep-alive) leaves the
+    connection open until the response object is closed, so the whole
+    body arrives. This is a copy of the stdlib do_open with only the
+    forced-close line removed; each relay call still opens a fresh
+    connection and reads its full body before closing it, so urllib's
+    warning about persistent connections does not apply here.
+    """
+    host = req.host
+    if not host:
+        raise urllib.error.URLError("no host given")
+    h = http_class(host, timeout=req.timeout, **http_conn_args)
+    h.set_debuglevel(self._debuglevel)
+    headers = dict(req.unredirected_hdrs)
+    headers.update({k: v for k, v in req.headers.items()
+                    if k not in headers})
+    headers = {name.title(): val for name, val in headers.items()}
+    if req._tunnel_host:
+        tunnel_headers = {}
+        proxy_auth_hdr = "Proxy-Authorization"
+        if proxy_auth_hdr in headers:
+            tunnel_headers[proxy_auth_hdr] = headers[proxy_auth_hdr]
+            del headers[proxy_auth_hdr]
+        h.set_tunnel(req._tunnel_host, headers=tunnel_headers)
+    try:
+        try:
+            h.request(req.get_method(), req.selector, req.data, headers,
+                      encode_chunked=req.has_header("Transfer-encoding"))
+        except OSError as err:
+            raise urllib.error.URLError(err)
+        r = h.getresponse()
+    except Exception:
+        h.close()
+        raise
+    if h.sock:
+        h.sock.close()
+        h.sock = None
+    r.url = req.get_full_url()
+    r.msg = r.reason
+    return r
+
+
+class _KeepAliveHTTPHandler(urllib.request.HTTPHandler):
+    do_open = _keep_alive_do_open
+
+
+class _KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
+    do_open = _keep_alive_do_open
+
+
 def _relay_opener():
     """Opener for relay calls. The Muse VM reaches the internet only
     through an authenticated egress proxy, and Cloudflare refuses the
     default Python-urllib user agent (error 1010) — so relay calls go
     through the environment proxy with its credentials and identify as a
-    browser. Localhost (tests) bypasses the proxy via no_proxy."""
-    handlers = [urllib.request.ProxyHandler()]
+    browser. Localhost (tests) bypasses the proxy via no_proxy.
+    Keep-alive handlers (above) stop urllib forcing ``Connection:
+    close``: with that header the proxy/Cloudflare chain tears the
+    connection down mid-response and large bodies (screenshots) arrive
+    truncated as ``IncompleteRead``.
+    """
+    handlers = [urllib.request.ProxyHandler(),
+                _KeepAliveHTTPHandler(), _KeepAliveHTTPSHandler()]
     for var in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
         raw = os.environ.get(var, "")
         if not raw:
@@ -5572,7 +5637,8 @@ def _relay_request(st, method, path, data=None, timeout=15.0, relay=None):
             detail = payload.get("error") if isinstance(payload, dict) else ""
             raise CliError(f"relay {method} {path} failed: HTTP {e.code}"
                            + (f" {detail}" if detail else ""), 5)
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.IncompleteRead) as e:
             last_error = e
     raise CliError(f"relay {method} {path} failed: cannot reach "
                    f"{relay_url} ({last_error})", 5)
@@ -5688,7 +5754,7 @@ def cmd_server_browser(a):
         if not a.method or not a.path:
             raise CliError(
                 "server-browser call needs --method METHOD --path /path", 2,
-                hint="Example: server-browser call POST /sessions "
+                hint="Example: server-browser call --method POST --path /sessions "
                      "--data '{\"url\": \"https://example.com\"}'")
         data = None
         if a.data is not None:

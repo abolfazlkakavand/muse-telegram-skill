@@ -209,7 +209,9 @@ class TestServerBrowserCli(W):
 class _RelayHandler(BaseHTTPRequestHandler):
     seen = []
     seen_ua = []
+    seen_conn = []
     fail_count = 0  # drop this many upcoming requests without answering
+    truncate_once = 0  # truncate this many big-body responses mid-body
 
     def log_message(self, *a):
         pass
@@ -221,6 +223,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
             (self.command, self.path,
              self.headers.get("Authorization"), body))
         _RelayHandler.seen_ua.append(self.headers.get("User-Agent"))
+        _RelayHandler.seen_conn.append(self.headers.get("Connection"))
         if _RelayHandler.fail_count > 0:
             _RelayHandler.fail_count -= 1
             self.close_connection = True
@@ -230,6 +233,27 @@ class _RelayHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"error": "unauthorized"}')
+            return
+        if self.path.endswith("/screenshot-big"):
+            # A ~67 KB screenshot body. On a truncating run, claim
+            # 70000 bytes, send 30000, then drop the connection: the
+            # client must retry and get the full body on the next try.
+            full = json.dumps({"ok": True, "data": "x" * 67000}).encode()
+            if _RelayHandler.truncate_once > 0:
+                _RelayHandler.truncate_once -= 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "70000")
+                self.end_headers()
+                self.wfile.write(full[:30000])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(full)))
+            self.end_headers()
+            self.wfile.write(full)
             return
         if self.path.endswith("/refresh-token"):
             sid = self.path.split("/")[2]
@@ -269,12 +293,15 @@ class TestRelayCall(W):
         self.thread.start()
         _RelayHandler.seen.clear()
         _RelayHandler.seen_ua.clear()
+        _RelayHandler.seen_conn.clear()
         _RelayHandler.fail_count = 0
+        _RelayHandler.truncate_once = 0
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
         _RelayHandler.fail_count = 0
+        _RelayHandler.truncate_once = 0
         super().tearDown()
 
     def _configure(self, secret="test-secret-123456", scheme="http"):
@@ -330,6 +357,30 @@ class TestRelayCall(W):
         self.assertEqual(res["status"], 200)
         self.assertEqual(len(_RelayHandler.seen), 2)
 
+    def test_relay_call_does_not_send_connection_close(self):
+        # Stock urllib forces "Connection: close"; the proxy/Cloudflare
+        # chain in front of the relay tears the connection down
+        # mid-response then, and a ~68 KB screenshot body arrives
+        # truncated (IncompleteRead). Relay calls must not ask for
+        # close, so the whole body arrives before the socket goes away.
+        self._configure()
+        code, res, _ = self.run_cli("server-browser", "call",
+                                    "--method", "GET", "--path", "/health")
+        self.assertEqual(code, 0)
+        self.assertNotEqual(_RelayHandler.seen_conn[0], "close")
+
+    def test_truncated_large_body_is_retried_once(self):
+        # A response cut off mid-body raises IncompleteRead; the call
+        # must treat it like a dropped connection and retry once.
+        self._configure()
+        _RelayHandler.truncate_once = 1
+        code, res, _ = self.run_cli(
+            "server-browser", "call", "--method", "POST",
+            "--path", "/sessions/x/screenshot-big")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(res["response"]["data"]), 67000)
+        self.assertEqual(len(_RelayHandler.seen), 2)
+
     def test_persistent_connection_drop_fails_after_one_retry(self):
         self._configure()
         _RelayHandler.fail_count = 10
@@ -363,11 +414,11 @@ class TestLiveModeDocs(W):
             "`/browser` live mode (own server)",
             "brwmode:shot",
             "brwmode:live",
-            "server-browser call --relay <name> POST /sessions",
+            "server-browser call --relay <name> --method POST --path /sessions",
             "control_held_by_user",
             "Closing the WebApp does NOT close the session",
             "refresh-token",
-            "server-browser call --relay <name> POST /sessions/<id>/close",
+            "server-browser call --relay <name> --method POST --path /sessions/<id>/close",
             "server-browser clear",
             "connectors/telegram/docs/server-browser-setup.md",
             "typing in the WebApp goes straight to the browser",
@@ -668,7 +719,7 @@ class TestReadmeServerBrowser(W):
                        "muse-browser-relay.service",
                        "RELAY_SECRET", "config set relay_url",
                        "server-browser set-secret",
-                       "server-browser call GET /health"):
+                       "server-browser call --method GET --path /health"):
             self.assertIn(needle, readme, needle)
 
     def test_guide_agrees_with_the_readme(self):

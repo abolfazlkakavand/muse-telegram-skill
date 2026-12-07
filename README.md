@@ -173,7 +173,7 @@ In the Muse chat (private, never in a group):
 
 1. `config set relay_url https://browser.example.com:2053`
 2. `server-browser set-secret` — paste the secret from step 6 on stdin (the command never prints it back).
-3. `server-browser call GET /health` — check: `{"ok":true,"chrome":true,...}`
+3. `server-browser call --method GET --path /health` — check: `{"ok":true,"chrome":true,...}`
 
 Then say «مرورگر زنده رو باز کن» to the bot and test it live: Muse drives it, you take over by tapping in the WebApp, you close the WebApp and tap the button again to reconnect to the same browser, and you type a password in the WebApp — it goes straight to the browser, never through chat. Afterwards `/openmebrowser` reopens the same live browser with one tap and no Muse wake; `/closemebrowser` closes it the same way.
 

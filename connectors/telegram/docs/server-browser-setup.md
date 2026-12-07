@@ -177,7 +177,7 @@ In the Muse chat (private, never in a group):
    the first (default) relay.
 2. `server-browser set-secret` — paste the secret from step 6 on stdin
    (the command never prints it back).
-3. `server-browser call GET /health` — check: `{"ok":true,"chrome":true,...}`
+3. `server-browser call --method GET --path /health` — check: `{"ok":true,"chrome":true,...}`
 
 Then say «مرورگر روی سرور خودت رو باز کن» to the bot and test it live.
 
