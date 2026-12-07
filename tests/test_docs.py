@@ -1,4 +1,21 @@
-"""The documentation must not promise things the code does not do."""
+"""The documentation must not promise things the code does not do.
+
+Why doc tests exist here at all: for this skill, SKILL.md is the agent's
+instruction surface — the agent reads it and acts on it, so a dropped or
+changed rule in SKILL.md changes behaviour just as surely as a code
+change does. Most tests below therefore pin one of three things:
+  (a) doc-vs-code agreement (a documented command, limit or format the
+      code actually implements),
+  (b) a negative guard: a false claim a past review caught and fixed, so
+      it can never creep back in, or
+  (c) cross-doc consistency (the same rule worded the same way in
+      SKILL.md, README.md and SECURITY.md).
+Pure needle lists are kept only where the doc text itself is the
+behaviour (an agent-facing rule with no code counterpart, e.g. the
+Persian usage-alert wording the agent composes from SKILL.md). Where a
+rule does have a code counterpart, the test asserts the code behaviour
+too — see test_skill_documents_callback_limits.
+"""
 import os
 import re
 import unittest
@@ -134,6 +151,10 @@ class TestDocs(unittest.TestCase):
         # /openmebrowser and /closemebrowser are conditional: they join
         # the menu only when the server browser is configured (relay_url
         # set). A default install shows 14 commands, 16 with a server.
+        # The section heading must say the same (it once said 15, which
+        # matches neither count).
+        self.assertIn("## Bot menu commands (14)",
+                      read("connectors", "telegram", "SKILL.md"))
         self.assertEqual(
             [c["command"] for c in tg._effective_bot_commands({"config": {}})],
             cmds)
@@ -187,20 +208,13 @@ class TestDocs(unittest.TestCase):
     def test_skill_documents_mid_job_interrupt(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("answer the new message promptly and briefly while the long job keeps running in the background",
+                       "answered independently, like the app",
                        "never pause, restart, or wait for the job",
                        "the job's own answer goes when it is ready",
                        "never hold the new message for later",
                        "never drop the long job",
                        "hold the foreground `watch` (hot mode) so new messages arrive in the same turn",
                        "delivered as soon as it arrives",
-                       "never waits for the previous message",
-                       "as soon as it is ready"):
-            self.assertIn(needle, skill, needle)
-
-    def test_skill_documents_mid_job_app_like_delivery(self):
-        skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("delivered as soon as it arrives",
-                       "answered independently, like the app",
                        "never waits for the previous message",
                        "as soon as it is ready"):
             self.assertIn(needle, skill, needle)
@@ -256,6 +270,13 @@ class TestDocs(unittest.TestCase):
                        "Keep button labels short",
                        "shorten the label — never work around the limit"):
             self.assertIn(needle, skill, needle)
+        # Doc-vs-code: the 64-byte limit is not just taught, it is
+        # enforced — _one_button rejects callback data over 64 bytes.
+        kb = tg._buttons(["X|cb:" + "a" * 64])
+        self.assertEqual(kb["inline_keyboard"][0][0]["callback_data"],
+                         "a" * 64)
+        with self.assertRaises(tg.CliError):
+            tg._buttons(["X|cb:" + "a" * 65])
 
     def test_skill_documents_telegram_reply_formatting(self):
         skill = read("connectors", "telegram", "SKILL.md")

@@ -23,6 +23,7 @@ export async function startFakeChrome(opts = {}) {
   let startScreencastCalls = 0;
   let stopScreencastCalls = 0;
   let failNextNavigate = false;
+  let failNavigateCount = 0;
   let activeElementIsTextField = false;
 
   const wss = new WebSocketServer({ noServer: true });
@@ -42,14 +43,51 @@ export async function startFakeChrome(opts = {}) {
     "Input.dispatchMouseEvent", "Input.dispatchTouchEvent",
     "Input.dispatchKeyEvent", "Input.insertText",
     "Emulation.setUserAgentOverride",
+    "Fetch.enable", "Fetch.continueRequest", "Fetch.failRequest",
   ]);
 
   let historySeq = 0;
+  let requestSeq = 0;
+  const pausedRequests = new Map(); // requestId -> resolve(verdict)
   function newHistoryEntry(url) {
     return {
       id: `hist-${++historySeq}`, url, title: titleFor(url),
       transitionType: "link",
     };
+  }
+
+  // Simulate one in-page request (fetch()/XHR/subresource) on a tab
+  // whose Fetch interception is on: send Fetch.requestPaused and
+  // resolve with "continued" or "failed" when the relay answers.
+  // Real Chrome pauses the request until the relay answers; the fake
+  // does the same from the test's point of view (the promise only
+  // settles on the relay's verdict).
+  function emitInPageRequest(targetId, url, resourceType = "Fetch") {
+    const target = targets.get(targetId);
+    if (!target) throw new Error(`unknown target ${targetId}`);
+    if (!target.fetchEnabled) throw new Error("Fetch not enabled on target");
+    if (!target.ws || target.ws.readyState !== 1) {
+      throw new Error("target CDP socket not open");
+    }
+    const requestId = `req-${++requestSeq}`;
+    const verdict = new Promise((resolve, reject) => {
+      pausedRequests.set(requestId, resolve);
+      setTimeout(() => {
+        if (pausedRequests.has(requestId)) {
+          pausedRequests.delete(requestId);
+          reject(new Error(`relay never answered paused request ${url}`));
+        }
+      }, 5000);
+    });
+    target.ws.send(JSON.stringify({
+      method: "Fetch.requestPaused",
+      params: {
+        requestId,
+        request: { url, method: "GET" },
+        resourceType,
+      },
+    }));
+    return verdict;
   }
 
   function handleCdpMessage(target, raw) {
@@ -63,7 +101,10 @@ export async function startFakeChrome(opts = {}) {
       error = { code: -32601, message: `'${method}' wasn't found` };
     } else if (method === "Page.navigate") {
       navigations.push(params.url);
-      if (failNextNavigate) {
+      if (failNavigateCount > 0) {
+        // The navigation lands nowhere: the tab stays blank.
+        failNavigateCount--;
+      } else if (failNextNavigate) {
         // The first navigation lands nowhere: the tab stays blank.
         failNextNavigate = false;
       } else {
@@ -108,6 +149,14 @@ export async function startFakeChrome(opts = {}) {
       touchEvents.push({ type: params.type, touchPoints: params.touchPoints });
     } else if (method === "Page.captureScreenshot") {
       result = { data: "AAAA" };
+    } else if (method === "Fetch.enable") {
+      target.fetchEnabled = true;
+    } else if (method === "Fetch.continueRequest") {
+      const resolve = pausedRequests.get(params.requestId);
+      if (resolve) { pausedRequests.delete(params.requestId); resolve("continued"); }
+    } else if (method === "Fetch.failRequest") {
+      const resolve = pausedRequests.get(params.requestId);
+      if (resolve) { pausedRequests.delete(params.requestId); resolve("failed"); }
     }
     if (id !== undefined && target.ws && target.ws.readyState === 1) {
       target.ws.send(JSON.stringify(
@@ -201,7 +250,9 @@ export async function startFakeChrome(opts = {}) {
     get stopScreencastCalls() { return stopScreencastCalls; },
     get targets() { return targets; },
     armFailNextNavigate() { failNextNavigate = true; },
+    armFailNavigations(n) { failNavigateCount = n; },
     setActiveElementIsTextField(v) { activeElementIsTextField = Boolean(v); },
+    emitInPageRequest,
     emitFrame,
     emitFrameToAll,
     async close() {

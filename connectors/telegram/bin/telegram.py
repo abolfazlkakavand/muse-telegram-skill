@@ -1184,6 +1184,14 @@ def try_pair(st, msg):
             if cid is not None:
                 st["owner_of"][str(cid)] = uid
                 _release_held(st, cid, uid)
+            # A pair anywhere also makes every legacy group "known"
+            # through the global owners list — release their held
+            # queues too. The old code only released the paired chat's
+            # queue, so a legacy group's held messages stayed stuck
+            # forever once the group counted as known.
+            for held_cid in _held_group_ids(st):
+                if held_cid != cid:
+                    _release_held(st, held_cid, uid)
         if cid is not None:
             st["last_paired"] = {"chat_id": cid, "salt": pair["salt"],
                                  "at": time.time(), "reported": False}
@@ -1203,6 +1211,17 @@ _FILE_KINDS = ("animation", "document", "audio", "voice", "video", "video_note",
                "sticker")
 _MIME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*")
 _GROUP_TYPES = ("group", "supergroup", "channel")
+
+
+def _held_group_ids(st):
+    """Chat ids that still have held messages, in first-seen order."""
+    seen = []
+    for d in st["delivered"].values():
+        if d.get("held"):
+            held_cid = (d.get("msg") or {}).get("chat_id")
+            if held_cid is not None and held_cid not in seen:
+                seen.append(held_cid)
+    return seen
 
 
 def _release_held(st, cid, uid):
@@ -4296,9 +4315,16 @@ def _run_due_schedules(now):
                 if sc["kind"] == "once":
                     events_to_log.append(("schedule_expired", {"id": sc["id"]}))
                     continue
-                if tz is not None:
-                    sc["next_run"] = _advance_schedule(sc, tz, now)
+                if tz is None:
+                    # Cannot advance without the timezone: keep the
+                    # schedule exactly as it is and retry next loop.
+                    # Dropping it here would silently delete a recurring
+                    # schedule over a transient tzdata failure.
                     kept.append(sc)
+                    events_to_log.append(("schedule_tz_missing", {"id": sc["id"]}))
+                    continue
+                sc["next_run"] = _advance_schedule(sc, tz, now)
+                kept.append(sc)
                 events_to_log.append(("schedule_skipped_late", {"id": sc["id"]}))
                 continue
             if sc.get("fired_at") == sc["next_run"]:
@@ -4309,13 +4335,19 @@ def _run_due_schedules(now):
             delayed = delay >= 120
             if sc["kind"] == "once":
                 pass
+            elif tz is None:
+                # Same as the late branch: without a timezone the next
+                # run cannot be computed, so do not fire and do not
+                # drop — keep it unchanged and retry next loop. (Firing
+                # now would record fired_at but leave next_run due with
+                # no way to advance it.)
+                kept.append(sc)
+                events_to_log.append(("schedule_tz_missing", {"id": sc["id"]}))
+                continue
             else:
                 sc["fired_at"] = fired_for
-                if tz is not None:
-                    sc["next_run"] = _advance_schedule(sc, tz, now)
-                    kept.append(sc)
-                else:
-                    events_to_log.append(("schedule_tz_missing", {"id": sc["id"]}))
+                sc["next_run"] = _advance_schedule(sc, tz, now)
+                kept.append(sc)
             if sc["mode"] == "text":
                 to_send.append((sc["id"], sc["chat_id"], sc["text"], delayed))
             else:

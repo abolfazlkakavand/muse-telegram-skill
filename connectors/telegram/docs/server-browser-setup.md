@@ -75,7 +75,7 @@ cloud).**
 
 ```sh
 cd ~
-git clone -b claude-phase-4 https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay
+git clone --branch v3.5.0 https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay
 cd browser-relay/connectors/telegram/server-relay
 npm install
 ```

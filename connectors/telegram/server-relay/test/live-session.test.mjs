@@ -151,6 +151,30 @@ test("a failed first navigation is retried once", async () => {
   assert.equal(after - before, 2);
 });
 
+// A failed navigation must never put the full URL (with its query
+// string) into the relay logs: logs carry only the method, the
+// session id, and the time.
+test("a still-blank tab logs only the tab id, never the URL", async () => {
+  const url = "https://example.com/search?token=SECRETQUERYVALUE9";
+  const mark = logsB.length;
+  fake.armFailNavigations(2); // both the first try and the retry land nowhere
+  const created = await createSession(BASE_B, url);
+  const session = await getSession(BASE_B, created.session_id);
+  assert.equal(session.url, "about:blank");
+  await waitFor(() => logsB.slice(mark).includes("still blank"));
+  const fresh = logsB.slice(mark);
+  assert.ok(fresh.includes(session.active_tab_id),
+    `tab id must be logged: ${fresh}`);
+  assert.ok(!fresh.includes("SECRETQUERYVALUE9"),
+    `full URL leaked into logs: ${fresh}`);
+  assert.ok(!fresh.includes("/search?"),
+    `URL path leaked into logs: ${fresh}`);
+  await fetch(`${BASE_B}/sessions/${created.session_id}/close`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${SECRET}` },
+  });
+});
+
 // Item 7: Google captchas datacenter IPs and headless Chrome. The
 // stealth below only lowers the odds — it never promises no captcha —
 // but the signals must actually be sent, before the first navigation.

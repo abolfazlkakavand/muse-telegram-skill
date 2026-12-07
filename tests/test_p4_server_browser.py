@@ -33,10 +33,6 @@ class TestInstallText(W):
             skill)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestWebAppButton(W):
     def test_web_app_button_builds(self):
         kb = tg._buttons(
@@ -686,3 +682,7 @@ class TestReadmeServerBrowser(W):
                        "DNS only", "error 1010", "_relay_opener",
                        "RELAY_HOST=0.0.0.0"):
             self.assertIn(needle, guide, needle)
+
+
+if __name__ == "__main__":
+    unittest.main()

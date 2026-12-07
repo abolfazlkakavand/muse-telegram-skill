@@ -181,6 +181,51 @@ function getClientIp(req) {
   return req.socket.remoteAddress || "unknown";
 }
 
+// How long the in-page SSRF check may take before the paused request
+// is failed rather than left hanging: a slow resolver must not stall
+// the page forever.
+const FETCH_CHECK_TIMEOUT_MS = 5000;
+
+// One paused in-page request: apply the same IP/DNS check as the
+// navigation guard, then continue or fail it. Every path answers the
+// pause — a request left unanswered would hang the page — and nothing
+// here logs a URL (logs carry only ids and the time). Non-http(s)
+// requests (data:, blob:, ...) cannot reach the network and flow
+// through unchecked. Page-initiated WebSockets are NOT covered:
+// the Fetch domain has no hook for them (a residual gap — the
+// browser's own private-network protections still apply).
+async function handleFetchPaused(cdp, params) {
+  const requestId = params && params.requestId;
+  if (!requestId) return;
+  const fail = async () => {
+    try {
+      await cdp.send("Fetch.failRequest", {
+        requestId, errorReason: "BlockedByClient",
+      });
+    } catch { /* tab gone: nothing left to fail */ }
+  };
+  const cont = async () => {
+    try {
+      await cdp.send("Fetch.continueRequest", { requestId });
+    } catch { /* tab gone: nothing left to continue */ }
+  };
+  try {
+    const url = (params.request && params.request.url) || "";
+    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+      await cont();
+      return;
+    }
+    const allowed = await Promise.race([
+      assertSafeNavigationUrl(url, SSRF_OPTS).then(() => true, () => false),
+      sleep(FETCH_CHECK_TIMEOUT_MS).then(() => false),
+    ]);
+    if (allowed) await cont();
+    else await fail();
+  } catch {
+    await fail();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Chrome supervision
 // ---------------------------------------------------------------------------
@@ -430,6 +475,19 @@ async function addTab(session, url) {
     // Best-effort only: a stealth failure must never break the session.
     log(`stealth setup failed: ${err.message || err}`);
   }
+  // Intercept every in-page request too: the navigation guard only
+  // covers top-level navigations, but a page's own fetch()/XHR to a
+  // private address would otherwise go unchecked. Fetch.enable pauses
+  // each request until the relay answers; allowed requests are
+  // continued unmodified, blocked ones fail. Fail-closed: if
+  // Fetch.enable throws, addTab throws and no session is created —
+  // a tab that cannot be guarded must not browse.
+  await cdp.send("Fetch.enable", {
+    patterns: [{ urlPattern: "*", requestStage: "Request" }],
+  });
+  cdp.on("Fetch.requestPaused", (params) => {
+    void handleFetchPaused(cdp, params);
+  });
   const tab = {
     id: target.id,
     cdp,
@@ -463,7 +521,10 @@ async function addTab(session, url) {
     // navigation leaves the tab blank but usable; a dead CDP throws
     // and the caller decides whether that is fatal.
     if (!(await navigateAndVerify(tab, url))) {
-      log(`tab ${tab.id} still blank after navigating to ${url}`);
+      // Never log the URL itself: it can carry a sensitive query string,
+      // and the header policy is "logs carry only the method, the
+      // session id, and the time". The tab id is enough to find it.
+      log(`tab ${tab.id} still blank after navigation`);
     }
   }
   return tab;
@@ -1006,6 +1067,15 @@ async function handleApi(req, res) {
     if (req.method === "POST" && action === "refresh-token") {
       session.token = newToken();
       session.tokenIssuedAt = Date.now();
+      // A rotation retires the old token now, not when its socket
+      // happens to drop: close every open viewer of this session.
+      // The WebApp treats 4401 as terminal ("reopen from the bot")
+      // and never reconnects on it, so the old page shows the
+      // reopen hint instead of retrying the dead token forever —
+      // and the bot's fresh button carries the new token.
+      for (const viewer of [...session.viewers]) {
+        try { viewer.close(4401, "token rotated"); } catch { /* ignore */ }
+      }
       log(`token refreshed ${session.id}`);
       sendJson(res, 200, {
         session_id: session.id, token: session.token,
@@ -1243,6 +1313,17 @@ const wss = new WebSocketServer({
 const WS_HEARTBEAT_MS = Number(process.env.WS_HEARTBEAT_MS || 30000);
 const heartbeat = setInterval(() => {
   for (const client of wss.clients) {
+    // A token that expired while the socket was open must not keep
+    // streaming: the connect-time check alone leaves a leaked token
+    // alive until the socket drops. 4401 is terminal for the WebApp
+    // (it shows "reopen from the bot" and stops retrying).
+    if (client.sessionId) {
+      const session = sessions.get(client.sessionId);
+      if (session && isTokenExpired(session, TOKEN_TTL_MS)) {
+        try { client.close(4401, "token expired"); } catch { /* ignore */ }
+        continue;
+      }
+    }
     if (client.isAlive === false) {
       try { client.terminate(); } catch { /* ignore */ }
       continue;
@@ -1317,6 +1398,7 @@ wss.on("connection", async (ws, req) => {
   }
   session.lastSeen = Date.now();
   session.viewers.add(ws);
+  ws.sessionId = sid; // heartbeat re-checks this socket's token expiry
   log(`viewer connected ${sid}`);
   if (INITDATA_REQUIRED) {
     // The live view starts only after the WebApp proves, with its

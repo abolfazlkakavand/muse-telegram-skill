@@ -184,6 +184,52 @@ class TestGroupControl(W):                                 # Feature 7
         warns = [s["text"] for s in self.fake.sent[s0:] if "Rate limit" in s["text"]]
         self.assertEqual(len(warns), 1)
 
+    def test_pair_in_private_chat_releases_legacy_group_held_messages(self):
+        # A legacy group: it was paired long ago (so it is in
+        # allowed_chats) but before owners were stored, so it has no
+        # owner_of entry and the global owners list is empty. Its
+        # /muse messages are held, not delivered.
+        st = tg.load_state()
+        st["allowed_chats"].append(-100500)
+        tg.save_state(st)
+        self.fake.updates += [
+            msg(10, -100500, "/muse help from owner", sender=42),
+            msg(11, -100500, "/muse help from stranger", sender=999),
+        ]
+        self.assertEqual(self.watch()[1]["event"], "idle")
+        st = tg.load_state()
+        held = [d for d in st["delivered"].values() if d.get("held")]
+        self.assertEqual(len(held), 2)
+        self.assertEqual(st["owners"], [])
+        self.assertNotIn("-100500", st["owner_of"])
+
+        # The owner pairs in their PRIVATE chat (not in the group). The
+        # group becomes "known" through the global owners list — and
+        # its held queue must be released now, not stuck forever.
+        self.pair(chat=111, uid=20, sender=42)
+        st = tg.load_state()
+        self.assertIn(42, st["owners"])
+        held = [d for d in st["delivered"].values() if d.get("held")]
+        self.assertEqual(held, [])
+        # The owner's own held message is delivered (un-held,
+        # from_owner); the stranger's is dropped.
+        delivered = st["delivered"]
+        self.assertEqual(len(delivered), 1)
+        only = next(iter(delivered.values()))
+        self.assertEqual(only["msg"]["message_id"], 10)
+        self.assertTrue(only["msg"]["from_owner"])
+        # The released message is delivered exactly once, and a new
+        # group message from the owner is accepted, not held.
+        _, r, _ = self.watch()
+        self.assertEqual((r["event"], r["count"]), ("messages", 1))
+        self.assertEqual(r["messages"][0]["update_id"], 10)
+        self.assertTrue(r["messages"][0]["from_owner"])
+        self.fake.updates.append(msg(30, -100500, "/muse again", sender=42))
+        _, r2, _ = self.watch()
+        self.assertEqual((r2["event"], r2["count"]), ("messages", 1))
+        self.assertEqual(r2["messages"][0]["update_id"], 30)
+        self.assertTrue(r2["messages"][0]["from_owner"])
+
 
 class TestPhaseBFollowupsS1S2S3(W):                        # Items S1, S2, S3
     def test_s1_stop_terminates_long_polling_watch_quickly_without_sigkill_delay(self):

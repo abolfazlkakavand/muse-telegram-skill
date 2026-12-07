@@ -170,8 +170,8 @@ Conversation notes (`transcript.jsonl`): on the same wake, if the exchange had a
 
 **Hook wake `two-restart-failures` or `circuit-breaker-limit`**: the hook is already disabled. Send ONE message to the paired chat: `watchman failing, hook disabled`. Show the user `status` and `events --tail 10` here. Do not retry until the user says so.
 
-## Bot menu commands (15) & groups
-The bot menu is synced automatically on install/connect (`doctor`, `pair`, `watch`) and can be pushed manually with `setcommands`:
+## Bot menu commands (14) & groups
+The bot menu is synced automatically on install/connect (`doctor`, `pair`, `watch`) and can be pushed manually with `setcommands` — 14 commands, 16 when the server browser is configured (`/openmebrowser` and `/closemebrowser` join only then):
 - Native zero-token commands (answered by watchman, no Muse wake): `/start` (welcome in paired chats; ignored in unpaired chats), `/status`, `/stop`, `/help`, `/clear` (and `/clear confirm` or tap Confirm to clear all stuck inbox entries for that chat), and private-chat-only `/chats`, `/events`, `/memory`, plus private-chat-only `/openmebrowser` (opens the live browser WebApp directly — see '`/openmebrowser` (live browser, one tap)' below) and `/closemebrowser` (closes the live browser — see '`/closemebrowser` (close the live browser, one tap)' below); both are in the menu only when the server browser is configured).
 - Pairing command: `/pair`.
 - Wake commands (wake Muse, use tokens): `/new` (rotate chat), `/used` (private chat only, weekly usage and tokens via `subscription-status status`), `/task` (private chat only, active tasks), `/alarms` (private chat only, alarms), `/browser` (private chat only, browser with screenshots).
