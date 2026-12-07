@@ -167,6 +167,9 @@
       retries = 0;
       hint.style.display = "none";
       setStatus("وصل شد", "on");
+      // A touch that was down when the socket dropped never reached
+      // Chrome as an end: cancel it now, or the next scroll pinches.
+      cancelAllPointers();
       // Prove to the relay that Telegram really opened this page, for
       // this account — only when the relay has initData binding on.
       // initData travels inside the socket message, never in the URL,
@@ -265,11 +268,39 @@
     return points;
   }
 
+  // A pointer whose up was lost (capture lost, socket dropped, page
+  // hidden mid-touch) stays in the map and turns the next scroll into
+  // a two-point pinch — Chrome zooms instead of scrolling. Pointers
+  // carry a last-seen time; a new touch purges ones idle >10s (a real
+  // pinch starts both fingers within a second or two), and a lost
+  // capture, a hidden page or a reconnect cancels everything outright
+  // so Chrome's touch state matches ours.
+  var POINTER_STALE_MS = 10000;
+
+  function cancelPointer(id, p) {
+    activePointers.delete(id);
+    send({ type: "touch", kind: "touchCancel",
+      points: [{ id: id, x: p.x, y: p.y }] });
+  }
+
+  function cancelAllPointers() {
+    activePointers.forEach(function (p, id) { cancelPointer(id, p); });
+  }
+
+  function purgeStalePointers() {
+    var now = Date.now();
+    activePointers.forEach(function (p, id) {
+      if (now - p.at > POINTER_STALE_MS) cancelPointer(id, p);
+    });
+  }
+
   view.addEventListener("pointerdown", function (ev) {
     ev.preventDefault();
     closeMenu();
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
+      purgeStalePointers();
+      p.at = Date.now();
       activePointers.set(ev.pointerId, p);
       try { view.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
       send({ type: "touch", kind: "touchStart", points: touchPoints() });
@@ -296,6 +327,14 @@
         points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
     }
   });
+  view.addEventListener("lostpointercapture", function (ev) {
+    // Capture can be lost without a pointerup/pointercancel (the
+    // browser takes the gesture, an interruption) — without this the
+    // pointer lingers and the next scroll pinches.
+    if (ev.pointerType === "touch" && activePointers.has(ev.pointerId)) {
+      cancelPointer(ev.pointerId, activePointers.get(ev.pointerId));
+    }
+  });
   var lastMove = 0;
   view.addEventListener("pointermove", function (ev) {
     var t = Date.now();
@@ -304,6 +343,7 @@
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       if (!activePointers.has(ev.pointerId)) return;
+      p.at = Date.now();
       activePointers.set(ev.pointerId, p);
       send({ type: "touch", kind: "touchMove", points: touchPoints() });
     } else {
@@ -453,6 +493,7 @@
   }
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden) reconnectNow();
+    else cancelAllPointers(); // a touch down when the page hides is dead — end it in Chrome too
   });
   window.addEventListener("pageshow", function () { reconnectNow(); });
   window.addEventListener("focus", function () { reconnectNow(); });

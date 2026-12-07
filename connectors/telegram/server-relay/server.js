@@ -80,8 +80,17 @@ const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000)
 const SCREENCAST_STALL_MS = Number(process.env.SCREENCAST_STALL_MS || 5000);
 // Bytes a viewer may have queued before the relay drops a frame for
 // it instead of queueing a stale one behind it (see the screencast
-// handler). 256KB is a few frames at 960x675 quality 60.
-const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 262144);
+// handler). 128KB is ~4 frames at 720x506 quality 60: enough to ride
+// out a hiccup, small enough that the page does not lag the finger
+// on a slow connection.
+const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 131072);
+// How long the viewer may do nothing before the frame stream pauses:
+// a live page (video, spinner, test progress) repaints continuously,
+// and every frame is a download to the phone — measured live
+// 2026-12-08 at ~300 KB/s, 8.7 fps, on an idle page. The page itself
+// keeps running; any touch, key, scroll or navigation resumes the
+// stream at once, so reading costs ~0 and interacting stays live.
+const SCREENCAST_IDLE_MS = Number(process.env.SCREENCAST_IDLE_MS || 3000);
 // A session token is short-lived: it is checked at every (re)connect and
 // a fresh one is issued on refresh-token. Two hours comfortably covers a
 // live browsing session; an expired token means reopening from the bot.
@@ -425,6 +434,7 @@ async function createSession(url) {
     control: "muse",
     createdAt: Date.now(),
     lastSeen: Date.now(),
+    lastInputAt: Date.now(), // last viewer input (touch/key/scroll/...) — the idle pause keys off this, not lastSeen (HTTP reads also bump lastSeen)
     viewers: new Set(),
     url: url || "about:blank",
     title: "",
@@ -531,9 +541,17 @@ async function addTab(session, url) {
     const frame = (params && params.frame) || {};
     if (frame.parentId) return; // subframes (ads, embeds) are not navigation
     if (tab.id !== session.activeTabId) return;
-    void refreshActive(session)
-      .then(() => broadcastState(session))
-      .catch(() => { /* state refresh is best-effort */ });
+    void (async () => {
+      // A navigation while paused (redirect, form result) must show
+      // the new page: resume the stream, and send one screenshot, so
+      // the view updates even if the new page is fully static and the
+      // resumed screencast emits no frames of its own.
+      const wasPaused = tab.screencastPaused;
+      await resumeScreencast(session);
+      await refreshActive(session);
+      broadcastState(session);
+      if (wasPaused) await sendFirstFrame(tab, session.viewers);
+    })().catch(() => { /* state refresh is best-effort */ });
   });
   session.tabs.push(tab);
   if (session.activeTabId === null) {
@@ -721,12 +739,38 @@ async function startScreencast(tab) {
     maxWidth: 720, maxHeight: 506, everyNthFrame: 1,
   });
   tab.screencastOn = true;
+  tab.screencastPaused = false; // a running stream is never paused (a new viewer connecting to a paused tab resumes it)
 }
 
 async function stopScreencast(tab) {
   if (!tab || !tab.screencastOn) return;
-  try { await tab.cdp.send("Page.stopScreencast"); } catch { /* ignore */ }
+  // Mark it off BEFORE the CDP call lands: a resume racing this stop
+  // must restart the stream, not no-op on the stale "on" flag while
+  // the stop completes behind it (CDP calls on one session are
+  // ordered, so stop-then-start still ends with the stream on).
   tab.screencastOn = false;
+  try { await tab.cdp.send("Page.stopScreencast"); } catch { /* ignore */ }
+}
+
+// The stream was paused for idleness and the viewer did something (or
+// the page navigated): restart it, with a fresh one-shot stall watch.
+// A failed start leaves the paused flag set, so the next input retries.
+async function resumeScreencast(session) {
+  const tab = activeTab(session);
+  if (!tab || !tab.screencastPaused) return;
+  tab.screencastRestarted = false;
+  try {
+    await startScreencast(tab);
+    watchScreencast(session, tab);
+  } catch { /* next input retries */ }
+}
+
+// Any viewer input marks the session active and resumes a paused
+// stream. Called for exactly the input message types (touch, mouse,
+// key, text, wheel, action, navigate, tab-*).
+async function noteViewerInput(session) {
+  session.lastInputAt = Date.now();
+  await resumeScreencast(session);
 }
 
 // First-frame fallback: Page.startScreencast on a fully static page
@@ -906,6 +950,22 @@ setInterval(() => {
     }
   }
 }, 10 * 60 * 1000).unref();
+
+// Pause the frame stream when the viewer has done nothing for the
+// idle window (see SCREENCAST_IDLE_MS). A paused tab's stall watch
+// sees screencastOn off and returns, so it never restarts a pause.
+setInterval(() => {
+  const now = Date.now();
+  for (const session of [...sessions.values()]) {
+    if (session.viewers.size === 0) continue;
+    const tab = activeTab(session);
+    if (!tab || !tab.screencastOn || tab.screencastPaused) continue;
+    if (now - (session.lastInputAt || 0) > SCREENCAST_IDLE_MS) {
+      tab.screencastPaused = true;
+      stopScreencast(tab).catch(() => {});
+    }
+  }
+}, 1000).unref();
 
 // ---------------------------------------------------------------------------
 // HTTP API
@@ -1531,6 +1591,9 @@ wss.on("connection", async (ws, req) => {
           broadcastState(session);
           log(`control -> user ${sid}`);
         }
+        // Any input also marks the session active and resumes a stream
+        // paused for idleness, so the next frame follows the finger.
+        void noteViewerInput(session);
       }
       // Input payloads are validated before they reach CDP: unknown
       // mouse kinds and out-of-range values are dropped, coordinates

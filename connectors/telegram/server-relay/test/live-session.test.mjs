@@ -328,6 +328,28 @@ test("a link tapped on the page updates the address bar and back button", async 
   ws.close();
 });
 
+// A live page that keeps repainting downloads ~300 KB/s to the phone
+// even while the user only reads (measured live 2026-12-08: 297 KB/s,
+// 8.7 fps, no input). When the viewer has done nothing for the idle
+// window, the relay stops the frame stream; any input resumes it.
+test("the frame stream pauses when idle and resumes on input", async () => {
+  const created = await createSession(BASE_A, "https://example.com");
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const stopsBefore = fake.stopScreencastCalls;
+  // No input for longer than the 3s idle window: the stream pauses.
+  await new Promise((r) => setTimeout(r, 4000));
+  assert.ok(fake.stopScreencastCalls > stopsBefore,
+    "idle pause must stop the screencast");
+  // Any input resumes it at once.
+  const startsBefore = fake.startScreencastCalls;
+  ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
+    points: [{ id: 1, x: 100, y: 100 }] }));
+  await waitFor(() => fake.startScreencastCalls > startsBefore);
+  ws.close();
+});
+
 // Item 1 (browser controls): Chrome 158 removed Page.goBack /
 // Page.goForward — back/forward move through the tab's history with
 // Page.getNavigationHistory + Page.navigateToHistoryEntry, and the
@@ -853,7 +875,8 @@ test("the WebApp client reconnects on return and focuses the keyboard only on de
   const js = await res.text();
   for (const needle of ["visibilitychange", "pageshow", "online",
     "reconnectNow", "show-keyboard", "hide-keyboard", "touchStart",
-    "TOUCH_LIFT_SCREEN_PX", "touchPoint",
+    "TOUCH_LIFT_SCREEN_PX", "touchPoint", "lostpointercapture",
+    "cancelAllPointers",
     "btn-back", "btn-reload", "btn-menu",
     "addr", "addr-form", "submit", "addr.select", "menu-open", "menu-close", "close-browser", "browser-closed"]) {
     assert.ok(js.includes(needle), `app.js must contain ${needle}`);
@@ -935,6 +958,84 @@ test("touch points are lifted up, mouse points are not", async () => {
   assert.equal(sent.pop().points[0].y, 0);
   fire("pointerdown", { ...base, pointerType: "mouse", pointerId: 3, clientY: 105 });
   assert.equal(sent.pop().y, 6);
+});
+
+// A scroll must never turn into a pinch: a pointer whose up was lost
+// (capture lost, socket dropped) must not linger as a second touch
+// point on the next touch. The real client script runs in a stub DOM
+// here so the pointer lifecycle is executed, not re-implemented.
+test("a lost pointer does not turn the next scroll into a pinch", async () => {
+  const { default: vm } = await import("node:vm");
+  const js = fs.readFileSync(
+    path.join(RELAY_DIR, "public/app.js"), "utf8");
+  const sent = [];
+  let now = 1000000;
+  function makeEl(extra = {}) {
+    const handlers = {};
+    return {
+      handlers, style: {}, textContent: "", innerHTML: "", value: "",
+      addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+      setPointerCapture() {}, focus() {}, ...extra,
+    };
+  }
+  const els = {
+    frame: makeEl({ getBoundingClientRect: () => (
+      { left: 0, top: 100, width: 1080, height: 760 }) }),
+    hint: makeEl(), state: makeEl(), who: makeEl(), kbd: makeEl(),
+    "btn-kbd": makeEl(), "btn-muse": makeEl(), "btn-reconnect": makeEl(),
+    "btn-back": makeEl(), "btn-reload": makeEl(),
+    "btn-menu": makeEl(), menu: makeEl(),
+    "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
+    addr: makeEl(),
+    "addr-form": makeEl(),
+    tabs: makeEl(),
+    view: makeEl(),
+  };
+  class FakeWS {
+    static OPEN = 1; static CONNECTING = 0;
+    constructor() { this.readyState = 1; }
+    send(s) { sent.push(JSON.parse(s)); }
+    close() {}
+  }
+  const sandbox = {
+    console, setTimeout, clearTimeout, Date: { now: () => now },
+    URLSearchParams,
+    WebSocket: FakeWS,
+    location: { search: "?s=x&t=y", protocol: "https:", host: "example.test" },
+    document: {
+      getElementById: (id) => els[id],
+      addEventListener() {},
+    },
+    window: { addEventListener() {}, Telegram: undefined },
+  };
+  sandbox.window.location = sandbox.location;
+  vm.createContext(sandbox);
+  vm.runInContext(js, sandbox);
+  const view = els.view;
+  const fire = (type, ev) => {
+    for (const fn of view.handlers[type] || []) fn(ev);
+  };
+  const base = { preventDefault() {}, pointerId: 1, clientX: 540, clientY: 400 };
+  // Finger 1 down, then capture lost: a touchCancel ends it.
+  fire("pointerdown", { ...base, pointerType: "touch" });
+  assert.equal(sent.pop().points.length, 1);
+  fire("lostpointercapture", { ...base, pointerType: "touch" });
+  const cancel = sent.pop();
+  assert.equal(cancel.kind, "touchCancel");
+  // Finger 2 down: exactly one point, no phantom second finger.
+  fire("pointerdown", { ...base, pointerId: 2, pointerType: "touch" });
+  assert.equal(sent.pop().points.length, 1);
+  // Finger 2's up is lost too; 11s later a new touch purges it first
+  // (touchCancel) and then starts clean with one point.
+  now += 11000;
+  fire("pointerdown", { ...base, pointerId: 3, pointerType: "touch" });
+  const start = sent.pop();
+  assert.equal(start.kind, "touchStart");
+  assert.equal(start.points.length, 1);
+  assert.equal(start.points[0].id, 3);
+  const purged = sent.pop();
+  assert.equal(purged.kind, "touchCancel");
+  assert.equal(purged.points[0].id, 2);
 });
 
 // Item 3 (tabs): the client renders the tab strip from state
