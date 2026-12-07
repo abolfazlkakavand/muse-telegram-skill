@@ -438,6 +438,8 @@ async function addTab(session, url) {
     screencastOn: false,
     screencastRestarted: false,
     lastFrameAt: 0,
+    canGoBack: false,
+    canGoForward: false,
   };
   cdp.on("Page.screencastFrame", async (params) => {
     if (tab.id !== session.activeTabId) return;
@@ -493,10 +495,13 @@ function tabList(session) {
 }
 
 function stateMessage(session) {
+  const tab = activeTab(session);
   return {
     type: "state", control: session.control,
     url: session.url, title: session.title,
     tabs: tabList(session),
+    canGoBack: !!(tab && tab.canGoBack),
+    canGoForward: !!(tab && tab.canGoForward),
   };
 }
 
@@ -698,7 +703,37 @@ async function refreshActive(session) {
   const tab = activeTab(session);
   if (!tab) return;
   await refreshPageInfo(tab);
+  await refreshHistory(tab);
   syncSessionFromTab(session);
+}
+
+// Chrome 158 removed Page.goBack / Page.goForward entirely — calling
+// them answers "'Page.goBack' wasn't found" and the button silently
+// does nothing. History moves through Page.getNavigationHistory +
+// Page.navigateToHistoryEntry instead. Returns false when there is
+// no entry in that direction (a no-op, not an error).
+async function goHistory(tab, delta) {
+  const res = await tab.cdp.send("Page.getNavigationHistory");
+  const entries = (res && res.entries) || [];
+  const idx = typeof res.currentIndex === "number" ? res.currentIndex : -1;
+  const target = idx + delta;
+  if (target < 0 || target >= entries.length) return false;
+  await tab.cdp.send("Page.navigateToHistoryEntry",
+    { entryId: entries[target].id });
+  return true;
+}
+
+// Best-effort: whether the active tab can go back/forward, for the
+// state message (the client greys the back button out when it can't).
+// Flags keep their last value when the check fails.
+async function refreshHistory(tab) {
+  try {
+    const res = await tab.cdp.send("Page.getNavigationHistory");
+    const entries = (res && res.entries) || [];
+    const idx = typeof res.currentIndex === "number" ? res.currentIndex : -1;
+    tab.canGoBack = idx > 0;
+    tab.canGoForward = idx >= 0 && idx < entries.length - 1;
+  } catch { /* history is best-effort */ }
 }
 
 // After a tap, open the phone keyboard only when the tap focused a
@@ -725,7 +760,13 @@ async function maybeShowKeyboard(session) {
 }
 
 async function closeSession(session) {
+  // Tell every viewer first, so an open WebApp shows "closed"
+  // instead of reconnecting forever to a dead session.
+  const note = JSON.stringify({ type: "browser-closed" });
   for (const viewer of [...session.viewers]) {
+    try {
+      if (viewer.readyState === WebSocket.OPEN) viewer.send(note);
+    } catch { /* ignore */ }
     try { viewer.close(); } catch { /* ignore */ }
   }
   session.viewers.clear();
@@ -936,11 +977,14 @@ async function handleApi(req, res) {
 
     if (req.method === "GET" && !action) {
       await refreshActive(session);
+      const tab = activeTab(session);
       sendJson(res, 200, {
         session_id: session.id, url: session.url, title: session.title,
         control: session.control,
         tabs: tabList(session),
         active_tab_id: session.activeTabId,
+        can_go_back: !!(tab && tab.canGoBack),
+        can_go_forward: !!(tab && tab.canGoForward),
         created_at: new Date(session.createdAt).toISOString(),
       });
       return;
@@ -1014,12 +1058,19 @@ async function handleApi(req, res) {
       }
       if (req.method === "POST"
           && (action === "back" || action === "forward" || action === "reload")) {
-        if (action === "back") await tab.cdp.send("Page.goBack");
-        else if (action === "forward") await tab.cdp.send("Page.goForward");
+        let moved = false;
+        if (action === "back") moved = await goHistory(tab, -1);
+        else if (action === "forward") moved = await goHistory(tab, +1);
         else await tab.cdp.send("Page.reload", { ignoreCache: false });
         await sleep(400);
         await refreshActive(session);
-        sendJson(res, 200, { session_id: session.id, url: session.url, title: session.title });
+        // A restored page may be fully static (bfcache) and emit no
+        // screencast frames — one screenshot so the display updates.
+        if (moved) sendFirstFrame(tab, session.viewers);
+        sendJson(res, 200, {
+          session_id: session.id, url: session.url, title: session.title,
+          can_go_back: !!tab.canGoBack, can_go_forward: !!tab.canGoForward,
+        });
         return;
       }
       if (req.method === "POST" && action === "click") {
@@ -1314,10 +1365,22 @@ wss.on("connection", async (ws, req) => {
       return; // ignore everything else until the WebApp is verified
     }
     try {
-      if (msg.type === "control" && msg.control === "muse") {
-        session.control = "muse";
+      if (msg.type === "control"
+          && (msg.control === "muse" || msg.control === "user")) {
+        // The bottom button is a toggle: "back to Muse" or "back to
+        // manual control". Either side sets it explicitly; anything
+        // else is ignored.
+        session.control = msg.control;
         broadcastState(session);
-        log(`control -> muse ${sid}`);
+        log(`control -> ${msg.control} ${sid}`);
+        return;
+      }
+      if (msg.type === "close-browser") {
+        // The owner closed the browser from the WebApp menu: shut
+        // the session down. The skill's stored session is NOT
+        // cleared here — the next /openmebrowser shows the
+        // expired-session hint and /browser opens fresh.
+        await closeSession(session);
         return;
       }
       // Any input takes control for the user and pauses Muse's commands.
@@ -1418,17 +1481,22 @@ wss.on("connection", async (ws, req) => {
           await tab.cdp.send("Input.insertText", { text });
         }
       } else if (msg.type === "action") {
-        // Back / forward / reload buttons in the WebApp toolbar.
-        // Always enabled in v1: back with an empty history is a
-        // Chrome no-op. Best-effort: a failure is logged, never fatal.
+        // Back / forward move through the tab's real history:
+        // Page.goBack / Page.goForward were removed from Chrome 158,
+        // so they only answer "'Page.goBack' wasn't found". Reload
+        // repaints on its own. Best-effort: a failure is logged.
         const act = msg.action;
         if (act !== "back" && act !== "forward" && act !== "reload") return;
         try {
-          if (act === "back") await tab.cdp.send("Page.goBack");
-          else if (act === "forward") await tab.cdp.send("Page.goForward");
+          let moved = false;
+          if (act === "back") moved = await goHistory(tab, -1);
+          else if (act === "forward") moved = await goHistory(tab, +1);
           else await tab.cdp.send("Page.reload", { ignoreCache: false });
           await sleep(400);
           await refreshActive(session);
+          // A restored page may be fully static (bfcache) and emit no
+          // screencast frames — one screenshot so the display updates.
+          if (moved) sendFirstFrame(tab, session.viewers);
           broadcastState(session);
         } catch (err) {
           log(`nav action ${act} failed ${session.id}: ${err.message || err}`);

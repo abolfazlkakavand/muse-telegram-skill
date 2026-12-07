@@ -269,42 +269,110 @@ test("a tap elsewhere never opens the keyboard", async () => {
   ws.close();
 });
 
-// Item 1 (browser controls): back / forward / reload over the socket
-// and over HTTP, taking control for the user like any other input.
-test("back, forward and reload reach Chrome over the socket", async () => {
+// Item 1 (browser controls): Chrome 158 removed Page.goBack /
+// Page.goForward — back/forward move through the tab's history with
+// Page.getNavigationHistory + Page.navigateToHistoryEntry, and the
+// state message reports canGoBack/canGoForward.
+test("back and forward move through history over the socket", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession(BASE_A, "https://example.com");
   const targetId = [...fake.targets.keys()].find((id) => !known.has(id));
   const { ws, messages } = connectViewer(
     BASE_A, created.session_id, created.token);
   await waitFor(() => messages.find((m) => m.type === "state"));
-  for (const [action, method] of [
-    ["back", "Page.goBack"], ["forward", "Page.goForward"],
-    ["reload", "Page.reload"]]) {
-    const before = countCalls(method, targetId);
-    ws.send(JSON.stringify({ type: "action", action }));
-    await waitFor(() => countCalls(method, targetId) > before);
-  }
+  // One entry so far: no way back.
+  const first = messages.find((m) => m.type === "state");
+  assert.equal(first.canGoBack, false);
+  assert.equal(first.canGoForward, false);
+  // Navigate to a second page (history now has two entries).
+  let mark = messages.length;
+  ws.send(JSON.stringify({ type: "navigate", url: "https://www.google.com" }));
+  const onGoogle = await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.url === "https://www.google.com"));
+  assert.equal(onGoogle.canGoBack, true);
+  assert.equal(onGoogle.canGoForward, false);
+  // Back: the URL goes back, canGoBack flips off, canGoForward on —
+  // and a screenshot-frame follows, so the display updates even when
+  // the restored page is static.
+  mark = messages.length;
+  const framesBefore = messages.filter((m) => m.type === "frame").length;
+  ws.send(JSON.stringify({ type: "action", action: "back" }));
+  const backAgain = await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.url === "https://example.com"));
+  assert.equal(backAgain.canGoBack, false);
+  assert.equal(backAgain.canGoForward, true);
+  await waitFor(() => messages.filter(
+    (m) => m.type === "frame").length > framesBefore);
+  // Forward: back to Google, then reload (still Google).
+  mark = messages.length;
+  ws.send(JSON.stringify({ type: "action", action: "forward" }));
+  const fwd = await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.url === "https://www.google.com"));
+  assert.equal(fwd.canGoBack, true);
+  assert.equal(fwd.canGoForward, false);
+  const reloadsBefore = countCalls("Page.reload", targetId);
+  ws.send(JSON.stringify({ type: "action", action: "reload" }));
+  await waitFor(() => countCalls("Page.reload", targetId) > reloadsBefore);
+  // Back to the first entry, then back again: the second back is a
+  // no-op — the URL stays put and no screenshot is sent for it.
+  mark = messages.length;
+  const framesBefore2 = messages.filter((m) => m.type === "frame").length;
+  ws.send(JSON.stringify({ type: "action", action: "back" }));
+  await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.url === "https://example.com"));
+  // The move's screenshot is fire-and-forget: wait for its frame
+  // before reading the screenshot count, or the count lags behind.
+  await waitFor(() => messages.filter(
+    (m) => m.type === "frame").length > framesBefore2);
+  const shotsBefore = countCalls("Page.captureScreenshot", targetId);
+  ws.send(JSON.stringify({ type: "action", action: "back" }));
+  await new Promise((r) => setTimeout(r, 800));
   const session = await getSession(BASE_A, created.session_id);
+  assert.equal(session.url, "https://example.com");
   assert.equal(session.control, "user");
+  assert.equal(countCalls("Page.captureScreenshot", targetId), shotsBefore);
+  // The removed methods are never called, whatever the action.
+  assert.equal(countCalls("Page.goBack", targetId), 0);
+  assert.equal(countCalls("Page.goForward", targetId), 0);
+  assert.ok(countCalls("Page.getNavigationHistory", targetId) > 0);
+  assert.ok(countCalls("Page.navigateToHistoryEntry", targetId) > 0);
   ws.close();
 });
 
-test("back, forward and reload work over HTTP and respect the control lock", async () => {
+test("back and forward work over HTTP and respect the control lock", async () => {
   const created = await createSession(BASE_A, "https://example.com");
-  for (const action of ["back", "forward", "reload"]) {
-    const res = await fetch(`${BASE_A}/sessions/${created.session_id}/${action}`, {
+  const post = (action, body) => fetch(
+    `${BASE_A}/sessions/${created.session_id}/${action}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${SECRET}`,
         "Content-Type": "application/json",
       },
-      body: "{}",
+      body: body || "{}",
     });
-    assert.equal(res.status, 200, `POST ${action}: ${res.status}`);
-    const body = await res.json();
-    assert.equal(body.url, "https://example.com");
-  }
+  // Back with a single entry is a no-op, still 200.
+  let res = await post("back");
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).url, "https://example.com");
+  // Navigate to a second page, then back and forward over HTTP.
+  res = await post("navigate", JSON.stringify({ url: "https://www.google.com" }));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).url, "https://www.google.com");
+  res = await post("back");
+  assert.equal(res.status, 200);
+  let body = await res.json();
+  assert.equal(body.url, "https://example.com");
+  assert.equal(body.can_go_back, false);
+  assert.equal(body.can_go_forward, true);
+  res = await post("forward");
+  assert.equal(res.status, 200);
+  body = await res.json();
+  assert.equal(body.url, "https://www.google.com");
+  assert.equal(body.can_go_back, true);
+  assert.equal(body.can_go_forward, false);
+  res = await post("reload");
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).url, "https://www.google.com");
   // While the user holds control, Muse's HTTP actions are refused.
   const { ws, messages } = connectViewer(
     BASE_A, created.session_id, created.token);
@@ -325,6 +393,109 @@ test("back, forward and reload work over HTTP and respect the control lock", asy
   });
   assert.equal(locked.status, 409);
   ws.close();
+});
+
+// The fake Chrome must behave like Chrome 158: Page.goBack and
+// Page.goForward do not exist and must ERROR, so a relay that still
+// calls them fails loudly instead of passing tests on a fake that
+// accepts everything.
+test("the fake Chrome rejects the removed Page.goBack / Page.goForward", async () => {
+  const res = await fetch(`http://127.0.0.1:${fake.port}/json/new`, { method: "PUT" });
+  assert.equal(res.status, 200);
+  const target = await res.json();
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.on("open", resolve);
+    ws.on("error", reject);
+  });
+  const send = (method, params) => new Promise((resolve) => {
+    const id = Math.floor(Math.random() * 100000) + 1;
+    const onMsg = (raw) => {
+      const m = JSON.parse(raw.toString());
+      if (m.id === id) { ws.off("message", onMsg); resolve(m); }
+    };
+    ws.on("message", onMsg);
+    ws.send(JSON.stringify({ id, method, params: params || {} }));
+  });
+  for (const method of ["Page.goBack", "Page.goForward"]) {
+    const reply = await send(method);
+    assert.ok(reply.error, `${method} must error`);
+    assert.match(reply.error.message, /wasn't found/);
+  }
+  const hist = await send("Page.getNavigationHistory");
+  assert.equal(hist.error, undefined);
+  assert.equal(hist.result.currentIndex, -1);
+  assert.deepEqual(hist.result.entries, []);
+  ws.close();
+});
+
+// Item 3: the bottom button is a toggle — the WebApp can hand control
+// to Muse AND take it back, both over the socket.
+test("control messages set the session control both ways", async () => {
+  const created = await createSession(BASE_A, "https://example.com");
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  // Take control for the user from the WebApp.
+  let mark = messages.length;
+  ws.send(JSON.stringify({ type: "control", control: "user" }));
+  const userState = await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.control === "user"));
+  assert.ok(userState);
+  let session = await getSession(BASE_A, created.session_id);
+  assert.equal(session.control, "user");
+  // Hand it back to Muse.
+  mark = messages.length;
+  ws.send(JSON.stringify({ type: "control", control: "muse" }));
+  await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.control === "muse"));
+  session = await getSession(BASE_A, created.session_id);
+  assert.equal(session.control, "muse");
+  // Anything else is ignored.
+  ws.send(JSON.stringify({ type: "control", control: "sideways" }));
+  await new Promise((r) => setTimeout(r, 400));
+  session = await getSession(BASE_A, created.session_id);
+  assert.equal(session.control, "muse");
+  ws.close();
+});
+
+// Item 4: closing from the WebApp menu shuts the session down and
+// tells every viewer, so the page shows "closed" instead of
+// reconnecting forever.
+test("close-browser from the socket closes the session and notifies viewers", async () => {
+  const created = await createSession(BASE_A, "https://example.com");
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  let closed = false;
+  ws.on("close", () => { closed = true; });
+  ws.send(JSON.stringify({ type: "close-browser" }));
+  await waitFor(() => messages.find((m) => m.type === "browser-closed"));
+  await waitFor(() => closed);
+  const res = await fetch(`${BASE_A}/sessions/${created.session_id}`, {
+    headers: { Authorization: `Bearer ${SECRET}` },
+  });
+  assert.equal(res.status, 404);
+});
+
+test("HTTP close also notifies open viewers that the browser closed", async () => {
+  const created = await createSession(BASE_A, "https://example.com");
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  let closed = false;
+  ws.on("close", () => { closed = true; });
+  const res = await fetch(`${BASE_A}/sessions/${created.session_id}/close`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${SECRET}`,
+      "Content-Type": "application/json",
+    },
+    body: "{}",
+  });
+  assert.equal(res.status, 200);
+  await waitFor(() => messages.find((m) => m.type === "browser-closed"));
+  await waitFor(() => closed);
 });
 
 test("an unknown nav action is dropped", async () => {
@@ -519,8 +690,8 @@ test("the WebApp client reconnects on return and focuses the keyboard only on de
   for (const needle of ["visibilitychange", "pageshow", "online",
     "reconnectNow", "show-keyboard", "touchStart",
     "TOUCH_LIFT_SCREEN_PX", "touchPoint",
-    "btn-back", "btn-forward", "btn-reload", "btn-menu", "menu-muse",
-    "addr", "menu-open"]) {
+    "btn-back", "btn-reload", "btn-menu",
+    "addr", "menu-open", "menu-close", "close-browser", "browser-closed"]) {
     assert.ok(js.includes(needle), `app.js must contain ${needle}`);
   }
   // kbd.focus() may only be called from the keyboard button and from
@@ -551,9 +722,9 @@ test("touch points are lifted up, mouse points are not", async () => {
       { left: 0, top: 100, width: 1080, height: 760 }) }),
     hint: makeEl(), state: makeEl(), who: makeEl(), kbd: makeEl(),
     "btn-kbd": makeEl(), "btn-muse": makeEl(), "btn-reconnect": makeEl(),
-    "btn-back": makeEl(), "btn-forward": makeEl(), "btn-reload": makeEl(),
+    "btn-back": makeEl(), "btn-reload": makeEl(),
     "btn-menu": makeEl(), menu: makeEl(),
-    "menu-open": makeEl(), "menu-muse": makeEl(), "menu-reconnect": makeEl(),
+    "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
     addr: makeEl(),
     tabs: makeEl(),
     view: makeEl(),
@@ -629,9 +800,9 @@ test("the tab strip renders tabs and sends tab messages", async () => {
       { left: 0, top: 100, width: 1080, height: 760 }) }),
     hint: makeEl(), state: makeEl(), who: makeEl(), kbd: makeEl(),
     "btn-kbd": makeEl(), "btn-muse": makeEl(), "btn-reconnect": makeEl(),
-    "btn-back": makeEl(), "btn-forward": makeEl(), "btn-reload": makeEl(),
+    "btn-back": makeEl(), "btn-reload": makeEl(),
     "btn-menu": makeEl(), menu: makeEl(),
-    "menu-open": makeEl(), "menu-muse": makeEl(), "menu-reconnect": makeEl(),
+    "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
     addr: makeEl(), tabs: makeEl(), view: makeEl(),
   };
   class FakeWS {
@@ -697,6 +868,93 @@ test("the tab strip renders tabs and sends tab messages", async () => {
   // Tapping ＋ opens a new tab.
   tabs2[2].handlers.click[0]();
   assert.deepEqual(sent.pop(), { type: "tab-new" });
+});
+
+// Item 3 + 4: the bottom button is a toggle driven by the state
+// message, the back button greys out with no history, the menu
+// closes the browser, and a browser-closed notice shows "closed".
+// The real client script runs in a stub DOM here so the toggle
+// logic is executed, not re-implemented.
+test("the control button toggles, back greys out, menu closes", async () => {
+  const { default: vm } = await import("node:vm");
+  const js = fs.readFileSync(
+    path.join(RELAY_DIR, "public/app.js"), "utf8");
+  const sent = [];
+  function makeEl(extra = {}) {
+    const el = {
+      handlers: {}, style: {}, textContent: "", value: "",
+      className: "", children: [], disabled: false,
+      addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); },
+      appendChild(child) { this.children.push(child); },
+      setPointerCapture() {}, focus() {}, ...extra,
+    };
+    Object.defineProperty(el, "innerHTML", {
+      get() { return ""; },
+      set() { el.children = []; },
+    });
+    return el;
+  }
+  const els = {
+    frame: makeEl({ getBoundingClientRect: () => (
+      { left: 0, top: 100, width: 1080, height: 760 }) }),
+    hint: makeEl(), state: makeEl(), who: makeEl(), kbd: makeEl(),
+    "btn-kbd": makeEl(), "btn-muse": makeEl(), "btn-reconnect": makeEl(),
+    "btn-back": makeEl(), "btn-reload": makeEl(),
+    "btn-menu": makeEl(), menu: makeEl(),
+    "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
+    addr: makeEl(), tabs: makeEl(), view: makeEl(),
+  };
+  class FakeWS {
+    static OPEN = 1; static CONNECTING = 0;
+    constructor() { this.readyState = 1; FakeWS.last = this; }
+    send(s) { sent.push(JSON.parse(s)); }
+    close() {}
+  }
+  const sandbox = {
+    console, setTimeout, clearTimeout, Date, URLSearchParams,
+    WebSocket: FakeWS,
+    location: { search: "?s=x&t=y", protocol: "https:", host: "example.test" },
+    document: {
+      getElementById: (id) => els[id],
+      createElement: () => makeEl(),
+      addEventListener() {},
+    },
+    window: { addEventListener() {}, Telegram: undefined },
+  };
+  sandbox.window.location = sandbox.location;
+  vm.createContext(sandbox);
+  vm.runInContext(js, sandbox);
+  const stateMsg = (control, url, canGoBack) => ({
+    type: "state", control, url, title: "", tabs: [],
+    canGoBack, canGoForward: false,
+  });
+  // Muse holds control at first: the button offers manual control
+  // and back is greyed out with no history.
+  FakeWS.last.onmessage({ data: JSON.stringify(
+    stateMsg("muse", "https://example.com", false)) });
+  assert.equal(els["btn-muse"].textContent, "✋ برگردان به کنترل دستی");
+  assert.equal(els.who.textContent, "کنترل دست میوز است");
+  assert.equal(els["btn-back"].disabled, true);
+  // Tapping it takes control for the user and flips the label at once.
+  els["btn-muse"].handlers.click[0]();
+  assert.deepEqual(sent.pop(), { type: "control", control: "user" });
+  assert.equal(els["btn-muse"].textContent, "↩️ برگردان به میوز");
+  assert.equal(els.who.textContent, "کنترل دست توست");
+  // With history, back is enabled; the label follows the state.
+  FakeWS.last.onmessage({ data: JSON.stringify(
+    stateMsg("user", "https://www.google.com", true)) });
+  assert.equal(els["btn-muse"].textContent, "↩️ برگردان به میوز");
+  assert.equal(els["btn-back"].disabled, false);
+  // Tapping it again hands control back to Muse.
+  els["btn-muse"].handlers.click[0]();
+  assert.deepEqual(sent.pop(), { type: "control", control: "muse" });
+  assert.equal(els["btn-muse"].textContent, "✋ برگردان به کنترل دستی");
+  // The menu close item sends close-browser, and the relay's
+  // browser-closed notice shows the closed hint.
+  els["menu-close"].handlers.click[0]();
+  assert.deepEqual(sent.pop(), { type: "close-browser" });
+  FakeWS.last.onmessage({ data: JSON.stringify({ type: "browser-closed" }) });
+  assert.equal(els.hint.textContent, "مرورگر بسته شد ✅");
 });
 
 // Item 5: a screencast that produces no frames must not leave the

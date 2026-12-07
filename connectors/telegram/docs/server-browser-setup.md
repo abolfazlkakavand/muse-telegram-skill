@@ -205,10 +205,13 @@ look — never paste the relay secret in chat.
 **Browser controls:** the WebApp works like a desktop browser. The top
 row is a tab strip — tap a tab to switch to it, × to close it, ＋ to
 open a new Google tab (closing the last tab opens a fresh one, so the
-browser is never left with no tab). Below it, the toolbar has back ←,
-forward → and reload ↻, an address bar — type a URL to open it, or
-search words to Google them — and a ☰ menu (open the page in the
-phone's browser, hand control back to Muse, reconnect). Only the
+browser is never left with no tab). Below it, the toolbar has one back
+← button — it walks the tab's real history and is greyed out when
+there is nothing to go back to — and reload ↻, an address bar — type
+a URL to open it, or search words to Google them — and a ☰ menu (open
+the page in the phone's browser, reconnect, close the browser). The
+bottom button is a toggle: while you hold control it reads «برگردان
+به میوز», and while Muse holds it, «برگردان به کنترل دستی». Only the
 active tab's picture is streamed to your phone; Muse's commands and
 the skill's `server-browser call` actions (back/forward/reload,
 navigate, tabs) always act on the active tab too.

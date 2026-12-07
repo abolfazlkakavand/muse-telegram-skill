@@ -6,10 +6,13 @@
 // - Mouse, wheel and keyboard input go straight to the relay over the
 //   socket and from there to the browser via CDP. Typing (including
 //   passwords) never goes through the Telegram chat.
-// - Any input takes control for the user; "back to Muse" returns it, and
-//   also tells the agent through Telegram.WebApp.sendData('control:muse').
+// - Any input takes control for the user; the bottom button is a
+//   toggle — "back to Muse" when you hold control, "back to manual
+//   control" when Muse holds it — and also tells the agent through
+//   Telegram.WebApp.sendData('control:muse').
 // - Closing this page does NOT close the session: reopening the same URL
-//   (same session id + token) reconnects to the same browser.
+//   (same session id + token) reconnects to the same browser. The ☰
+//   menu's "close browser" does close it for real.
 (function () {
   "use strict";
 
@@ -33,12 +36,11 @@
   var btnReconnect = document.getElementById("btn-reconnect");
   var btnBack = document.getElementById("btn-back");
   var btnReload = document.getElementById("btn-reload");
-  var btnForward = document.getElementById("btn-forward");
   var btnMenu = document.getElementById("btn-menu");
   var menu = document.getElementById("menu");
   var menuOpen = document.getElementById("menu-open");
-  var menuMuse = document.getElementById("menu-muse");
   var menuReconnect = document.getElementById("menu-reconnect");
+  var menuClose = document.getElementById("menu-close");
   var addr = document.getElementById("addr");
   var tabsEl = document.getElementById("tabs");
   var currentUrl = "";
@@ -85,6 +87,7 @@
   var retries = 0;
   var connected = false;
   var control = "muse";
+  var closedByUser = false;
 
   function setStatus(text, cls) {
     stateEl.innerHTML = '<span class="dot ' + (cls || "") + '"></span>' + text;
@@ -93,6 +96,15 @@
   function setWho() {
     whoEl.textContent = control === "user"
       ? "کنترل دست توست" : "کنترل دست میوز است";
+  }
+
+  // The bottom button is a toggle, driven by the state message: when
+  // you hold control it offers to hand control to Muse, and when
+  // Muse holds it, it offers to take control back for you.
+  function setControlUI() {
+    setWho();
+    btnMuse.textContent = control === "user"
+      ? "↩️ برگردان به میوز" : "✋ برگردان به کنترل دستی";
   }
 
   function viewPoint(ev) {
@@ -169,10 +181,23 @@
         // The relay checked the page: the tap focused a writable
         // field, so open the keyboard. Taps elsewhere never do this.
         kbd.focus();
+      } else if (msg.type === "browser-closed") {
+        // The browser was closed (from the menu, or by Muse): show
+        // it and stop reconnecting — the socket close that follows
+        // is expected, not a drop.
+        closedByUser = true;
+        hint.textContent = "مرورگر بسته شد ✅";
+        hint.style.display = "flex";
+        setStatus("بسته شد", "");
       } else if (msg.type === "state") {
         control = msg.control || control;
-        setWho();
+        setControlUI();
         setStatus(connected ? "وصل شد" : "قطع شد", connected ? "on" : "user");
+        // Grey the back button out when there is no history to go
+        // back to, instead of a dead tap with no feedback.
+        if (typeof msg.canGoBack === "boolean") {
+          btnBack.disabled = !msg.canGoBack;
+        }
         if (typeof msg.url === "string") {
           currentUrl = msg.url;
           // Do not clobber text the user is typing right now.
@@ -189,6 +214,8 @@
       // A stale socket (replaced by a newer connect) must not touch
       // the status line or schedule a retry for the live socket.
       if (ws !== sock) return;
+      // The browser was closed on purpose: nothing to retry.
+      if (closedByUser) return;
       connected = false;
       setStatus("قطع شد", "");
       hint.style.display = "flex";
@@ -306,26 +333,29 @@
 
   btnKbd.addEventListener("click", function () { kbd.focus(); });
 
-  // Browser controls, like the buttons on a computer browser: back,
-  // forward and refresh. Always enabled in v1 — back with an empty
-  // history is a Chrome no-op. Any tap takes control for the user.
+  // Browser controls, like the buttons on a computer browser: one
+  // back button and refresh. Any tap takes control for the user.
   btnBack.addEventListener("click", function () {
+    if (btnBack.disabled) return;
     send({ type: "action", action: "back" });
   });
   btnReload.addEventListener("click", function () {
     send({ type: "action", action: "reload" });
   });
-  btnForward.addEventListener("click", function () {
-    send({ type: "action", action: "forward" });
-  });
 
   function returnToMuse() {
     send({ type: "control", control: "muse" });
     control = "muse";
-    setWho();
+    setControlUI();
     if (tg && tg.sendData) {
       try { tg.sendData("control:muse"); } catch (e) { /* older client */ }
     }
+  }
+
+  function takeControl() {
+    send({ type: "control", control: "user" });
+    control = "user";
+    setControlUI();
   }
 
   function reconnect() {
@@ -341,13 +371,17 @@
     menu.style.display = menu.style.display === "none" ? "block" : "none";
   });
   document.addEventListener("click", function () { closeMenu(); });
-  menuMuse.addEventListener("click", function () {
-    closeMenu();
-    returnToMuse();
-  });
   menuReconnect.addEventListener("click", function () {
     closeMenu();
     reconnect();
+  });
+  menuClose.addEventListener("click", function () {
+    closeMenu();
+    // Close the browser for real: the relay shuts the session down
+    // and tells this page, which then shows "closed" and stops
+    // reconnecting. (Closing the WebApp page itself never closes
+    // the session — this menu item is the way to close it here.)
+    send({ type: "close-browser" });
   });
   menuOpen.addEventListener("click", function () {
     closeMenu();
@@ -375,7 +409,10 @@
     addr.blur();
   });
 
-  btnMuse.addEventListener("click", function () { returnToMuse(); });
+  btnMuse.addEventListener("click", function () {
+    if (control === "user") returnToMuse();
+    else takeControl();
+  });
 
   btnReconnect.addEventListener("click", function () { reconnect(); });
 
@@ -386,6 +423,7 @@
   // truly stop when the WebApp is closed. The manual button stays as
   // a fallback.
   function reconnectNow() {
+    if (closedByUser) return;
     if (connected) return;
     if (ws && (ws.readyState === WebSocket.OPEN
         || ws.readyState === WebSocket.CONNECTING)) return;
@@ -400,6 +438,6 @@
   window.addEventListener("focus", function () { reconnectNow(); });
   window.addEventListener("online", function () { reconnectNow(); });
 
-  setWho();
+  setControlUI();
   connect();
 })();

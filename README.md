@@ -43,7 +43,7 @@ Follow the skill's Auth section: open the secure credential form for my bot toke
 
 ## Live browser on your own server
 
-Besides the screenshot browser above, you can run a **live** browser on your own server and drive it from Telegram: you watch the page live in a WebApp, tap and type in it directly (including passwords — they never go through chat), and Muse drives it too until you take over. The WebApp has desktop-style tabs, back/forward/refresh and an address bar. One tap on `/openmebrowser` reopens it with no Muse wake at all.
+Besides the screenshot browser above, you can run a **live** browser on your own server and drive it from Telegram: you watch the page live in a WebApp, tap and type in it directly (including passwords — they never go through chat), and Muse drives it too until you take over. The WebApp has desktop-style tabs, a back button, refresh and an address bar. One tap on `/openmebrowser` reopens it with no Muse wake at all.
 
 **Two ways to set it up — pick one:**
 

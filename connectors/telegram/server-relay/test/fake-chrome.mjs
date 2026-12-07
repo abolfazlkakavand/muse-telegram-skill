@@ -27,13 +27,41 @@ export async function startFakeChrome(opts = {}) {
 
   const wss = new WebSocketServer({ noServer: true });
 
+  // Chrome 158's real method set (as far as the relay uses it): an
+  // unknown or removed method — Page.goBack / Page.goForward were
+  // removed from Chrome 158 — must ERROR, like real Chrome, so a
+  // relay that calls one fails loudly in tests instead of silently
+  // doing nothing.
+  const KNOWN_METHODS = new Set([
+    "Page.enable", "Runtime.enable",
+    "Page.navigate", "Page.reload", "Page.captureScreenshot",
+    "Page.startScreencast", "Page.stopScreencast", "Page.screencastFrameAck",
+    "Page.getNavigationHistory", "Page.navigateToHistoryEntry",
+    "Page.addScriptToEvaluateOnNewDocument",
+    "Runtime.evaluate",
+    "Input.dispatchMouseEvent", "Input.dispatchTouchEvent",
+    "Input.dispatchKeyEvent", "Input.insertText",
+    "Emulation.setUserAgentOverride",
+  ]);
+
+  let historySeq = 0;
+  function newHistoryEntry(url) {
+    return {
+      id: `hist-${++historySeq}`, url, title: titleFor(url),
+      transitionType: "link",
+    };
+  }
+
   function handleCdpMessage(target, raw) {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     const { id, method, params } = msg;
     calls.push({ target: target.id, method, params: params || {} });
     let result = {};
-    if (method === "Page.navigate") {
+    let error = null;
+    if (!KNOWN_METHODS.has(method)) {
+      error = { code: -32601, message: `'${method}' wasn't found` };
+    } else if (method === "Page.navigate") {
       navigations.push(params.url);
       if (failNextNavigate) {
         // The first navigation lands nowhere: the tab stays blank.
@@ -41,6 +69,24 @@ export async function startFakeChrome(opts = {}) {
       } else {
         target.url = params.url;
         target.title = titleFor(params.url);
+        // A navigation drops the forward history and appends an entry.
+        target.history = target.history.slice(0, target.historyIndex + 1);
+        target.history.push(newHistoryEntry(params.url));
+        target.historyIndex = target.history.length - 1;
+      }
+    } else if (method === "Page.getNavigationHistory") {
+      result = {
+        currentIndex: target.historyIndex,
+        entries: target.history.map((e) => ({ ...e })),
+      };
+    } else if (method === "Page.navigateToHistoryEntry") {
+      const idx = target.history.findIndex((e) => e.id === params.entryId);
+      if (idx < 0) {
+        error = { code: -32602, message: "No entry with the given id" };
+      } else {
+        target.historyIndex = idx;
+        target.url = target.history[idx].url;
+        target.title = target.history[idx].title;
       }
     } else if (method === "Runtime.evaluate") {
       const expr = (params && params.expression) || "";
@@ -64,7 +110,8 @@ export async function startFakeChrome(opts = {}) {
       result = { data: "AAAA" };
     }
     if (id !== undefined && target.ws && target.ws.readyState === 1) {
-      target.ws.send(JSON.stringify({ id, result }));
+      target.ws.send(JSON.stringify(
+        error ? { id, error } : { id, result }));
     }
   }
 
@@ -98,6 +145,9 @@ export async function startFakeChrome(opts = {}) {
         const id = crypto.randomUUID();
         targets.set(id, {
           id, url: "about:blank", title: "", ws: null, screencastOn: false,
+          // A fresh tab has no history yet: the initial about:blank
+          // is replaced by the first navigation, not a back step.
+          history: [], historyIndex: -1,
         });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
