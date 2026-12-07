@@ -423,6 +423,12 @@
     addr.blur();
   });
 
+  // Like a real browser's address bar: tapping it selects the whole
+  // URL, so typing a link replaces it instead of appending to it.
+  addr.addEventListener("focus", function () {
+    try { addr.select(); } catch (e) { /* ignore */ }
+  });
+
   btnMuse.addEventListener("click", function () {
     if (control === "user") returnToMuse();
     else takeControl();

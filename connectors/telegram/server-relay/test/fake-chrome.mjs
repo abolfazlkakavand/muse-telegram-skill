@@ -173,6 +173,24 @@ export async function startFakeChrome(opts = {}) {
     }));
   }
 
+  // A link tapped on the page: Chrome navigates by itself, so the
+  // relay hears it as a main-frame Page.frameNavigated event, not as
+  // a navigate call. Update the tab's URL + history the same way a
+  // real navigation would, then emit the event.
+  function emitNavigation(targetId, url) {
+    const target = targets.get(targetId);
+    if (!target || !target.ws || target.ws.readyState !== 1) return;
+    target.url = url;
+    target.title = titleFor(url);
+    target.history = target.history.slice(0, target.historyIndex + 1);
+    target.history.push(newHistoryEntry(url));
+    target.historyIndex = target.history.length - 1;
+    target.ws.send(JSON.stringify({
+      method: "Page.frameNavigated",
+      params: { frame: { id: `frame-${target.id}`, url } },
+    }));
+  }
+
   function emitFrameToAll() {
     for (const target of targets.values()) {
       if (target.screencastOn) emitFrame(target.id);
@@ -255,6 +273,7 @@ export async function startFakeChrome(opts = {}) {
     emitInPageRequest,
     emitFrame,
     emitFrameToAll,
+    emitNavigation,
     async close() {
       for (const target of targets.values()) {
         try { target.ws && target.ws.close(); } catch { /* ignore */ }

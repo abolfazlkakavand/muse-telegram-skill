@@ -311,6 +311,23 @@ test("a tap elsewhere tells the phone to hide the keyboard", async () => {
   ws.close();
 });
 
+// A link tapped on the page navigates Chrome directly, not through
+// the relay's navigate action: the address bar and the back button
+// must still update, without waiting for a refresh.
+test("a link tapped on the page updates the address bar and back button", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession(BASE_A, "https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  fake.emitNavigation(tabId, "https://example.org");
+  const moved = await waitFor(() => messages.find((m) =>
+    m.type === "state" && m.url === "https://example.org"));
+  assert.equal(moved.canGoBack, true);
+  ws.close();
+});
+
 // Item 1 (browser controls): Chrome 158 removed Page.goBack /
 // Page.goForward — back/forward move through the tab's history with
 // Page.getNavigationHistory + Page.navigateToHistoryEntry, and the
@@ -838,7 +855,7 @@ test("the WebApp client reconnects on return and focuses the keyboard only on de
     "reconnectNow", "show-keyboard", "hide-keyboard", "touchStart",
     "TOUCH_LIFT_SCREEN_PX", "touchPoint",
     "btn-back", "btn-reload", "btn-menu",
-    "addr", "addr-form", "submit", "menu-open", "menu-close", "close-browser", "browser-closed"]) {
+    "addr", "addr-form", "submit", "addr.select", "menu-open", "menu-close", "close-browser", "browser-closed"]) {
     assert.ok(js.includes(needle), `app.js must contain ${needle}`);
   }
   // kbd.focus() may only be called from the keyboard button and from
@@ -1016,6 +1033,76 @@ test("the tab strip renders tabs and sends tab messages", async () => {
   // Tapping ＋ opens a new tab.
   tabs2[2].handlers.click[0]();
   assert.deepEqual(sent.pop(), { type: "tab-new" });
+});
+
+// The address bar works like a real browser's: tapping it selects the
+// whole URL (so typing a link replaces it), and Go (form submit)
+// navigates to the typed link and dismisses the keyboard. The real
+// client script runs in a stub DOM here so the handlers are executed,
+// not re-implemented.
+test("the address bar selects all on focus and submits on Go", async () => {
+  const { default: vm } = await import("node:vm");
+  const js = fs.readFileSync(
+    path.join(RELAY_DIR, "public/app.js"), "utf8");
+  const sent = [];
+  let selected = 0;
+  let blurred = 0;
+  function makeEl(extra = {}) {
+    const el = {
+      handlers: {}, style: {}, textContent: "", value: "",
+      className: "", children: [], disabled: false,
+      addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); },
+      appendChild(child) { this.children.push(child); },
+      setPointerCapture() {}, focus() {}, blur() { blurred++; }, ...extra,
+    };
+    Object.defineProperty(el, "innerHTML", {
+      get() { return ""; },
+      set() { el.children = []; },
+    });
+    return el;
+  }
+  const els = {
+    frame: makeEl(), hint: makeEl(), state: makeEl(), who: makeEl(),
+    kbd: makeEl(), "btn-kbd": makeEl(), "btn-muse": makeEl(),
+    "btn-reconnect": makeEl(), "btn-back": makeEl(), "btn-reload": makeEl(),
+    "btn-menu": makeEl(), menu: makeEl(),
+    "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
+    addr: makeEl({ select() { selected++; } }),
+    "addr-form": makeEl(), tabs: makeEl(), view: makeEl(),
+  };
+  class FakeWS {
+    static OPEN = 1; static CONNECTING = 0;
+    constructor() { this.readyState = 1; FakeWS.last = this; }
+    send(s) { sent.push(JSON.parse(s)); }
+    close() {}
+  }
+  const sandbox = {
+    console, setTimeout, clearTimeout, Date, URLSearchParams,
+    WebSocket: FakeWS,
+    location: { search: "?s=x&t=y", protocol: "https:", host: "example.test" },
+    document: {
+      getElementById: (id) => els[id],
+      createElement: () => makeEl(),
+      addEventListener() {},
+    },
+    window: { addEventListener() {}, Telegram: undefined },
+  };
+  sandbox.window.location = sandbox.location;
+  vm.createContext(sandbox);
+  vm.runInContext(js, sandbox);
+  // Tapping the bar selects the whole URL.
+  els.addr.handlers.focus[0]();
+  assert.equal(selected, 1);
+  // Typing a bare link and pressing Go sends a navigate message and
+  // dismisses the keyboard (blur).
+  els.addr.value = "example.org";
+  els["addr-form"].handlers.submit[0]({ preventDefault() {} });
+  assert.deepEqual(sent.pop(), { type: "navigate", url: "example.org" });
+  assert.equal(blurred, 1);
+  // An empty submit sends nothing.
+  els.addr.value = "   ";
+  els["addr-form"].handlers.submit[0]({ preventDefault() {} });
+  assert.equal(sent.length, 0);
 });
 
 // Item 3 + 4: the bottom button is a toggle driven by the state

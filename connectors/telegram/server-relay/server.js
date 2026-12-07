@@ -521,6 +521,20 @@ async function addTab(session, url) {
       viewer.send(frame);
     }
   });
+  // A link tapped on the page navigates Chrome directly — the relay
+  // hears nothing through its own navigate action. Without this, the
+  // address bar keeps showing the old URL and the back button stays
+  // greyed out until a refresh forces a state update. On a main-frame
+  // navigation, refresh the page info + history and broadcast state.
+  // (Page.enable is already on, so this event arrives.)
+  cdp.on("Page.frameNavigated", (params) => {
+    const frame = (params && params.frame) || {};
+    if (frame.parentId) return; // subframes (ads, embeds) are not navigation
+    if (tab.id !== session.activeTabId) return;
+    void refreshActive(session)
+      .then(() => broadcastState(session))
+      .catch(() => { /* state refresh is best-effort */ });
+  });
   session.tabs.push(tab);
   if (session.activeTabId === null) {
     session.activeTabId = tab.id;
