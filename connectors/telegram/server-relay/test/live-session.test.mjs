@@ -275,6 +275,7 @@ test("a tap on a text field asks the phone to open the keyboard", async () => {
   ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
     points: [{ id: 1, x: 640, y: 300 }] }));
   await waitFor(() => messages.find((m) => m.type === "show-keyboard"));
+  assert.equal(messages.find((m) => m.type === "show-keyboard").field, "INPUT");
   ws.close();
 });
 
@@ -289,6 +290,23 @@ test("a tap elsewhere never opens the keyboard", async () => {
   ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
     points: [{ id: 1, x: 100, y: 100 }] }));
   await new Promise((r) => setTimeout(r, 800));
+  assert.equal(messages.find((m) => m.type === "show-keyboard"), undefined);
+  ws.close();
+});
+
+// A tap that focuses nothing writable must dismiss the phone
+// keyboard, or it stays open and eats the next taps and keystrokes.
+test("a tap elsewhere tells the phone to hide the keyboard", async () => {
+  fake.setActiveElementIsTextField(false);
+  const created = await createSession(BASE_A, "https://example.com");
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
+    points: [{ id: 1, x: 100, y: 100 }] }));
+  ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
+    points: [{ id: 1, x: 100, y: 100 }] }));
+  await waitFor(() => messages.find((m) => m.type === "hide-keyboard"));
   assert.equal(messages.find((m) => m.type === "show-keyboard"), undefined);
   ws.close();
 });
@@ -817,10 +835,10 @@ test("the WebApp client reconnects on return and focuses the keyboard only on de
   assert.equal(res.status, 200);
   const js = await res.text();
   for (const needle of ["visibilitychange", "pageshow", "online",
-    "reconnectNow", "show-keyboard", "touchStart",
+    "reconnectNow", "show-keyboard", "hide-keyboard", "touchStart",
     "TOUCH_LIFT_SCREEN_PX", "touchPoint",
     "btn-back", "btn-reload", "btn-menu",
-    "addr", "menu-open", "menu-close", "close-browser", "browser-closed"]) {
+    "addr", "addr-form", "submit", "menu-open", "menu-close", "close-browser", "browser-closed"]) {
     assert.ok(js.includes(needle), `app.js must contain ${needle}`);
   }
   // kbd.focus() may only be called from the keyboard button and from
@@ -855,6 +873,7 @@ test("touch points are lifted up, mouse points are not", async () => {
     "btn-menu": makeEl(), menu: makeEl(),
     "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
     addr: makeEl(),
+    "addr-form": makeEl(),
     tabs: makeEl(),
     view: makeEl(),
   };
@@ -932,7 +951,7 @@ test("the tab strip renders tabs and sends tab messages", async () => {
     "btn-back": makeEl(), "btn-reload": makeEl(),
     "btn-menu": makeEl(), menu: makeEl(),
     "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
-    addr: makeEl(), tabs: makeEl(), view: makeEl(),
+    addr: makeEl(), "addr-form": makeEl(), tabs: makeEl(), view: makeEl(),
   };
   class FakeWS {
     static OPEN = 1; static CONNECTING = 0;
@@ -1031,7 +1050,7 @@ test("the control button toggles, back greys out, menu closes", async () => {
     "btn-back": makeEl(), "btn-reload": makeEl(),
     "btn-menu": makeEl(), menu: makeEl(),
     "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
-    addr: makeEl(), tabs: makeEl(), view: makeEl(),
+    addr: makeEl(), "addr-form": makeEl(), tabs: makeEl(), view: makeEl(),
   };
   class FakeWS {
     static OPEN = 1; static CONNECTING = 0;

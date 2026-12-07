@@ -42,6 +42,8 @@
   var menuReconnect = document.getElementById("menu-reconnect");
   var menuClose = document.getElementById("menu-close");
   var addr = document.getElementById("addr");
+  var addrForm = document.getElementById("addr-form");
+  var kbdField = "INPUT"; // kind of page field the keyboard is typing into
   var tabsEl = document.getElementById("tabs");
   var currentUrl = "";
   var tabs = [];
@@ -180,7 +182,14 @@
       } else if (msg.type === "show-keyboard") {
         // The relay checked the page: the tap focused a writable
         // field, so open the keyboard. Taps elsewhere never do this.
+        kbdField = msg.field || "INPUT";
         kbd.focus();
+      } else if (msg.type === "hide-keyboard") {
+        // The tap did not focus a writable field: dismiss the phone
+        // keyboard, so the next taps land on the page instead of a
+        // keyboard that stays open and eats them.
+        kbdField = "";
+        kbd.blur();
       } else if (msg.type === "browser-closed") {
         // The browser was closed (from the menu, or by Muse): show
         // it and stop reconnecting — the socket close that follows
@@ -320,6 +329,11 @@
         || ev.key === "Tab" || ev.key.indexOf("Arrow") === 0) {
       ev.preventDefault();
       send({ type: "key", key: ev.key, code: ev.code || ev.key });
+      // Enter submits a single-line field (search box): dismiss the
+      // keyboard like a real browser. In a multi-line field Enter is
+      // a newline and the keyboard stays.
+      if (ev.key === "Enter" && kbdField !== "TEXTAREA"
+          && kbdField !== "EDITABLE") kbd.blur();
     }
   });
   document.addEventListener("keydown", function (ev) {
@@ -397,13 +411,13 @@
     }
   });
 
-  // Address bar: a native input, so the phone keyboard opens on it
-  // directly. Enter navigates the active tab (URL or search words —
-  // the relay resolves it) and dismisses the keyboard.
-  addr.addEventListener("keydown", function (ev) {
-    if (ev.key !== "Enter") return;
+  // Address bar: a native input inside a form, so the phone keyboard's
+  // Go button submits it. A bare input's keydown Enter never fires on
+  // some Android keyboards, which left the link unopened and the
+  // keyboard stuck. Submit navigates the active tab (URL or search
+  // words — the relay resolves it) and dismisses the keyboard.
+  addrForm.addEventListener("submit", function (ev) {
     ev.preventDefault();
-    ev.stopPropagation();
     var v = addr.value;
     if (v && v.trim()) send({ type: "navigate", url: v });
     addr.blur();

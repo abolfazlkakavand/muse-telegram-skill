@@ -837,22 +837,26 @@ async function refreshHistory(tab) {
 // After a tap, open the phone keyboard only when the tap focused a
 // writable field (search box, text area, select, editable text). The
 // check runs in the page, so a tap on plain text or a link never pops
-// the keyboard up. Best-effort: any failure just means no keyboard.
+// the keyboard up — and when the tap did NOT focus a writable field,
+// tell the phone to hide the keyboard it may still have open, so the
+// next taps land on the page instead of a stuck keyboard.
+// Best-effort: any failure just means no keyboard change.
 async function maybeShowKeyboard(session) {
   if (session.viewers.size === 0) return;
   const tab = activeTab(session);
   if (!tab) return;
   try {
     const res = await tab.cdp.send("Runtime.evaluate", {
-      expression: "(() => { const el = document.activeElement; if (!el) return false; const t = el.tagName; return t === \"INPUT\" || t === \"TEXTAREA\" || t === \"SELECT\" || el.isContentEditable; })()",
+      expression: "(() => { const el = document.activeElement; if (!el) return false; if (el.isContentEditable) return \"EDITABLE\"; const t = el.tagName; return (t === \"INPUT\" || t === \"TEXTAREA\" || t === \"SELECT\") ? t : false; })()",
       returnByValue: true,
     });
     const v = res.result && res.result.value;
-    if (v) {
-      const msg = JSON.stringify({ type: "show-keyboard" });
-      for (const viewer of session.viewers) {
-        if (viewer.readyState === WebSocket.OPEN) viewer.send(msg);
-      }
+    const msg = v
+      ? JSON.stringify({ type: "show-keyboard",
+          field: v === true ? "INPUT" : String(v) })
+      : JSON.stringify({ type: "hide-keyboard" });
+    for (const viewer of session.viewers) {
+      if (viewer.readyState === WebSocket.OPEN) viewer.send(msg);
     }
   } catch { /* keyboard check is best-effort */ }
 }
