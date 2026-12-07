@@ -604,6 +604,15 @@ test("address-bar navigate opens URLs and searches from words", async () => {
   ws.send(JSON.stringify({ type: "navigate", url: "hello world" }));
   await waitFor(() => fake.navigations.includes(
     "https://www.google.com/search?q=hello%20world"));
+  // A mangled link still opens the site, not a search: a stray "/"
+  // from the keyboard, an invisible mark from a copied RTL message,
+  // or one slash in "https:/".
+  ws.send(JSON.stringify({ type: "navigate", url: "/https://www.example.com" }));
+  await waitFor(() => fake.navigations.includes("https://www.example.com"));
+  ws.send(JSON.stringify({ type: "navigate", url: "\u200Fhttps://www.example.org" }));
+  await waitFor(() => fake.navigations.includes("https://www.example.org"));
+  ws.send(JSON.stringify({ type: "navigate", url: "https:/www.example.net" }));
+  await waitFor(() => fake.navigations.includes("https://www.example.net"));
   const session = await getSession(BASE_A, created.session_id);
   assert.equal(session.control, "user");
   ws.close();
@@ -670,7 +679,7 @@ test("tabs: screencast frames come only from the active tab", async () => {
   ws.close();
 });
 
-test("screencast runs at full frame rate with quality kept high", async () => {
+test("screencast runs at full frame rate, small frames, quality kept high", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession(BASE_A, "https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
@@ -681,7 +690,37 @@ test("screencast runs at full frame rate with quality kept high", async () => {
     c.method === "Page.startScreencast" && c.target === tabId));
   assert.equal(start.params.everyNthFrame, 1);
   assert.equal(start.params.quality, 60);
+  assert.equal(start.params.maxWidth, 960);
+  assert.equal(start.params.maxHeight, 675);
   ws.close();
+});
+
+// A slow viewer must get the newest frame, not a queue of stale
+// ones: while one viewer cannot drain the stream, the relay drops
+// frames for it once its socket holds more than a few frames, while
+// a fast viewer still gets every frame.
+test("a slow viewer is not force-fed stale frames", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession(BASE_A, "https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const slow = connectViewer(BASE_A, created.session_id, created.token);
+  const fast = connectViewer(BASE_A, created.session_id, created.token);
+  await waitFor(() => slow.messages.find((m) => m.type === "frame"));
+  await waitFor(() => fast.messages.find((m) => m.type === "frame"));
+  // The slow viewer stops reading, like a phone on a slow connection
+  // that cannot drain the stream. Its kernel buffers fill, the
+  // relay's socket backs up, and frames are dropped for it.
+  slow.ws._socket.pause();
+  const slowBefore = slow.messages.filter((m) => m.type === "frame").length;
+  const fastBefore = fast.messages.filter((m) => m.type === "frame").length;
+  for (let i = 0; i < 120; i++) fake.emitFrame(tabId, 65536);
+  await new Promise((r) => setTimeout(r, 2500));
+  const slowGot = slow.messages.filter((m) => m.type === "frame").length - slowBefore;
+  const fastGot = fast.messages.filter((m) => m.type === "frame").length - fastBefore;
+  assert.equal(fastGot, 120);
+  assert.ok(slowGot < 120, `slow viewer got ${slowGot} of 120 frames`);
+  slow.ws.terminate();
+  fast.ws.close();
 });
 
 test("tabs: activating a tab restarts the screencast on it", async () => {

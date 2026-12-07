@@ -164,12 +164,12 @@ export async function startFakeChrome(opts = {}) {
     }
   }
 
-  function emitFrame(targetId) {
+  function emitFrame(targetId, dataLen) {
     const target = targets.get(targetId);
     if (!target || !target.ws || target.ws.readyState !== 1) return;
     target.ws.send(JSON.stringify({
       method: "Page.screencastFrame",
-      params: { sessionId: "fake-session", data: "AAAA" },
+      params: { sessionId: "fake-session", data: "A".repeat(dataLen || 4) },
     }));
   }
 

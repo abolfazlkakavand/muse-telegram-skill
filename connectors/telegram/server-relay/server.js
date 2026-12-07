@@ -78,6 +78,10 @@ const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000)
 // frame within this long is looking at a stuck stream (Chrome stopped
 // painting or the CDP session died): the screencast is restarted once.
 const SCREENCAST_STALL_MS = Number(process.env.SCREENCAST_STALL_MS || 5000);
+// Bytes a viewer may have queued before the relay drops a frame for
+// it instead of queueing a stale one behind it (see the screencast
+// handler). 256KB is a few frames at 960x675 quality 60.
+const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 262144);
 // A session token is short-lived: it is checked at every (re)connect and
 // a fresh one is issued on refresh-token. Two hours comfortably covers a
 // live browsing session; an expired token means reopening from the bot.
@@ -507,7 +511,14 @@ async function addTab(session, url) {
     } catch { /* frame ack is best-effort */ }
     const frame = JSON.stringify({ type: "frame", data: params.data });
     for (const viewer of session.viewers) {
-      if (viewer.readyState === WebSocket.OPEN) viewer.send(frame);
+      if (viewer.readyState !== WebSocket.OPEN) continue;
+      // A slow viewer (phone on 4G) cannot drain frames as fast as
+      // Chrome paints them; forwarding every frame queues stale ones
+      // behind it and the page visibly lags the finger. If this
+      // viewer's socket already holds more than a few frames, drop
+      // this one — a newer frame follows right behind it.
+      if (viewer.bufferedAmount > FRAME_BACKLOG_BYTES) continue;
+      viewer.send(frame);
     }
   });
   session.tabs.push(tab);
@@ -667,10 +678,18 @@ async function navigateAndVerify(page, url) {
 }
 
 // The address bar: a bare word is a Google search, anything that
-// looks like an address is opened as a URL.
+// looks like an address is opened as a URL. Pasted links often carry
+// junk in front — a stray "/" from the keyboard, or invisible marks
+// from a copied RTL message — so strip those first. Without the
+// strip, a real link falls through to a search (or a broken
+// "https:///" URL) and the user gets a search page instead of the site.
 function resolveAddress(text) {
-  const t = String(text || "").trim();
+  let t = String(text || "")
+    .replace(/^[\s\u200B-\u200F\u202A-\u202E\uFEFF/]+/, "")
+    .replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+$/, "");
   if (!t) return null;
+  // "https:/example.com" (one slash) is a pasted-link typo, not a search.
+  t = t.replace(/^https?:\/(?!\/)/i, (m) => `${m}/`);
   if (/^https?:\/\//i.test(t)) return t;
   if (!/\s/.test(t) && t.includes(".")) return `https://${t}`;
   return `https://www.google.com/search?q=${encodeURIComponent(t)}`;
@@ -680,10 +699,12 @@ async function startScreencast(tab) {
   if (tab.screencastOn) return;
   // Full frame rate: everyNthFrame 2 halved the frames and made scrolling
   // look steppy on the phone. Quality stays 60, so each frame costs the
-  // same; only more of them flow.
+  // same; only more of them flow. Frames are 960x675 instead of 1280x900:
+  // the phone screen is 720 wide, so 960 is still sharper than the
+  // display, and each frame is ~40% smaller to download.
   await tab.cdp.send("Page.startScreencast", {
     format: "jpeg", quality: 60,
-    maxWidth: 1280, maxHeight: 900, everyNthFrame: 1,
+    maxWidth: 960, maxHeight: 675, everyNthFrame: 1,
   });
   tab.screencastOn = true;
 }
