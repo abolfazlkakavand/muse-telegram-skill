@@ -699,12 +699,12 @@ async function startScreencast(tab) {
   if (tab.screencastOn) return;
   // Full frame rate: everyNthFrame 2 halved the frames and made scrolling
   // look steppy on the phone. Quality stays 60, so each frame costs the
-  // same; only more of them flow. Frames are 960x675 instead of 1280x900:
-  // the phone screen is 720 wide, so 960 is still sharper than the
-  // display, and each frame is ~40% smaller to download.
+  // same; only more of them flow. Frames are 720x506: the phone screen
+  // is 720 wide, so 720 is exactly the display width — nothing visible
+  // is lost — and each frame is ~70% smaller to download than 1280x900.
   await tab.cdp.send("Page.startScreencast", {
     format: "jpeg", quality: 60,
-    maxWidth: 960, maxHeight: 675, everyNthFrame: 1,
+    maxWidth: 720, maxHeight: 506, everyNthFrame: 1,
   });
   tab.screencastOn = true;
 }

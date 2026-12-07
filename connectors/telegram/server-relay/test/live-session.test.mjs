@@ -690,8 +690,8 @@ test("screencast runs at full frame rate, small frames, quality kept high", asyn
     c.method === "Page.startScreencast" && c.target === tabId));
   assert.equal(start.params.everyNthFrame, 1);
   assert.equal(start.params.quality, 60);
-  assert.equal(start.params.maxWidth, 960);
-  assert.equal(start.params.maxHeight, 675);
+  assert.equal(start.params.maxWidth, 720);
+  assert.equal(start.params.maxHeight, 506);
   ws.close();
 });
 
