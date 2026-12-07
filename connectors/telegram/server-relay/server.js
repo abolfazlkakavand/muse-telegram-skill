@@ -195,7 +195,7 @@ async function ensureChrome() {
   if (await chromeVersion()) return true;
   const args = [
     "--headless=new",
-    `--remote-debugging-port=127.0.0.1:${CHROME_PORT}`,
+    `--remote-debugging-port=${CHROME_PORT}`,
     "--no-sandbox",
     "--disable-dev-shm-usage",
     `--user-data-dir=${CHROME_PROFILE}`,
