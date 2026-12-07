@@ -125,8 +125,94 @@ file to HTTPS automatically. Port 443 is shared with other sites on the
 same server — nginx serves each subdomain with its own certificate, so
 the other site is untouched.
 
+Harden TLS (do this after certbot has created the `listen 443 ssl`
+server block — add these lines inside that block, then reload nginx).
+TLS 1.2 minimum, TLS 1.3 preferred; only AEAD ciphers with forward
+secrecy (Mozilla intermediate profile). HSTS is sent by the relay
+itself, so do not add it here as well:
+
+```nginx
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384;
+ssl_prefer_server_ciphers off;
+ssl_session_cache shared:SSL:10m;
+ssl_session_timeout 1d;
+```
+
+```sh
+sudo nginx -t && sudo systemctl reload nginx
+```
+
 Check from the phone browser: `https://browser.example.com/health`
 should show `{"ok":true,"chrome":true,...}`.
+
+## 6b. Cloudflare proxy (recommended)
+
+Your domain is already in Cloudflare, so use it — it hides the origin IP (harder to filter from Iran) and filters attacks:
+
+1. In the Cloudflare dashboard, set the `browser` subdomain DNS record to **Proxied** (orange cloud).
+2. SSL/TLS → Overview → **Full (strict)** (Cloudflare still checks the Let's Encrypt certificate on the server).
+3. Network → **WebSockets: On**.
+4. Done — the address stays `https://browser.example.com` (port 443, one of Cloudflare's HTTPS ports).
+
+Optional, stronger — **Authenticated Origin Pulls**: after this, only
+Cloudflare itself can reach your origin; a direct connection to the
+server's IP is refused. In the dashboard: SSL/TLS → Origin Server →
+Authenticated Origin Pulls: **On**. Then put Cloudflare's origin-pull
+CA certificate on the server and require it in nginx:
+
+```sh
+sudo mkdir -p /etc/nginx/certs
+sudo curl -fsSL https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem -o /etc/nginx/certs/cloudflare-origin-pull.crt
+```
+
+Add these two lines inside the `listen 443 ssl` server block, then
+`sudo nginx -t && sudo systemctl reload nginx`:
+
+```nginx
+ssl_client_certificate /etc/nginx/certs/cloudflare-origin-pull.crt;
+ssl_verify_client on;
+```
+
+Behind the orange cloud the port must be one of Cloudflare's HTTPS
+ports (443, 2053, 2083, 2087, 2096, 8443) — 443 and the 8443 fallback
+both qualify.
+
+Note: Cloudflare closes a WebSocket after ~100 seconds with no data in either direction, and may drop it when its edge restarts. The relay sends heartbeats and the WebApp reconnects automatically to the same session, so a drop looks like a brief pause, not a lost browser.
+
+## 6c. Optional: bind the WebApp to your Telegram account (initData check)
+
+By default the session link (id + token) is the only thing guarding
+the WebApp. This step adds a second check: the relay also verifies
+Telegram's own signature (`initData`), so even if a session link ever
+leaks, only your Telegram account can open the socket.
+
+The relay must NEVER hold the bot token itself — only its SHA-256
+hash, which can verify signatures but cannot call the Bot API:
+
+```sh
+set +o history   # keep the token out of the shell history
+printf '%s' 'PASTE_BOT_TOKEN_HERE' | sha256sum
+set -o history
+# copy only the 64-hex output, never the token itself
+```
+
+Get the token from @BotFather (`/mybots` → your bot → API Token).
+Then add two lines to the service file (`Environment=` section) and
+restart the relay:
+
+```
+Environment=TELEGRAM_BOT_TOKEN_SHA256=<the 64-hex hash>
+Environment=TELEGRAM_OWNER_ID=<your Telegram user id>
+```
+
+`TELEGRAM_OWNER_ID` is optional: without it, any genuine Telegram
+account with the link can connect; with it, only yours can. Your user
+id is the id of your private chat with the bot.
+
+```sh
+sudo systemctl restart muse-browser-relay
+```
 
 ## 7. Firewall
 

@@ -27,7 +27,13 @@ Environment (see `server.js` header for the full list): `RELAY_SECRET`
 `3000`), `RELAY_PUBLIC_URL` (e.g. `https://browser.example.com`),
 `CHROME_BIN` (default `google-chrome`), `CHROME_PORT` (default `9222`,
 localhost only), `CHROME_PROFILE` (default `./chrome-profile`),
-`RELAY_TLS_CERT` / `RELAY_TLS_KEY` (direct-TLS fallback, e.g. port 8443).
+`RELAY_TLS_CERT` / `RELAY_TLS_KEY` (direct-TLS fallback, e.g. port 8443),
+`SESSION_TTL_MS` (default 24h idle), `TOKEN_TTL_MS` (default 2h),
+`AUTH_MAX_FAILURES` / `AUTH_WINDOW_MS` / `AUTH_LOCK_MS` (lockout
+defaults: 5 failures in 5 min lock an IP out for 15 min),
+`TELEGRAM_BOT_TOKEN_SHA256` / `TELEGRAM_OWNER_ID` (optional initData
+binding — only the SHA-256 of the bot token, never the token itself),
+`WS_HEARTBEAT_MS` (default 30000).
 
 Full install steps for Ubuntu 24 over Termius SSH are in
 `../docs/server-browser-setup.md`.
@@ -49,11 +55,46 @@ sessions, but Chrome is left running and the relay re-attaches to it.
 - Chrome's DevTools port listens on `127.0.0.1` only — CDP is full
   control of the browser (cookies, logged-in sessions).
 - The relay listens on `127.0.0.1` by default; reach it through nginx
-  with a valid TLS certificate.
-- Session tokens are issued per session and rotated on
-  `POST /sessions/<id>/refresh-token`.
-- The relay never logs page content, typed text, URLs, or tokens — only
-  the method, the session id, and the time.
+  with a valid TLS certificate. It refuses to start plain HTTP on a
+  public interface at all.
+- TLS: minimum 1.2, 1.3 preferred, Mozilla intermediate AEAD ciphers
+  (direct-TLS mode and the nginx example in the setup guide); HSTS on
+  every HTTPS response.
+- Every HTTP response carries CSP, `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a
+  restrictive `Permissions-Policy`. The token lives in the page URL,
+  and `no-referrer` keeps it out of Referer headers.
+- The WebSocket must be WSS in public use (TLS, or
+  `X-Forwarded-Proto: https` from nginx/Cloudflare); its Origin must
+  be the relay's own origin or a loopback origin. The server pings
+  every 30s and drops dead sockets.
+- Session tokens are random (`crypto.randomBytes`), live 2 hours, and
+  are rotated on `POST /sessions/<id>/refresh-token`. Failed auth is
+  rate-limited: 5 failures in 5 minutes locks an IP out for 15
+  minutes (HTTP 429 / WS 4429). Comparisons are timing-safe.
+- Optional initData binding (`TELEGRAM_BOT_TOKEN_SHA256` +
+  `TELEGRAM_OWNER_ID`): the WebApp must also prove with Telegram's
+  signature that the owner's account opened it. The relay holds only
+  the SHA-256 of the bot token — never the token itself.
+- SSRF guard: the browser is never sent to loopback, private
+  (RFC1918), link-local (incl. `169.254.169.254`) or the relay's own
+  host; hostnames are resolved and every answer checked. The final URL
+  is checked again after navigation (redirects into the private range
+  pull the browser back to `about:blank`). API and WebSocket inputs
+  are strictly validated (viewport bounds, allowlists, length caps).
+- The relay never logs page content, typed text, URLs, or tokens —
+  only the method, the session id, the time, and auth failures (IP
+  only, no secret).
+
+## Speed
+
+- TLS 1.3 + HTTP keepalive keep latency low; the screencast already
+  arrives as JPEG, so no gzip/brotli is applied to it — JPEG frames
+  are already compressed, and re-compressing them would burn CPU for
+  ~0 bytes saved.
+- The WebSocket heartbeat (30s ping) keeps the connection alive
+  through Cloudflare's ~100s idle close; the WebApp reconnects
+  automatically onto the same session if the socket drops.
 
 ## Test
 

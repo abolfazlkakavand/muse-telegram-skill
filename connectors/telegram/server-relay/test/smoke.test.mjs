@@ -105,6 +105,89 @@ test("WebApp page and client script are served", async () => {
   assert.match(await js.text(), /WebSocket/);
 });
 
+test("security headers are present on API and WebApp responses", async () => {
+  for (const p of ["/health", "/app/"]) {
+    const res = await fetch(`${BASE}${p}`);
+    assert.equal(res.status, 200);
+    const csp = res.headers.get("content-security-policy") || "";
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(csp, /script-src 'self' https:\/\/telegram\.org/);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("x-frame-options"), "DENY");
+    assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+    assert.match(res.headers.get("permissions-policy") || "", /camera=\(\)/);
+    // Plain local http must NOT send HSTS (it would be meaningless).
+    assert.equal(res.headers.get("strict-transport-security"), null);
+  }
+});
+
+test("direct TLS negotiates TLS 1.3 and sends HSTS", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const https = await import("node:https");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tls-"));
+  const cert = path.join(dir, "cert.pem");
+  const key = path.join(dir, "key.pem");
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048",
+    "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+    "-subj", "/CN=127.0.0.1"], { stdio: "ignore" });
+  const tlsPort = PORT + 1;
+  const tlsChild = spawn("node", ["server.js"], {
+    cwd: RELAY_DIR,
+    env: {
+      ...process.env,
+      RELAY_HOST: "127.0.0.1",
+      RELAY_PORT: String(tlsPort),
+      RELAY_SECRET: SECRET,
+      RELAY_TLS_CERT: cert,
+      RELAY_TLS_KEY: key,
+      CHROME_BIN: "definitely-not-a-real-browser",
+      CHROME_PROFILE: path.join(dir, "profile"),
+    },
+    stdio: "ignore",
+  });
+  try {
+    // Wait until the TLS relay answers (it may need a moment to start).
+    const deadline = Date.now() + 15000;
+    for (;;) {
+      try {
+        const probe = await new Promise((resolve, reject) => {
+          const req = https.get({
+            host: "127.0.0.1", port: tlsPort, path: "/health",
+            rejectUnauthorized: false,
+          }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+          req.on("error", reject);
+          req.setTimeout(2000, () => reject(new Error("probe timeout")));
+        });
+        if (probe === 200) break;
+      } catch { /* not up yet */ }
+      if (Date.now() > deadline) throw new Error("tls relay did not come up");
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    const { status, protocol, hsts } = await new Promise((resolve, reject) => {
+      const req = https.get({
+        host: "127.0.0.1", port: tlsPort, path: "/health",
+        rejectUnauthorized: false,
+      }, (res) => {
+        // Capture the negotiated protocol here: res.socket is detached
+        // (null) by the time the 'end' event fires.
+        const protocol = res.socket ? res.socket.getProtocol() : null;
+        res.resume();
+        res.on("end", () => resolve({
+          status: res.statusCode,
+          protocol,
+          hsts: res.headers["strict-transport-security"] || null,
+        }));
+      });
+      req.on("error", reject);
+      req.setTimeout(10000, () => reject(new Error("tls fetch timed out")));
+    });
+    assert.equal(status, 200);
+    assert.equal(protocol, "TLSv1.3");
+    assert.match(hsts || "", /max-age=31536000/);
+  } finally {
+    tlsChild.kill("SIGTERM");
+  }
+});
 test("WebSocket without a valid token is refused", async () => {
   await new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?s=nope&t=nope`);
@@ -127,4 +210,123 @@ test("the relay refuses to start without a secret", async () => {
   });
   const code = await new Promise((resolve) => proc.on("exit", resolve));
   assert.notEqual(code, 0);
+});
+
+// Lockout tests run against their own relay instance (small limits) so
+// they cannot lock out the shared test relay on 127.0.0.1.
+async function spawnLockoutRelay(port) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-lockout-"));
+  const proc = spawn("node", ["server.js"], {
+    cwd: RELAY_DIR,
+    env: {
+      ...process.env,
+      RELAY_HOST: "127.0.0.1",
+      RELAY_PORT: String(port),
+      RELAY_SECRET: SECRET,
+      AUTH_MAX_FAILURES: "3",
+      AUTH_WINDOW_MS: "60000",
+      AUTH_LOCK_MS: "60000",
+      CHROME_BIN: "definitely-not-a-real-browser",
+      CHROME_PROFILE: path.join(dir, "profile"),
+    },
+    stdio: "ignore",
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 15000;
+  for (;;) {
+    try {
+      const res = await fetch(`${base}/health`);
+      if (res.ok) break;
+    } catch { /* not up yet */ }
+    if (Date.now() > deadline) throw new Error("lockout relay did not come up");
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return { proc, base };
+}
+
+test("repeated wrong secrets lock the IP out (HTTP 429)", async () => {
+  const { proc, base } = await spawnLockoutRelay(PORT + 2);
+  try {
+    for (let i = 0; i < 3; i++) {
+      const res = await fetch(`${base}/sessions`, {
+        method: "POST",
+        headers: { Authorization: "Bearer wrong-secret" },
+      });
+      assert.equal(res.status, 401);
+    }
+    // Even the right secret is refused while locked out.
+    const locked = await fetch(`${base}/sessions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}` },
+    });
+    assert.equal(locked.status, 429);
+    assert.match(locked.headers.get("retry-after") || "", /^\d+$/);
+    const body = await locked.json();
+    assert.equal(body.error, "too_many_attempts");
+  } finally {
+    proc.kill("SIGTERM");
+  }
+});
+
+test("a WebSocket from another site's Origin is refused (4403)", async () => {
+  const code = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?s=nope&t=nope`, {
+      origin: "https://evil.example.com",
+    });
+    ws.on("close", resolve);
+    ws.on("error", () => { /* close follows */ });
+    setTimeout(() => reject(new Error("ws did not close")), 5000);
+  });
+  assert.equal(code, 4403);
+});
+
+test("a WebSocket from the relay's own origin reaches the token check", async () => {
+  const code = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?s=nope&t=nope`, {
+      origin: `http://127.0.0.1:${PORT}`,
+    });
+    ws.on("close", resolve);
+    ws.on("error", () => { /* close follows */ });
+    setTimeout(() => reject(new Error("ws did not close")), 5000);
+  });
+  assert.equal(code, 4401); // not 4403: Origin passed, token failed
+});
+
+test("the relay refuses plain HTTP on a public interface", async () => {
+  const proc = spawn("node", ["server.js"], {
+    cwd: RELAY_DIR,
+    env: {
+      ...process.env,
+      RELAY_HOST: "0.0.0.0",
+      RELAY_PORT: String(PORT + 4),
+      RELAY_SECRET: SECRET,
+      CHROME_BIN: "definitely-not-a-real-browser",
+    },
+    stdio: "ignore",
+  });
+  const code = await new Promise((resolve, reject) => {
+    proc.on("exit", resolve);
+    setTimeout(() => reject(new Error("relay did not exit")), 10000);
+  });
+  assert.notEqual(code, 0);
+});
+test("repeated bad WebSocket tokens lock the IP out (close 4429)", async () => {
+  const { proc, base } = await spawnLockoutRelay(PORT + 3);
+  try {
+    const codes = [];
+    for (let i = 0; i < 4; i++) {
+      const code = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(
+          base.replace("http://", "ws://") + "/ws?s=nope&t=nope");
+        ws.on("close", resolve);
+        ws.on("error", () => { /* close follows */ });
+        setTimeout(() => reject(new Error("ws did not close")), 5000);
+      });
+      codes.push(code);
+    }
+    assert.deepEqual(codes.slice(0, 3), [4401, 4401, 4401]);
+    assert.equal(codes[3], 4429);
+  } finally {
+    proc.kill("SIGTERM");
+  }
 });

@@ -38,6 +38,16 @@
 //   CHROME_PROFILE   default ./chrome-profile (logins persist here)
 //   RELAY_TLS_CERT / RELAY_TLS_KEY  optional direct-TLS fallback
 //   SESSION_TTL_MS   default 86400000 (24h of inactivity)
+//   TOKEN_TTL_MS     default 7200000 (2h; a token is checked at every
+//                    (re)connect, refresh-token issues a fresh one)
+//   AUTH_MAX_FAILURES / AUTH_WINDOW_MS / AUTH_LOCK_MS
+//                    failed-auth lockout: defaults 5 failures in 5 min
+//                    lock the IP out for 15 min (HTTP 429 / WS 4429)
+//   TELEGRAM_BOT_TOKEN_SHA256  optional: hex SHA-256 of the bot token;
+//                    turns on initData validation for the WebApp socket
+//                    (the token itself NEVER goes on this server)
+//   TELEGRAM_OWNER_ID  optional: Telegram user id the initData must
+//                    belong to (empty = any genuine Telegram account)
 
 import http from "node:http";
 import https from "node:https";
@@ -47,6 +57,9 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import WebSocket, { WebSocketServer } from "ws";
+import { createAuthLimiter, isTokenExpired } from "./lib/auth.js";
+import { verifyInitData } from "./lib/initdata.js";
+import { assertSafeNavigationUrl } from "./lib/ssrf.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -61,6 +74,77 @@ const CHROME_PROFILE = process.env.CHROME_PROFILE
 const TLS_CERT = process.env.RELAY_TLS_CERT || "";
 const TLS_KEY = process.env.RELAY_TLS_KEY || "";
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000);
+// A session token is short-lived: it is checked at every (re)connect and
+// a fresh one is issued on refresh-token. Two hours comfortably covers a
+// live browsing session; an expired token means reopening from the bot.
+const TOKEN_TTL_MS = Number(process.env.TOKEN_TTL_MS || 2 * 60 * 60 * 1000);
+const AUTH_MAX_FAILURES = Number(process.env.AUTH_MAX_FAILURES || 5);
+const AUTH_WINDOW_MS = Number(process.env.AUTH_WINDOW_MS || 5 * 60 * 1000);
+const AUTH_LOCK_MS = Number(process.env.AUTH_LOCK_MS || 15 * 60 * 1000);
+const authLimiter = createAuthLimiter({
+  maxFailures: AUTH_MAX_FAILURES,
+  windowMs: AUTH_WINDOW_MS,
+  lockMs: AUTH_LOCK_MS,
+});
+
+// Optional Telegram initData binding for the WebApp socket (see
+// lib/initdata.js). Only the SHA-256 of the bot token goes on this
+// server — never the token itself. When set, the WebApp must prove
+// with its first message that Telegram really opened it, for the
+// owner's account; without these vars the per-session token alone
+// authenticates the socket (the previous behaviour).
+const INITDATA_HASH = (process.env.TELEGRAM_BOT_TOKEN_SHA256 || "").trim();
+const INITDATA_OWNER_ID = (process.env.TELEGRAM_OWNER_ID || "").trim();
+const INITDATA_REQUIRED = INITDATA_HASH.length > 0;
+if (INITDATA_REQUIRED && !/^[0-9a-fA-F]{64}$/.test(INITDATA_HASH)) {
+  console.error("TELEGRAM_BOT_TOKEN_SHA256 must be the 64-hex SHA-256 of the bot token.");
+  process.exit(1);
+}
+
+// The browser must never be sent to the relay's own host (its own
+// services live there). Hostnames that fail the SSRF check below are
+// refused with 403; see lib/ssrf.js.
+let RELAY_HOSTNAME = "";
+try {
+  if (RELAY_PUBLIC_URL) RELAY_HOSTNAME = new URL(RELAY_PUBLIC_URL).hostname;
+} catch { /* invalid public URL: navigation guard still applies */ }
+const SSRF_OPTS = { blockedHosts: RELAY_HOSTNAME ? [RELAY_HOSTNAME] : [] };
+
+// After navigation, a public page may have redirected into the private
+// range. Check where the browser actually landed; if it is blocked,
+// pull it back to about:blank. Returns true when the landing URL is OK.
+async function guardFinalUrl(session) {
+  await refreshPageInfo(session);
+  const url = session.url || "";
+  if (!url.startsWith("http://") && !url.startsWith("https://")) return true;
+  try {
+    await assertSafeNavigationUrl(url, SSRF_OPTS);
+    return true;
+  } catch {
+    try {
+      await session.cdp.send("Page.navigate", { url: "about:blank" });
+    } catch { /* ignore */ }
+    session.url = "about:blank";
+    return false;
+  }
+}
+
+// TLS hardening (direct-TLS fallback): TLS 1.2 minimum, TLS 1.3
+// preferred (Node negotiates the highest both sides support). Cipher
+// list is Mozilla's intermediate profile: only AEAD ciphers with
+// forward secrecy. Node's default minimum is already TLS 1.2; the
+// explicit setting makes the floor a deliberate choice, not an
+// accident of the runtime version.
+const TLS_CIPHERS = [
+  "ECDHE-ECDSA-AES128-GCM-SHA256",
+  "ECDHE-RSA-AES128-GCM-SHA256",
+  "ECDHE-ECDSA-AES256-GCM-SHA384",
+  "ECDHE-RSA-AES256-GCM-SHA384",
+  "ECDHE-ECDSA-CHACHA20-POLY1305",
+  "ECDHE-RSA-CHACHA20-POLY1305",
+  "DHE-RSA-AES128-GCM-SHA256",
+  "DHE-RSA-AES256-GCM-SHA384",
+].join(":");
 
 if (!RELAY_SECRET || RELAY_SECRET.length < 16) {
   console.error("RELAY_SECRET is required (at least 16 characters).");
@@ -76,6 +160,19 @@ function safeEqual(a, b) {
   const ba = Buffer.from(String(a || ""));
   const bb = Buffer.from(String(b || ""));
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+
+// The client IP for auth logging and rate limiting. Behind nginx or
+// Cloudflare the socket address is the proxy, so prefer the headers the
+// proxy sets: CF-Connecting-IP, then the first X-Forwarded-For entry.
+// This trusts the proxy — correct in the documented deployment, where
+// the relay only listens on loopback and is reached through nginx.
+function getClientIp(req) {
+  const cf = req.headers["cf-connecting-ip"];
+  if (typeof cf === "string" && cf) return cf.split(",")[0].trim();
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff) return xff.split(",")[0].trim();
+  return req.socket.remoteAddress || "unknown";
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +316,14 @@ function newToken() {
 }
 
 async function createSession(url) {
+  if (url) {
+    try {
+      await assertSafeNavigationUrl(url, SSRF_OPTS);
+    } catch (err) {
+      err.status = 403;
+      throw err;
+    }
+  }
   if (!await ensureChrome()) {
     const err = new Error("chrome_unavailable");
     err.status = 503;
@@ -240,6 +345,7 @@ async function createSession(url) {
   const session = {
     id,
     token: newToken(),
+    tokenIssuedAt: Date.now(),
     targetId: target.id,
     cdp,
     control: "muse",
@@ -260,6 +366,12 @@ async function createSession(url) {
     }
   });
   sessions.set(id, session);
+  if (!(await guardFinalUrl(session))) {
+    await closeSession(session);
+    const err = new Error("blocked address");
+    err.status = 403;
+    throw err;
+  }
   log(`session created ${id}`);
   return session;
 }
@@ -331,6 +443,43 @@ setInterval(() => {
 
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
+
+// Security headers on every HTTP response (API + WebApp page).
+// CSP: the page loads its script from 'self' plus telegram.org
+// (telegram-web-app.js), opens a WebSocket back to 'self', shows
+// frames as data: images, and uses an inline <style> block —
+// everything else is denied. Referrer-Policy no-referrer keeps the
+// session token (which lives in the page URL) out of Referer headers
+// when the page fetches telegram-web-app.js. HSTS is sent only when
+// the effective scheme is https (direct TLS, or X-Forwarded-Proto
+// from nginx/Cloudflare) — never on plain local http.
+const CSP = [
+  "default-src 'none'",
+  "script-src 'self' https://telegram.org",
+  "connect-src 'self' wss: https:",
+  "img-src 'self' data:",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'none'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+function setSecurityHeaders(req, res) {
+  res.setHeader("Content-Security-Policy", CSP);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Permissions-Policy",
+    "camera=(), microphone=(), geolocation=(), payment=()");
+  const https = req.socket.encrypted === true
+    || req.headers["x-forwarded-proto"] === "https";
+  if (https) {
+    res.setHeader("Strict-Transport-Security",
+      "max-age=31536000; includeSubDomains");
+  }
+}
 
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
@@ -418,7 +567,19 @@ async function handleApi(req, res) {
     return;
   }
 
+  const ip = getClientIp(req);
+  if (authLimiter.isLocked(`http:${ip}`)) {
+    res.setHeader("Retry-After", String(Math.ceil(AUTH_LOCK_MS / 1000)));
+    sendJson(res, 429, { error: "too_many_attempts" });
+    return;
+  }
+
   if (!requireAuth(req)) {
+    // Failed auth is logged (method + path + IP only — never the token)
+    // and counted: too many failures from one IP locks it out for a
+    // while, so guessing the secret stops being free.
+    authLimiter.recordFailure(`http:${ip}`);
+    log(`auth failed ${req.method} ${url.pathname} from ${ip}`);
     sendJson(res, 401, { error: "unauthorized" });
     return;
   }
@@ -472,6 +633,7 @@ async function handleApi(req, res) {
 
     if (req.method === "POST" && action === "refresh-token") {
       session.token = newToken();
+      session.tokenIssuedAt = Date.now();
       log(`token refreshed ${session.id}`);
       sendJson(res, 200, {
         session_id: session.id, token: session.token,
@@ -512,19 +674,33 @@ async function handleApi(req, res) {
           sendJson(res, 400, { error: "navigate needs a url" });
           return;
         }
+        try {
+          await assertSafeNavigationUrl(target, SSRF_OPTS);
+        } catch {
+          sendJson(res, 403, { error: "blocked address" });
+          return;
+        }
         await session.cdp.send("Page.navigate", { url: target });
         await sleep(800);
-        await refreshPageInfo(session);
+        if (!(await guardFinalUrl(session))) {
+          sendJson(res, 403, { error: "blocked address" });
+          return;
+        }
         sendJson(res, 200, { session_id: session.id, url: session.url, title: session.title });
         return;
       }
       if (req.method === "POST" && action === "click") {
         const x = body && body.x, y = body && body.y;
-        if (typeof x !== "number" || typeof y !== "number") {
-          sendJson(res, 400, { error: "click needs numeric x and y" });
+        if (!Number.isFinite(x) || !Number.isFinite(y)
+            || x < 0 || x > 1280 || y < 0 || y > 900) {
+          sendJson(res, 400, { error: "click needs x in 0..1280 and y in 0..900" });
           return;
         }
         const button = (body && body.button) || "left";
+        if (button !== "left" && button !== "middle" && button !== "right") {
+          sendJson(res, 400, { error: "click button must be left, middle or right" });
+          return;
+        }
         await session.cdp.send("Input.dispatchMouseEvent",
           { type: "mousePressed", x, y, button, clickCount: 1 });
         await session.cdp.send("Input.dispatchMouseEvent",
@@ -536,8 +712,8 @@ async function handleApi(req, res) {
       }
       if (req.method === "POST" && action === "type") {
         const text = body && body.text;
-        if (typeof text !== "string" || !text) {
-          sendJson(res, 400, { error: "type needs text" });
+        if (typeof text !== "string" || !text || text.length > 10000) {
+          sendJson(res, 400, { error: "type needs text of at most 10000 chars" });
           return;
         }
         await session.cdp.send("Input.insertText", { text });
@@ -546,11 +722,15 @@ async function handleApi(req, res) {
       }
       if (req.method === "POST" && action === "key") {
         const key = body && body.key;
-        if (typeof key !== "string" || !key) {
-          sendJson(res, 400, { error: "key needs a key name" });
+        if (typeof key !== "string" || !key || key.length > 30) {
+          sendJson(res, 400, { error: "key needs a key name of at most 30 chars" });
           return;
         }
         const code = (body && body.code) || key;
+        if (typeof code !== "string" || !code || code.length > 40) {
+          sendJson(res, 400, { error: "key code must be at most 40 chars" });
+          return;
+        }
         const vk = KEY_CODES[key];
         const params = { type: "keyDown", key, code };
         if (vk) {
@@ -567,12 +747,15 @@ async function handleApi(req, res) {
       if (req.method === "POST" && action === "scroll") {
         const deltaY = (body && body.deltaY) || 0;
         const deltaX = (body && body.deltaX) || 0;
-        if (typeof deltaY !== "number" || typeof deltaX !== "number") {
-          sendJson(res, 400, { error: "scroll needs numeric deltaX/deltaY" });
-          return;
-        }
         const x = (body && body.x) || 640;
         const y = (body && body.y) || 450;
+        if (!Number.isFinite(deltaY) || !Number.isFinite(deltaX)
+            || Math.abs(deltaY) > 10000 || Math.abs(deltaX) > 10000
+            || !Number.isFinite(x) || !Number.isFinite(y)
+            || x < 0 || x > 1280 || y < 0 || y > 900) {
+          sendJson(res, 400, { error: "scroll needs finite deltas and x/y in the viewport" });
+          return;
+        }
         await session.cdp.send("Input.dispatchMouseEvent",
           { type: "mouseWheel", x, y, deltaX, deltaY });
         sendJson(res, 200, { ok: true });
@@ -598,13 +781,18 @@ function createHttpServer() {
     const opts = {
       cert: fs.readFileSync(TLS_CERT),
       key: fs.readFileSync(TLS_KEY),
+      minVersion: "TLSv1.2",
+      ciphers: TLS_CIPHERS,
+      honorCipherOrder: true,
     };
     return https.createServer(opts, (req, res) => {
+      setSecurityHeaders(req, res);
       if (req.url.startsWith("/app")) serveStatic(req, res);
       else handleApi(req, res).catch(() => sendJson(res, 500, { error: "internal" }));
     });
   }
   return http.createServer((req, res) => {
+    setSecurityHeaders(req, res);
     if (req.url.startsWith("/app")) serveStatic(req, res);
     else handleApi(req, res).catch(() => sendJson(res, 500, { error: "internal" }));
   });
@@ -616,31 +804,137 @@ const wss = new WebSocketServer({
   server, path: "/ws", maxPayload: 1024 * 1024,
 });
 
+// Heartbeat: Cloudflare closes a WebSocket after ~100s with no data in
+// either direction, and its edge restarts drop long-lived sockets.
+// Ping every 30s; a socket that stops answering pong is terminated.
+// Browsers answer ping automatically, so the WebApp needs no code for
+// this — and the client's auto-reconnect reopens a dropped socket on
+// the same session. (No gzip/brotli on the screencast path: JPEG
+// frames are already compressed — re-compressing them would burn CPU
+// for ~0 bytes saved.)
+const WS_HEARTBEAT_MS = Number(process.env.WS_HEARTBEAT_MS || 30000);
+const heartbeat = setInterval(() => {
+  for (const client of wss.clients) {
+    if (client.isAlive === false) {
+      try { client.terminate(); } catch { /* ignore */ }
+      continue;
+    }
+    client.isAlive = false;
+    try { client.ping(); } catch { /* ignore */ }
+  }
+}, WS_HEARTBEAT_MS);
+heartbeat.unref();
+
+// The WebApp page is served from this relay itself, so a browser's
+// Origin on the upgrade is the relay's own origin (or a loopback
+// origin in local tests). Anything else is a page from another site
+// trying to drive the browser — refused. A missing Origin (non-browser
+// clients, e.g. tests) is allowed: the session token still gates them.
+function wsOriginAllowed(req) {
+  const origin = req.headers.origin || "";
+  if (!origin) return true;
+  let u;
+  try { u = new URL(origin); } catch { return false; }
+  if (isLoopbackAddr(u.hostname)) return true;
+  if (RELAY_PUBLIC_URL) {
+    try { if (u.origin === new URL(RELAY_PUBLIC_URL).origin) return true; } catch { /* ignore */ }
+  }
+  const reqHost = String(req.headers.host || "").split(":")[0].toLowerCase();
+  return u.hostname.toLowerCase() === reqHost;
+}
+
 wss.on("connection", async (ws, req) => {
+  if (!wsOriginAllowed(req)) {
+    ws.close(4403, "bad origin");
+    return;
+  }
+  // Plain ws is only ever allowed from loopback (local tests) or
+  // behind a TLS-terminating proxy (nginx/Cloudflare, which sets
+  // X-Forwarded-Proto: https). Anything else is refused.
+  const wsSecure = req.socket.encrypted === true
+    || req.headers["x-forwarded-proto"] === "https";
+  if (!wsSecure && !isLoopbackAddr(req.socket.remoteAddress)) {
+    ws.close(4403, "plain ws not allowed");
+    return;
+  }
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
   const url = new URL(req.url, "http://localhost");
   const sid = url.searchParams.get("s") || "";
   const token = url.searchParams.get("t") || "";
+  const ip = getClientIp(req);
+  if (authLimiter.isLocked(`ws:${ip}`) || authLimiter.isLocked(`ws-sid:${sid}`)) {
+    ws.close(4429, "too many attempts");
+    return;
+  }
   const session = sessions.get(sid);
-  if (!session || !safeEqual(token, session.token)) {
+  if (!session) {
+    authLimiter.recordFailure(`ws:${ip}`);
+    log(`ws auth failed (unknown session) from ${ip}`);
+    ws.close(4401, "bad session or token");
+    return;
+  }
+  if (isTokenExpired(session, TOKEN_TTL_MS)) {
+    // An expired token is not an attack: do not count it as a failure.
+    // The owner reopens from the bot, which issues a fresh token.
+    ws.close(4401, "token expired");
+    return;
+  }
+  if (!safeEqual(token, session.token)) {
+    authLimiter.recordFailure(`ws:${ip}`);
+    authLimiter.recordFailure(`ws-sid:${sid}`);
+    log(`ws auth failed ${sid} from ${ip}`);
     ws.close(4401, "bad session or token");
     return;
   }
   session.lastSeen = Date.now();
   session.viewers.add(ws);
   log(`viewer connected ${sid}`);
-  try {
-    await startScreencast(session);
-    await refreshPageInfo(session);
-  } catch { /* screencast start is best-effort */ }
-  ws.send(JSON.stringify({
-    type: "state", control: session.control,
-    url: session.url, title: session.title,
-  }));
+  if (INITDATA_REQUIRED) {
+    // The live view starts only after the WebApp proves, with its
+    // first message, that Telegram really opened it for the owner.
+    ws.pendingInit = true;
+    ws.initTimer = setTimeout(() => {
+      try { ws.close(4401, "initData timeout"); } catch { /* already closed */ }
+    }, 10000);
+    ws.send(JSON.stringify({ type: "need-init" }));
+  } else {
+    try {
+      await startScreencast(session);
+      await refreshPageInfo(session);
+    } catch { /* screencast start is best-effort */ }
+    ws.send(JSON.stringify({
+      type: "state", control: session.control,
+      url: session.url, title: session.title,
+    }));
+  }
 
   ws.on("message", async (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     session.lastSeen = Date.now();
+    if (INITDATA_REQUIRED && ws.pendingInit) {
+      if (msg.type === "init" && typeof msg.initData === "string") {
+        const v = verifyInitData(msg.initData, INITDATA_HASH, INITDATA_OWNER_ID);
+        if (v.ok) {
+          ws.pendingInit = false;
+          clearTimeout(ws.initTimer);
+          log(`viewer verified ${sid} user ${v.user.id}`);
+          try {
+            await startScreencast(session);
+            await refreshPageInfo(session);
+          } catch { /* screencast start is best-effort */ }
+          ws.send(JSON.stringify({
+            type: "state", control: session.control,
+            url: session.url, title: session.title,
+          }));
+        } else {
+          log(`ws initData failed (${v.reason}) ${sid}`);
+          ws.close(4401, "bad initData");
+        }
+      }
+      return; // ignore everything else until the WebApp is verified
+    }
     try {
       if (msg.type === "control" && msg.control === "muse") {
         session.control = "muse";
@@ -657,23 +951,45 @@ wss.on("connection", async (ws, req) => {
           log(`control -> user ${sid}`);
         }
       }
+      // Input payloads are validated before they reach CDP: unknown
+      // mouse kinds and out-of-range values are dropped, coordinates
+      // are clamped to the 1280x900 viewport (pointer mapping can
+      // round a pixel past the edge), text is capped.
+      const clampCoord = (v, max) => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return 0;
+        return Math.max(0, Math.min(max, n));
+      };
+      const optCoord = (v, dflt, max) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.max(0, Math.min(max, n)) : dflt;
+      };
       if (msg.type === "mouse") {
-        const { kind, x, y, button } = msg;
+        const { kind, button } = msg;
+        if (kind !== "mousePressed" && kind !== "mouseReleased"
+            && kind !== "mouseMoved") return;
+        const b = button || "left";
+        if (b !== "left" && b !== "middle" && b !== "right" && b !== "none") return;
         await session.cdp.send("Input.dispatchMouseEvent", {
-          type: kind, x: Number(x) || 0, y: Number(y) || 0,
-          button: button || "left",
+          type: kind, x: clampCoord(msg.x, 1280), y: clampCoord(msg.y, 900),
+          button: b,
           clickCount: kind === "mousePressed" || kind === "mouseReleased" ? 1 : 0,
         });
       } else if (msg.type === "wheel") {
+        const deltaX = Number(msg.deltaX) || 0;
+        const deltaY = Number(msg.deltaY) || 0;
+        if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY)
+            || Math.abs(deltaX) > 10000 || Math.abs(deltaY) > 10000) return;
         await session.cdp.send("Input.dispatchMouseEvent", {
           type: "mouseWheel",
-          x: Number(msg.x) || 640, y: Number(msg.y) || 450,
-          deltaX: Number(msg.deltaX) || 0, deltaY: Number(msg.deltaY) || 0,
+          x: optCoord(msg.x, 640, 1280), y: optCoord(msg.y, 450, 900),
+          deltaX, deltaY,
         });
       } else if (msg.type === "key") {
         const key = String(msg.key || "");
-        if (!key) return;
+        if (!key || key.length > 30) return;
         const code = String(msg.code || key);
+        if (!code || code.length > 40) return;
         const vk = KEY_CODES[key];
         const params = { type: "keyDown", key, code };
         if (vk) {
@@ -685,12 +1001,15 @@ wss.on("connection", async (ws, req) => {
         await session.cdp.send("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
       } else if (msg.type === "text") {
         const text = String(msg.text || "");
-        if (text) await session.cdp.send("Input.insertText", { text });
+        if (text && text.length <= 10000) {
+          await session.cdp.send("Input.insertText", { text });
+        }
       }
     } catch { /* a failed input must not kill the socket */ }
   });
 
   ws.on("close", async () => {
+    clearTimeout(ws.initTimer);
     session.viewers.delete(ws);
     log(`viewer disconnected ${sid}`);
     if (session.viewers.size === 0) {
@@ -698,6 +1017,23 @@ wss.on("connection", async (ws, req) => {
     }
   });
 });
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
+function isLoopbackAddr(addr) {
+  const a = String(addr || "").replace(/^::ffff:/, "").toLowerCase();
+  return LOOPBACK_HOSTS.has(a);
+}
+
+// WSS only in public use: plain HTTP on a public interface would carry
+// the relay secret and session tokens in the clear. Either bind
+// loopback (nginx/Cloudflare terminates TLS in front) or configure
+// direct TLS — anything else refuses to start.
+if (!LOOPBACK_HOSTS.has(RELAY_HOST.toLowerCase()) && !(TLS_CERT && TLS_KEY)) {
+  console.error("Refusing to serve plain HTTP on a public interface:"
+    + " set RELAY_HOST=127.0.0.1 or configure RELAY_TLS_CERT/RELAY_TLS_KEY.");
+  process.exit(1);
+}
 
 server.listen(RELAY_PORT, RELAY_HOST, () => {
   log(`relay listening on ${RELAY_HOST}:${RELAY_PORT}`

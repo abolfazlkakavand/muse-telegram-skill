@@ -83,6 +83,11 @@
       retries = 0;
       hint.style.display = "none";
       setStatus("وصل شد", "on");
+      // Prove to the relay that Telegram really opened this page, for
+      // this account — only when the relay has initData binding on.
+      // initData travels inside the socket message, never in the URL,
+      // so it stays out of logs.
+      if (tg && tg.initData) send({ type: "init", initData: tg.initData });
     };
 
     ws.onmessage = function (ev) {
@@ -97,15 +102,23 @@
       }
     };
 
-    ws.onclose = function () {
+    ws.onclose = function (ev) {
       connected = false;
       setStatus("قطع شد", "");
       hint.style.display = "flex";
-      hint.textContent = "وصل قطع شد — مرورگر باز مانده است. «وصل دوباره» را بزن.";
-      if (retries < 3) {
-        retries++;
-        setTimeout(connect, 2000 * retries);
+      if (ev && ev.code === 4401) {
+        // Bad/expired token or failed Telegram check: retrying the same
+        // link will not help — reopen from the bot for a fresh one.
+        hint.textContent = "نشست منقضی شده یا تایید نشد — دوباره از ربات بازش کن.";
+        return;
       }
+      hint.textContent = "وصل قطع شد — مرورگر باز مانده است. «وصل دوباره» را بزن.";
+      // Keep retrying with backoff capped at 30s: a dropped socket
+      // (Cloudflare idle close, edge restart) must reopen on its own
+      // onto the same session. A 4401 close is handled above and never
+      // reaches here — retrying it would be pointless.
+      retries++;
+      setTimeout(connect, Math.min(2000 * retries, 30000));
     };
 
     ws.onerror = function () {
