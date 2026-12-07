@@ -202,12 +202,16 @@ look — never paste the relay secret in chat.
 4. **Password typing:** open a login page and type the password in the
    WebApp — it goes straight to the browser, never through chat.
 
-**Touch and keyboard:** tap, drag and pinch in the WebApp work like a
-real phone screen (scroll and zoom included). The keyboard opens only
-when you tap a writable field — a search box, a login field — never on
-an ordinary tap; the «⌨️ صفحه‌کلید» button opens it by hand any time.
-If you minimize the WebApp or leave Telegram and come back, it
-reconnects by itself — it only truly stops when you close the WebApp.
+**Browser controls:** the WebApp works like a desktop browser. The top
+row is a tab strip — tap a tab to switch to it, × to close it, ＋ to
+open a new Google tab (closing the last tab opens a fresh one, so the
+browser is never left with no tab). Below it, the toolbar has back ←,
+forward → and reload ↻, an address bar — type a URL to open it, or
+search words to Google them — and a ☰ menu (open the page in the
+phone's browser, hand control back to Muse, reconnect). Only the
+active tab's picture is streamed to your phone; Muse's commands and
+the skill's `server-browser call` actions (back/forward/reload,
+navigate, tabs) always act on the active tab too.
 
 ## 10. Other ports (443 free? 8443?)
 

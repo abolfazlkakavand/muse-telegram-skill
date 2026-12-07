@@ -117,18 +117,20 @@ const SSRF_OPTS = { blockedHosts: RELAY_HOSTNAME ? [RELAY_HOSTNAME] : [] };
 // After navigation, a public page may have redirected into the private
 // range. Check where the browser actually landed; if it is blocked,
 // pull it back to about:blank. Returns true when the landing URL is OK.
-async function guardFinalUrl(session) {
-  await refreshPageInfo(session);
-  const url = session.url || "";
+// Works on any page object with {cdp, url} — a tab, or (via the
+// session's mirrored fields) the session itself.
+async function guardFinalUrl(page) {
+  await refreshPageInfo(page);
+  const url = page.url || "";
   if (!url.startsWith("http://") && !url.startsWith("https://")) return true;
   try {
     await assertSafeNavigationUrl(url, SSRF_OPTS);
     return true;
   } catch {
     try {
-      await session.cdp.send("Page.navigate", { url: "about:blank" });
+      await page.cdp.send("Page.navigate", { url: "about:blank" });
     } catch { /* ignore */ }
-    session.url = "about:blank";
+    page.url = "about:blank";
     return false;
   }
 }
@@ -205,6 +207,7 @@ async function ensureChrome() {
     `--user-data-dir=${CHROME_PROFILE}`,
     "--window-size=1280,900",
     "--hide-scrollbars",
+    "--disable-blink-features=AutomationControlled",
     "about:blank",
   ];
   let spawnError = null;
@@ -319,6 +322,32 @@ function newToken() {
   return crypto.randomBytes(24).toString("base64url");
 }
 
+// ---------------------------------------------------------------------------
+// Best-effort anti-bot stealth
+// ---------------------------------------------------------------------------
+// Google captchas datacenter IPs and headless Chrome. Hiding the
+// automation signals only lowers the odds — it never promises no
+// captcha, and a failure here must never break session creation.
+const FALLBACK_CHROME_VERSION = "158.0.0.0";
+
+function desktopUserAgent(version) {
+  const m = String(version || "").match(/(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  const v = m
+    ? `${m[1]}.${m[2]}.${m[3] || "0"}.${m[4] || "0"}`
+    : FALLBACK_CHROME_VERSION;
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v} Safari/537.36`;
+}
+
+async function applyStealth(cdp) {
+  const info = await chromeVersion();
+  const browser = info && typeof info.Browser === "string" ? info.Browser : "";
+  await cdp.send("Emulation.setUserAgentOverride",
+    { userAgent: desktopUserAgent(browser) });
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: "Object.defineProperty(navigator, 'webdriver', { get: () => false });",
+  });
+}
+
 async function createSession(url) {
   if (url) {
     try {
@@ -333,6 +362,55 @@ async function createSession(url) {
     err.status = 503;
     throw err;
   }
+  const id = crypto.randomUUID();
+  const session = {
+    id,
+    token: newToken(),
+    tokenIssuedAt: Date.now(),
+    tabs: [],
+    activeTabId: null,
+    // The fields below mirror the ACTIVE tab, so the driving code
+    // keeps working unchanged (session.cdp is the active tab's CDP).
+    targetId: null,
+    cdp: null,
+    control: "muse",
+    createdAt: Date.now(),
+    lastSeen: Date.now(),
+    viewers: new Set(),
+    url: url || "about:blank",
+    title: "",
+  };
+  sessions.set(id, session);
+  let tab;
+  try {
+    tab = await addTab(session, url);
+  } catch (err) {
+    await closeSession(session);
+    throw err;
+  }
+  if (!(await guardFinalUrl(tab))) {
+    await closeSession(session);
+    const err = new Error("blocked address");
+    err.status = 403;
+    throw err;
+  }
+  log(`session created ${id}`);
+  return session;
+}
+
+// One tab of a session: a Chrome target plus its own CDP connection.
+// The screencast frame handler is registered per tab and only forwards
+// frames from the ACTIVE tab (an inactive tab's screencast is stopped
+// on switch; any stray frame is dropped here).
+async function addTab(session, url) {
+  if (url) {
+    try {
+      await assertSafeNavigationUrl(url, SSRF_OPTS);
+    } catch (err) {
+      err.status = 403;
+      throw err;
+    }
+  }
   let target;
   try {
     // Chrome 158 ignores the URL in the /json/new PUT body (it wants
@@ -346,25 +424,24 @@ async function createSession(url) {
   await cdp.connect();
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
-  const id = crypto.randomUUID();
-  const session = {
-    id,
-    token: newToken(),
-    tokenIssuedAt: Date.now(),
-    targetId: target.id,
+  try {
+    await applyStealth(cdp);
+  } catch (err) {
+    // Best-effort only: a stealth failure must never break the session.
+    log(`stealth setup failed: ${err.message || err}`);
+  }
+  const tab = {
+    id: target.id,
     cdp,
-    control: "muse",
-    createdAt: Date.now(),
-    lastSeen: Date.now(),
-    viewers: new Set(),
+    url: url || "about:blank",
+    title: "",
     screencastOn: false,
     screencastRestarted: false,
     lastFrameAt: 0,
-    url: url || "about:blank",
-    title: "",
   };
   cdp.on("Page.screencastFrame", async (params) => {
-    session.lastFrameAt = Date.now();
+    if (tab.id !== session.activeTabId) return;
+    tab.lastFrameAt = Date.now();
     try {
       await cdp.send("Page.screencastFrameAck", { sessionId: params.sessionId });
     } catch { /* frame ack is best-effort */ }
@@ -373,75 +450,222 @@ async function createSession(url) {
       if (viewer.readyState === WebSocket.OPEN) viewer.send(frame);
     }
   });
-  sessions.set(id, session);
+  session.tabs.push(tab);
+  if (session.activeTabId === null) {
+    session.activeTabId = tab.id;
+    syncSessionFromTab(session);
+  }
   if (url) {
     // The tab above is blank by construction: drive the requested URL
-    // with CDP and verify the tab really landed there.
-    try {
-      if (!(await navigateAndVerify(session, url))) {
-        log(`session ${id} still blank after navigating to ${url}`);
-      }
-    } catch (err) {
-      await closeSession(session);
-      throw err;
+    // with CDP and verify the tab really landed there. A failed
+    // navigation leaves the tab blank but usable; a dead CDP throws
+    // and the caller decides whether that is fatal.
+    if (!(await navigateAndVerify(tab, url))) {
+      log(`tab ${tab.id} still blank after navigating to ${url}`);
     }
   }
-  if (!(await guardFinalUrl(session))) {
-    await closeSession(session);
-    const err = new Error("blocked address");
-    err.status = 403;
+  return tab;
+}
+
+function activeTab(session) {
+  return session.tabs.find((t) => t.id === session.activeTabId) || null;
+}
+
+function findTab(session, tabId) {
+  return session.tabs.find((t) => t.id === tabId) || null;
+}
+
+// Keep the session's mirrored fields on the active tab.
+function syncSessionFromTab(session) {
+  const tab = activeTab(session);
+  if (!tab) return;
+  session.targetId = tab.id;
+  session.cdp = tab.cdp;
+  session.url = tab.url;
+  session.title = tab.title;
+}
+
+function tabList(session) {
+  return session.tabs.map((t) => ({
+    id: t.id, url: t.url, title: t.title,
+    active: t.id === session.activeTabId,
+  }));
+}
+
+function stateMessage(session) {
+  return {
+    type: "state", control: session.control,
+    url: session.url, title: session.title,
+    tabs: tabList(session),
+  };
+}
+
+// Open a new tab on Google and switch to it.
+async function newTab(session) {
+  const tab = await addTab(session, "https://www.google.com");
+  await activateTab(session, tab.id);
+  return tab;
+}
+
+async function activateTab(session, tabId) {
+  const tab = findTab(session, tabId);
+  if (!tab) {
+    const err = new Error("tab_not_found");
+    err.status = 404;
     throw err;
   }
-  log(`session created ${id}`);
-  return session;
+  if (tab.id === session.activeTabId) {
+    syncSessionFromTab(session);
+    return tab;
+  }
+  const old = activeTab(session);
+  if (old) {
+    try { await stopScreencast(old); } catch { /* ignore */ }
+  }
+  session.activeTabId = tab.id;
+  tab.screencastRestarted = false;
+  tab.lastFrameAt = 0;
+  syncSessionFromTab(session);
+  await refreshPageInfo(tab);
+  syncSessionFromTab(session);
+  if (session.viewers.size > 0) {
+    try {
+      await startScreencast(tab);
+      watchScreencast(session, tab);
+    } catch (err) {
+      log(`screencast start failed ${session.id}: ${err.message || err}`);
+    }
+    // One screenshot-frame to every viewer: the new tab's page may
+    // be fully static, in which case the screencast emits nothing.
+    sendFirstFrame(tab, session.viewers);
+  }
+  broadcastState(session);
+  return tab;
+}
+
+async function closeTab(session, tabId) {
+  const idx = session.tabs.findIndex((t) => t.id === tabId);
+  if (idx === -1) {
+    const err = new Error("tab_not_found");
+    err.status = 404;
+    throw err;
+  }
+  const tab = session.tabs[idx];
+  const wasActive = tab.id === session.activeTabId;
+  if (wasActive) {
+    try { await stopScreencast(tab); } catch { /* ignore */ }
+  }
+  try { tab.cdp.close(); } catch { /* ignore */ }
+  try { await cdpHttp("GET", `/json/close/${tab.id}`); } catch { /* ignore */ }
+  session.tabs.splice(idx, 1);
+  if (!wasActive) {
+    broadcastState(session);
+    return;
+  }
+  // Never leave zero tabs: closing the last one opens a fresh
+  // Google tab instead.
+  if (session.tabs.length === 0) {
+    session.activeTabId = null;
+    const fresh = await addTab(session, "https://www.google.com");
+    session.activeTabId = fresh.id;
+    syncSessionFromTab(session);
+    if (session.viewers.size > 0) {
+      try {
+        await startScreencast(fresh);
+        watchScreencast(session, fresh);
+      } catch (err) {
+        log(`screencast start failed ${session.id}: ${err.message || err}`);
+      }
+    }
+    broadcastState(session);
+    return;
+  }
+  const next = session.tabs[Math.min(idx, session.tabs.length - 1)];
+  await activateTab(session, next.id);
 }
 
 // Navigate with CDP and check the tab really landed somewhere other
 // than about:blank. Returns false when the tab is still blank after
 // one retry (a slow first paint can leave it blank); the caller logs
-// that instead of failing, so the session stays usable.
-async function navigateAndVerify(session, url) {
-  await session.cdp.send("Page.navigate", { url });
+// that instead of failing, so the tab stays usable. Works on any page
+// object with {cdp, url}.
+async function navigateAndVerify(page, url) {
+  await page.cdp.send("Page.navigate", { url });
   await sleep(800);
-  await refreshPageInfo(session);
-  if (session.url && session.url !== "about:blank") return true;
-  await session.cdp.send("Page.navigate", { url });
+  await refreshPageInfo(page);
+  if (page.url && page.url !== "about:blank") return true;
+  await page.cdp.send("Page.navigate", { url });
   await sleep(800);
-  await refreshPageInfo(session);
-  return Boolean(session.url && session.url !== "about:blank");
+  await refreshPageInfo(page);
+  return Boolean(page.url && page.url !== "about:blank");
 }
 
-async function startScreencast(session) {
-  if (session.screencastOn) return;
-  await session.cdp.send("Page.startScreencast", {
+// The address bar: a bare word is a Google search, anything that
+// looks like an address is opened as a URL.
+function resolveAddress(text) {
+  const t = String(text || "").trim();
+  if (!t) return null;
+  if (/^https?:\/\//i.test(t)) return t;
+  if (!/\s/.test(t) && t.includes(".")) return `https://${t}`;
+  return `https://www.google.com/search?q=${encodeURIComponent(t)}`;
+}
+
+async function startScreencast(tab) {
+  if (tab.screencastOn) return;
+  await tab.cdp.send("Page.startScreencast", {
     format: "jpeg", quality: 60,
     maxWidth: 1280, maxHeight: 900, everyNthFrame: 2,
   });
-  session.screencastOn = true;
+  tab.screencastOn = true;
 }
 
-async function stopScreencast(session) {
-  if (!session.screencastOn) return;
-  try { await session.cdp.send("Page.stopScreencast"); } catch { /* ignore */ }
-  session.screencastOn = false;
+async function stopScreencast(tab) {
+  if (!tab || !tab.screencastOn) return;
+  try { await tab.cdp.send("Page.stopScreencast"); } catch { /* ignore */ }
+  tab.screencastOn = false;
+}
+
+// First-frame fallback: Page.startScreencast on a fully static page
+// emits ZERO frames, so a viewer that connects (or switches) to it
+// sees black until something repaints — a restart is the same call
+// on the same static page, so it cannot help either. Send one
+// screenshot as a frame so the page shows instantly. Fire-and-forget:
+// it never blocks the state message and never breaks the connect.
+// It deliberately does NOT update lastFrameAt: the screenshot is not
+// a screencast frame, and the stall watchdog must still fire if the
+// stream itself is dead.
+async function sendFirstFrame(tab, viewers) {
+  try {
+    const shot = await tab.cdp.send("Page.captureScreenshot",
+      { format: "jpeg", quality: 60 });
+    if (!shot || !shot.data) return;
+    const frame = JSON.stringify({ type: "frame", data: shot.data });
+    for (const ws of viewers) {
+      if (ws.readyState === WebSocket.OPEN) ws.send(frame);
+    }
+  } catch (err) {
+    log(`first frame failed: ${err.message || err}`);
+  }
 }
 
 // Watch a running screencast: if no frame arrives within the stall
 // window after a viewer connects, restart it once so the viewer is
 // not left on a black screen forever. A frame that arrived after the
 // watch started means the stream is alive and no restart happens.
-function watchScreencast(session) {
-  if (!session.screencastOn || session.screencastRestarted) return;
+// A tab that stopped being active is never restarted.
+function watchScreencast(session, tab) {
+  if (!tab.screencastOn || tab.screencastRestarted) return;
   const startedAt = Date.now();
   setTimeout(async () => {
-    if (session.viewers.size === 0 || !session.screencastOn
-        || session.screencastRestarted) return;
-    if (session.lastFrameAt && session.lastFrameAt >= startedAt) return;
-    session.screencastRestarted = true;
+    if (session.viewers.size === 0 || !tab.screencastOn
+        || tab.screencastRestarted) return;
+    if (tab.id !== session.activeTabId) return;
+    if (tab.lastFrameAt && tab.lastFrameAt >= startedAt) return;
+    tab.screencastRestarted = true;
     log(`screencast stalled ${session.id} — restarting`);
     try {
-      await stopScreencast(session);
-      await startScreencast(session);
+      await stopScreencast(tab);
+      await startScreencast(tab);
     } catch (err) {
       log(`screencast restart failed ${session.id}: ${err.message || err}`);
     }
@@ -449,27 +673,32 @@ function watchScreencast(session) {
 }
 
 function broadcastState(session) {
-  const state = JSON.stringify({
-    type: "state", control: session.control,
-    url: session.url, title: session.title,
-  });
+  const state = JSON.stringify(stateMessage(session));
   for (const viewer of session.viewers) {
     if (viewer.readyState === WebSocket.OPEN) viewer.send(state);
   }
 }
 
-async function refreshPageInfo(session) {
+async function refreshPageInfo(page) {
   try {
-    const res = await session.cdp.send("Runtime.evaluate", {
+    const res = await page.cdp.send("Runtime.evaluate", {
       expression: "({url: location.href, title: document.title})",
       returnByValue: true,
     });
     const v = res.result && res.result.value;
     if (v) {
-      if (typeof v.url === "string") session.url = v.url;
-      if (typeof v.title === "string") session.title = v.title;
+      if (typeof v.url === "string") page.url = v.url;
+      if (typeof v.title === "string") page.title = v.title;
     }
   } catch { /* page info is best-effort */ }
+}
+
+// Refresh the active tab's URL/title and mirror them on the session.
+async function refreshActive(session) {
+  const tab = activeTab(session);
+  if (!tab) return;
+  await refreshPageInfo(tab);
+  syncSessionFromTab(session);
 }
 
 // After a tap, open the phone keyboard only when the tap focused a
@@ -478,8 +707,10 @@ async function refreshPageInfo(session) {
 // the keyboard up. Best-effort: any failure just means no keyboard.
 async function maybeShowKeyboard(session) {
   if (session.viewers.size === 0) return;
+  const tab = activeTab(session);
+  if (!tab) return;
   try {
-    const res = await session.cdp.send("Runtime.evaluate", {
+    const res = await tab.cdp.send("Runtime.evaluate", {
       expression: "(() => { const el = document.activeElement; if (!el) return false; const t = el.tagName; return t === \"INPUT\" || t === \"TEXTAREA\" || t === \"SELECT\" || el.isContentEditable; })()",
       returnByValue: true,
     });
@@ -498,9 +729,13 @@ async function closeSession(session) {
     try { viewer.close(); } catch { /* ignore */ }
   }
   session.viewers.clear();
-  try { await stopScreencast(session); } catch { /* ignore */ }
-  session.cdp.close();
-  try { await cdpHttp("GET", `/json/close/${session.targetId}`); } catch { /* ignore */ }
+  for (const tab of [...session.tabs]) {
+    try { await stopScreencast(tab); } catch { /* ignore */ }
+    try { tab.cdp.close(); } catch { /* ignore */ }
+    try { await cdpHttp("GET", `/json/close/${tab.id}`); } catch { /* ignore */ }
+  }
+  session.tabs = [];
+  session.activeTabId = null;
   sessions.delete(session.id);
   log(`session closed ${session.id}`);
 }
@@ -700,10 +935,12 @@ async function handleApi(req, res) {
     const action = parts[2] || "";
 
     if (req.method === "GET" && !action) {
-      await refreshPageInfo(session);
+      await refreshActive(session);
       sendJson(res, 200, {
         session_id: session.id, url: session.url, title: session.title,
         control: session.control,
+        tabs: tabList(session),
+        active_tab_id: session.activeTabId,
         created_at: new Date(session.createdAt).toISOString(),
       });
       return;
@@ -746,6 +983,12 @@ async function handleApi(req, res) {
     }
 
     try {
+      // All driving actions go to the active tab.
+      const tab = activeTab(session);
+      if (!tab) {
+        sendJson(res, 404, { error: "no_tab" });
+        return;
+      }
       if (req.method === "POST" && action === "navigate") {
         const target = body && body.url;
         if (typeof target !== "string" || !target) {
@@ -758,12 +1001,24 @@ async function handleApi(req, res) {
           sendJson(res, 403, { error: "blocked address" });
           return;
         }
-        await session.cdp.send("Page.navigate", { url: target });
+        await tab.cdp.send("Page.navigate", { url: target });
         await sleep(800);
-        if (!(await guardFinalUrl(session))) {
+        if (!(await guardFinalUrl(tab))) {
+          syncSessionFromTab(session);
           sendJson(res, 403, { error: "blocked address" });
           return;
         }
+        syncSessionFromTab(session);
+        sendJson(res, 200, { session_id: session.id, url: session.url, title: session.title });
+        return;
+      }
+      if (req.method === "POST"
+          && (action === "back" || action === "forward" || action === "reload")) {
+        if (action === "back") await tab.cdp.send("Page.goBack");
+        else if (action === "forward") await tab.cdp.send("Page.goForward");
+        else await tab.cdp.send("Page.reload", { ignoreCache: false });
+        await sleep(400);
+        await refreshActive(session);
         sendJson(res, 200, { session_id: session.id, url: session.url, title: session.title });
         return;
       }
@@ -779,12 +1034,12 @@ async function handleApi(req, res) {
           sendJson(res, 400, { error: "click button must be left, middle or right" });
           return;
         }
-        await session.cdp.send("Input.dispatchMouseEvent",
+        await tab.cdp.send("Input.dispatchMouseEvent",
           { type: "mousePressed", x, y, button, clickCount: 1 });
-        await session.cdp.send("Input.dispatchMouseEvent",
+        await tab.cdp.send("Input.dispatchMouseEvent",
           { type: "mouseReleased", x, y, button, clickCount: 1 });
         await sleep(400);
-        await refreshPageInfo(session);
+        await refreshActive(session);
         sendJson(res, 200, { session_id: session.id, url: session.url, title: session.title });
         return;
       }
@@ -794,7 +1049,7 @@ async function handleApi(req, res) {
           sendJson(res, 400, { error: "type needs text of at most 10000 chars" });
           return;
         }
-        await session.cdp.send("Input.insertText", { text });
+        await tab.cdp.send("Input.insertText", { text });
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -816,8 +1071,8 @@ async function handleApi(req, res) {
           params.nativeVirtualKeyCode = vk;
         }
         if (key.length === 1) params.text = key;
-        await session.cdp.send("Input.dispatchKeyEvent", params);
-        await session.cdp.send("Input.dispatchKeyEvent",
+        await tab.cdp.send("Input.dispatchKeyEvent", params);
+        await tab.cdp.send("Input.dispatchKeyEvent",
           { ...params, type: "keyUp" });
         sendJson(res, 200, { ok: true });
         return;
@@ -834,15 +1089,46 @@ async function handleApi(req, res) {
           sendJson(res, 400, { error: "scroll needs finite deltas and x/y in the viewport" });
           return;
         }
-        await session.cdp.send("Input.dispatchMouseEvent",
+        await tab.cdp.send("Input.dispatchMouseEvent",
           { type: "mouseWheel", x, y, deltaX, deltaY });
         sendJson(res, 200, { ok: true });
         return;
       }
       if (req.method === "POST" && action === "screenshot") {
-        const shot = await session.cdp.send("Page.captureScreenshot",
+        const shot = await tab.cdp.send("Page.captureScreenshot",
           { format: "jpeg", quality: 70 });
         sendJson(res, 200, { session_id: session.id, data: shot.data || "" });
+        return;
+      }
+      // Tabs: open, activate, close. These respect the same control
+      // lock as the other driving actions (they run after it).
+      if (req.method === "POST" && action === "tabs" && parts.length === 3) {
+        try {
+          await newTab(session);
+        } catch (err) {
+          sendJson(res, err.status || 500, { error: err.message || "tab_failed" });
+          return;
+        }
+        sendJson(res, 200, {
+          session_id: session.id, tabs: tabList(session),
+          active_tab_id: session.activeTabId,
+        });
+        return;
+      }
+      if (req.method === "POST" && action === "tabs" && parts.length === 5) {
+        const tabId = parts[3];
+        try {
+          if (parts[4] === "activate") await activateTab(session, tabId);
+          else if (parts[4] === "close") await closeTab(session, tabId);
+          else { sendJson(res, 404, { error: "not_found" }); return; }
+        } catch (err) {
+          sendJson(res, err.status || 500, { error: err.message || "tab_failed" });
+          return;
+        }
+        sendJson(res, 200, {
+          session_id: session.id, tabs: tabList(session),
+          active_tab_id: session.activeTabId,
+        });
         return;
       }
     } catch (err) {
@@ -978,16 +1264,20 @@ wss.on("connection", async (ws, req) => {
     ws.send(JSON.stringify({ type: "need-init" }));
   } else {
     try {
-      await startScreencast(session);
-      watchScreencast(session);
-      await refreshPageInfo(session);
+      const tab = activeTab(session);
+      if (tab) {
+        await startScreencast(tab);
+        watchScreencast(session, tab);
+        // One screenshot-frame to this viewer only: a static page
+        // emits no screencast frames, so without this the viewer
+        // sees black until something repaints.
+        sendFirstFrame(tab, [ws]);
+      }
+      await refreshActive(session);
     } catch (err) {
       log(`screencast start failed ${sid}: ${err.message || err}`);
     }
-    ws.send(JSON.stringify({
-      type: "state", control: session.control,
-      url: session.url, title: session.title,
-    }));
+    ws.send(JSON.stringify(stateMessage(session)));
   }
 
   ws.on("message", async (raw) => {
@@ -1002,16 +1292,20 @@ wss.on("connection", async (ws, req) => {
           clearTimeout(ws.initTimer);
           log(`viewer verified ${sid} user ${v.user.id}`);
           try {
-            await startScreencast(session);
-            watchScreencast(session);
-            await refreshPageInfo(session);
+            const tab = activeTab(session);
+            if (tab) {
+              await startScreencast(tab);
+              watchScreencast(session, tab);
+              // One screenshot-frame to this viewer only: a static
+              // page emits no screencast frames, so without this the
+              // viewer sees black until something repaints.
+              sendFirstFrame(tab, [ws]);
+            }
+            await refreshActive(session);
           } catch (err) {
             log(`screencast start failed ${sid}: ${err.message || err}`);
           }
-          ws.send(JSON.stringify({
-            type: "state", control: session.control,
-            url: session.url, title: session.title,
-          }));
+          ws.send(JSON.stringify(stateMessage(session)));
         } else {
           log(`ws initData failed (${v.reason}) ${sid}`);
           ws.close(4401, "bad initData");
@@ -1029,7 +1323,9 @@ wss.on("connection", async (ws, req) => {
       // Any input takes control for the user and pauses Muse's commands.
       if (msg.type === "mouse" || msg.type === "wheel"
           || msg.type === "key" || msg.type === "text"
-          || msg.type === "touch") {
+          || msg.type === "touch" || msg.type === "action"
+          || msg.type === "navigate" || msg.type === "tab-new"
+          || msg.type === "tab-activate" || msg.type === "tab-close") {
         if (session.control !== "user") {
           session.control = "user";
           broadcastState(session);
@@ -1049,13 +1345,16 @@ wss.on("connection", async (ws, req) => {
         const n = Number(v);
         return Number.isFinite(n) ? Math.max(0, Math.min(max, n)) : dflt;
       };
+      // All driving input goes to the active tab.
+      const tab = activeTab(session);
+      if (!tab) return;
       if (msg.type === "mouse") {
         const { kind, button } = msg;
         if (kind !== "mousePressed" && kind !== "mouseReleased"
             && kind !== "mouseMoved") return;
         const b = button || "left";
         if (b !== "left" && b !== "middle" && b !== "right" && b !== "none") return;
-        await session.cdp.send("Input.dispatchMouseEvent", {
+        await tab.cdp.send("Input.dispatchMouseEvent", {
           type: kind, x: clampCoord(msg.x, 1280), y: clampCoord(msg.y, 900),
           button: b,
           clickCount: kind === "mousePressed" || kind === "mouseReleased" ? 1 : 0,
@@ -1080,7 +1379,7 @@ wss.on("connection", async (ws, req) => {
             id: p.id,
           });
         }
-        await session.cdp.send("Input.dispatchTouchEvent", {
+        await tab.cdp.send("Input.dispatchTouchEvent", {
           type: kind, touchPoints,
         });
         if (kind === "touchEnd") {
@@ -1094,7 +1393,7 @@ wss.on("connection", async (ws, req) => {
         const deltaY = Number(msg.deltaY) || 0;
         if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY)
             || Math.abs(deltaX) > 10000 || Math.abs(deltaY) > 10000) return;
-        await session.cdp.send("Input.dispatchMouseEvent", {
+        await tab.cdp.send("Input.dispatchMouseEvent", {
           type: "mouseWheel",
           x: optCoord(msg.x, 640, 1280), y: optCoord(msg.y, 450, 900),
           deltaX, deltaY,
@@ -1111,12 +1410,75 @@ wss.on("connection", async (ws, req) => {
           params.nativeVirtualKeyCode = vk;
         }
         if (key.length === 1) params.text = key;
-        await session.cdp.send("Input.dispatchKeyEvent", params);
-        await session.cdp.send("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
+        await tab.cdp.send("Input.dispatchKeyEvent", params);
+        await tab.cdp.send("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
       } else if (msg.type === "text") {
         const text = String(msg.text || "");
         if (text && text.length <= 10000) {
-          await session.cdp.send("Input.insertText", { text });
+          await tab.cdp.send("Input.insertText", { text });
+        }
+      } else if (msg.type === "action") {
+        // Back / forward / reload buttons in the WebApp toolbar.
+        // Always enabled in v1: back with an empty history is a
+        // Chrome no-op. Best-effort: a failure is logged, never fatal.
+        const act = msg.action;
+        if (act !== "back" && act !== "forward" && act !== "reload") return;
+        try {
+          if (act === "back") await tab.cdp.send("Page.goBack");
+          else if (act === "forward") await tab.cdp.send("Page.goForward");
+          else await tab.cdp.send("Page.reload", { ignoreCache: false });
+          await sleep(400);
+          await refreshActive(session);
+          broadcastState(session);
+        } catch (err) {
+          log(`nav action ${act} failed ${session.id}: ${err.message || err}`);
+        }
+      } else if (msg.type === "navigate") {
+        // Address bar: the text is a URL or search words; the relay
+        // resolves it (see resolveAddress) and guards it like any
+        // other navigation. Best-effort, failures are logged.
+        const target = resolveAddress(msg.url);
+        if (!target) return;
+        try {
+          await assertSafeNavigationUrl(target, SSRF_OPTS);
+        } catch {
+          log(`address bar blocked ${session.id}`);
+          return;
+        }
+        try {
+          await tab.cdp.send("Page.navigate", { url: target });
+          await sleep(800);
+          if (!(await guardFinalUrl(tab))) {
+            log(`address bar blocked after redirect ${session.id}`);
+            syncSessionFromTab(session);
+            return;
+          }
+          await refreshActive(session);
+          broadcastState(session);
+        } catch (err) {
+          log(`address bar navigate failed ${session.id}: ${err.message || err}`);
+        }
+      } else if (msg.type === "tab-new") {
+        try {
+          await newTab(session);
+        } catch (err) {
+          log(`tab-new failed ${session.id}: ${err.message || err}`);
+        }
+      } else if (msg.type === "tab-activate") {
+        const tabId = msg.tabId;
+        if (typeof tabId !== "string" || !tabId) return;
+        try {
+          await activateTab(session, tabId);
+        } catch (err) {
+          log(`tab-activate failed ${session.id}: ${err.message || err}`);
+        }
+      } else if (msg.type === "tab-close") {
+        const tabId = msg.tabId;
+        if (typeof tabId !== "string" || !tabId) return;
+        try {
+          await closeTab(session, tabId);
+        } catch (err) {
+          log(`tab-close failed ${session.id}: ${err.message || err}`);
         }
       }
     } catch { /* a failed input must not kill the socket */ }
@@ -1127,7 +1489,7 @@ wss.on("connection", async (ws, req) => {
     session.viewers.delete(ws);
     log(`viewer disconnected ${sid}`);
     if (session.viewers.size === 0) {
-      try { await stopScreencast(session); } catch { /* ignore */ }
+      try { await stopScreencast(activeTab(session)); } catch { /* ignore */ }
     }
   });
 });

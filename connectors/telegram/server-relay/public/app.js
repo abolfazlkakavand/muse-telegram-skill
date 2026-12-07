@@ -31,6 +31,55 @@
   var btnKbd = document.getElementById("btn-kbd");
   var btnMuse = document.getElementById("btn-muse");
   var btnReconnect = document.getElementById("btn-reconnect");
+  var btnBack = document.getElementById("btn-back");
+  var btnReload = document.getElementById("btn-reload");
+  var btnForward = document.getElementById("btn-forward");
+  var btnMenu = document.getElementById("btn-menu");
+  var menu = document.getElementById("menu");
+  var menuOpen = document.getElementById("menu-open");
+  var menuMuse = document.getElementById("menu-muse");
+  var menuReconnect = document.getElementById("menu-reconnect");
+  var addr = document.getElementById("addr");
+  var tabsEl = document.getElementById("tabs");
+  var currentUrl = "";
+  var tabs = [];
+
+  // Tab strip, Chrome style: one button per tab (title + close ×)
+  // plus a ＋ for a new tab. The relay sends the list with every
+  // state message and after every tab change.
+  function renderTabs() {
+    tabsEl.innerHTML = "";
+    tabs.forEach(function (t) {
+      var el = document.createElement("div");
+      el.className = "tab" + (t.active ? " active" : "");
+      var label = document.createElement("span");
+      label.className = "t";
+      label.textContent = t.title
+        || (t.url && t.url !== "about:blank" ? t.url : "تب جدید");
+      el.appendChild(label);
+      var x = document.createElement("button");
+      x.className = "x";
+      x.type = "button";
+      x.textContent = "×";
+      x.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        send({ type: "tab-close", tabId: t.id });
+      });
+      el.appendChild(x);
+      el.addEventListener("click", function () {
+        if (!t.active) send({ type: "tab-activate", tabId: t.id });
+      });
+      tabsEl.appendChild(el);
+    });
+    var plus = document.createElement("button");
+    plus.className = "newtab";
+    plus.type = "button";
+    plus.textContent = "＋";
+    plus.addEventListener("click", function () {
+      send({ type: "tab-new" });
+    });
+    tabsEl.appendChild(plus);
+  }
 
   var ws = null;
   var retries = 0;
@@ -59,7 +108,22 @@
     return {
       x: Math.round((ev.clientX - ox) * scale),
       y: Math.round((ev.clientY - oy) * scale),
+      scale: scale,
     };
+  }
+
+  // A finger tap lands a little below where the eye aims: the contact
+  // patch of a fingertip sits below the aimed point on the glass, and
+  // the WebView reports the patch centre. Lift touch points up in
+  // screen space before mapping, so a tap lands where the finger
+  // points. Mouse pointers are precise and get no lift.
+  var TOUCH_LIFT_SCREEN_PX = 10;
+
+  function touchPoint(ev) {
+    var p = viewPoint(ev);
+    p.y = Math.max(0,
+      p.y - Math.round(TOUCH_LIFT_SCREEN_PX * p.scale));
+    return p;
   }
 
   function send(obj) {
@@ -109,6 +173,15 @@
         control = msg.control || control;
         setWho();
         setStatus(connected ? "وصل شد" : "قطع شد", connected ? "on" : "user");
+        if (typeof msg.url === "string") {
+          currentUrl = msg.url;
+          // Do not clobber text the user is typing right now.
+          if (document.activeElement !== addr) addr.value = msg.url;
+        }
+        if (Array.isArray(msg.tabs)) {
+          tabs = msg.tabs;
+          renderTabs();
+        }
       }
     };
 
@@ -158,7 +231,8 @@
 
   view.addEventListener("pointerdown", function (ev) {
     ev.preventDefault();
-    var p = viewPoint(ev);
+    closeMenu();
+    var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       activePointers.set(ev.pointerId, p);
       try { view.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
@@ -168,7 +242,7 @@
     }
   });
   view.addEventListener("pointerup", function (ev) {
-    var p = viewPoint(ev);
+    var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       if (!activePointers.has(ev.pointerId)) return;
       activePointers.delete(ev.pointerId);
@@ -180,7 +254,7 @@
   });
   view.addEventListener("pointercancel", function (ev) {
     if (ev.pointerType === "touch" && activePointers.has(ev.pointerId)) {
-      var p = viewPoint(ev);
+      var p = touchPoint(ev);
       activePointers.delete(ev.pointerId);
       send({ type: "touch", kind: "touchCancel",
         points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
@@ -191,7 +265,7 @@
     var t = Date.now();
     if (t - lastMove < 33) return;
     lastMove = t;
-    var p = viewPoint(ev);
+    var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       if (!activePointers.has(ev.pointerId)) return;
       activePointers.set(ev.pointerId, p);
@@ -223,6 +297,7 @@
   });
   document.addEventListener("keydown", function (ev) {
     if (document.activeElement === kbd) return;
+    if (document.activeElement === addr) return;
     if (ev.key === "Enter" || ev.key === "Escape" || ev.key === "Tab"
         || ev.key.indexOf("Arrow") === 0) {
       send({ type: "key", key: ev.key, code: ev.code || ev.key });
@@ -231,20 +306,78 @@
 
   btnKbd.addEventListener("click", function () { kbd.focus(); });
 
-  btnMuse.addEventListener("click", function () {
+  // Browser controls, like the buttons on a computer browser: back,
+  // forward and refresh. Always enabled in v1 — back with an empty
+  // history is a Chrome no-op. Any tap takes control for the user.
+  btnBack.addEventListener("click", function () {
+    send({ type: "action", action: "back" });
+  });
+  btnReload.addEventListener("click", function () {
+    send({ type: "action", action: "reload" });
+  });
+  btnForward.addEventListener("click", function () {
+    send({ type: "action", action: "forward" });
+  });
+
+  function returnToMuse() {
     send({ type: "control", control: "muse" });
     control = "muse";
     setWho();
     if (tg && tg.sendData) {
       try { tg.sendData("control:muse"); } catch (e) { /* older client */ }
     }
-  });
+  }
 
-  btnReconnect.addEventListener("click", function () {
+  function reconnect() {
     retries = 0;
     try { if (ws) ws.close(); } catch (e) { /* ignore */ }
     connect();
+  }
+
+  function closeMenu() { menu.style.display = "none"; }
+
+  btnMenu.addEventListener("click", function (ev) {
+    ev.stopPropagation();
+    menu.style.display = menu.style.display === "none" ? "block" : "none";
   });
+  document.addEventListener("click", function () { closeMenu(); });
+  menuMuse.addEventListener("click", function () {
+    closeMenu();
+    returnToMuse();
+  });
+  menuReconnect.addEventListener("click", function () {
+    closeMenu();
+    reconnect();
+  });
+  menuOpen.addEventListener("click", function () {
+    closeMenu();
+    // Open the current page in the phone's own browser (Telegram
+    // opens the link outside the WebApp; older clients fall back to
+    // window.open). The relay is never involved.
+    var u = currentUrl;
+    if (!u) return;
+    if (tg && tg.openLink) {
+      try { tg.openLink(u); } catch (e) { /* ignore */ }
+    } else {
+      try { window.open(u, "_blank"); } catch (e) { /* ignore */ }
+    }
+  });
+
+  // Address bar: a native input, so the phone keyboard opens on it
+  // directly. Enter navigates the active tab (URL or search words —
+  // the relay resolves it) and dismisses the keyboard.
+  addr.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Enter") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    var v = addr.value;
+    if (v && v.trim()) send({ type: "navigate", url: v });
+    addr.blur();
+  });
+
+  btnMuse.addEventListener("click", function () { returnToMuse(); });
+
+  btnReconnect.addEventListener("click", function () { reconnect(); });
 
   // The socket dies when the WebApp is minimized or Telegram goes to
   // the background — and timers are throttled there, so the backoff
