@@ -212,6 +212,7 @@ class TestServerBrowserCli(W):
 
 class _RelayHandler(BaseHTTPRequestHandler):
     seen = []
+    seen_ua = []
 
     def log_message(self, *a):
         pass
@@ -222,11 +223,29 @@ class _RelayHandler(BaseHTTPRequestHandler):
         _RelayHandler.seen.append(
             (self.command, self.path,
              self.headers.get("Authorization"), body))
+        _RelayHandler.seen_ua.append(self.headers.get("User-Agent"))
         if self.headers.get("Authorization") != "Bearer test-secret-123456":
             self.send_response(401)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"error": "unauthorized"}')
+            return
+        if self.path.endswith("/refresh-token"):
+            sid = self.path.split("/")[2]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(
+                {"session_id": sid, "token": "fresh-token-789",
+                 "app_url": (f"http://127.0.0.1:{self.server.server_address[1]}"
+                             f"/app/?s={sid}&t=fresh-token-789")}).encode())
+            return
+        if "/sessions/gone/" in self.path:
+            # A session the relay no longer knows (e.g. it restarted).
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "session not found"}')
             return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -248,15 +267,16 @@ class TestRelayCall(W):
                                        daemon=True)
         self.thread.start()
         _RelayHandler.seen.clear()
+        _RelayHandler.seen_ua.clear()
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
         super().tearDown()
 
-    def _configure(self, secret="test-secret-123456"):
+    def _configure(self, secret="test-secret-123456", scheme="http"):
         self.run_cli("config", "set", "relay_url",
-                     f"http://127.0.0.1:{self.port}")
+                     f"{scheme}://127.0.0.1:{self.port}")
         with mock.patch("sys.stdin", io.StringIO(secret)):
             self.run_cli("server-browser", "set-secret")
 
@@ -272,6 +292,10 @@ class TestRelayCall(W):
         method, path, auth, _ = _RelayHandler.seen[0]
         self.assertEqual((method, path), ("POST", "/sessions"))
         self.assertEqual(auth, "Bearer test-secret-123456")
+        # The relay sits behind Cloudflare, which refuses the default
+        # Python-urllib user agent (error 1010), so the client must
+        # identify as a browser.
+        self.assertTrue(_RelayHandler.seen_ua[0].startswith("Mozilla/5.0"))
 
     def test_call_without_relay_url_is_a_usage_error(self):
         code, _, err = self.run_cli("server-browser", "call",
@@ -353,3 +377,279 @@ class TestLiveModeDocs(W):
             self.assertLessEqual(len(data.encode("utf-8")), 64, data)
             kb = tg._buttons([f"X|cb:{data}"])
             self.assertEqual(kb["inline_keyboard"][0][0]["callback_data"], data)
+
+
+class TestOpenmebrowserNative(W):
+    """Native /openmebrowser: the watchman answers in-process (zero wake,
+    zero tokens) with a WebApp button for the open live session."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _RelayHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+        _RelayHandler.seen.clear()
+        _RelayHandler.seen_ua.clear()
+        self.pair()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def _configure(self, secret="test-secret-123456", scheme="http"):
+        self.run_cli("config", "set", "relay_url",
+                     f"{scheme}://127.0.0.1:{self.port}")
+        with mock.patch("sys.stdin", io.StringIO(secret)):
+            self.run_cli("server-browser", "set-secret")
+
+    def _open_session(self, token="tok"):
+        code, res, _ = self.run_cli(
+            "server-browser", "set", "--session-id", "s-1",
+            "--token", token, "--url", "https://example.com",
+            "--title", "Example", "--control", "muse", "--chat-id", "111")
+        self.assertEqual(code, 0)
+
+    def _tap_openmebrowser(self):
+        self.fake.updates.append(msg(10, 111, "/openmebrowser"))
+        code, res, _ = self.watch()
+        return code, res
+
+    def _sent_button_url(self):
+        for sent in self.fake.sent:
+            markup = sent.get("reply_markup") or {}
+            for row in markup.get("inline_keyboard") or []:
+                for btn in row:
+                    if "web_app" in btn:
+                        return btn["web_app"]["url"]
+        return None
+
+    def test_open_session_with_fresh_token_sends_the_button_at_once(self):
+        # https relay_url (like production): the real WebApp button.
+        self._configure(scheme="https")
+        self._open_session()
+        code, res = self._tap_openmebrowser()
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")  # native: no wake
+        self.assertEqual(
+            self._sent_button_url(),
+            f"https://127.0.0.1:{self.port}/app/?s=s-1&t=tok")
+        self.assertFalse(any(p.endswith("/refresh-token")
+                             for _, p, _, _ in _RelayHandler.seen))
+
+    def test_stale_token_is_refreshed_before_the_button(self):
+        import time as _time
+        # http loopback relay_url: the refresh call works, but a WebApp
+        # button needs https, so the fresh link goes as plain text.
+        self._configure()
+        self._open_session()
+        sb = dict(tg.load_state()["server_browser"])
+        sb["token_at"] = _time.time() - 7200  # 2h old: past the 110-min line
+        self.put_state(server_browser=sb)
+        code, res = self._tap_openmebrowser()
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")
+        self.assertTrue(any(p.endswith("/refresh-token")
+                            for _, p, _, _ in _RelayHandler.seen))
+        self.assertIsNone(self._sent_button_url())
+        self.assertTrue(any(
+            f"/app/?s=s-1&t=fresh-token-789" in (s.get("text") or "")
+            for s in self.fake.sent))
+        self.assertEqual(tg.load_state()["server_browser"]["token"],
+                         "fresh-token-789")
+
+    def test_no_session_open_says_to_open_it_with_browser_first(self):
+        self._configure()
+        code, res = self._tap_openmebrowser()
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")
+        self.assertIsNone(self._sent_button_url())
+        self.assertTrue(any("باز نیست" in (s.get("text") or "")
+                            for s in self.fake.sent))
+
+    def test_relay_not_configured_says_it_is_not_connected(self):
+        code, res = self._tap_openmebrowser()
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")
+        self.assertIsNone(self._sent_button_url())
+        self.assertTrue(any("وصل نیست" in (s.get("text") or "")
+                            for s in self.fake.sent))
+
+    def test_openmebrowser_in_a_group_is_ignored(self):
+        self._configure()
+        self._open_session()
+        self.pair(chat=-100, uid=2, sender=111)
+        self.run_cli("groupmode", "--chat-id", "-100", "--mode", "everyone")
+        self.fake.updates.append(msg(11, -100, "/openmebrowser", sender=111))
+        _, res, _ = self.watch()
+        self.assertEqual(res["event"], "idle")
+        self.assertIsNone(self._sent_button_url())
+
+    def test_menu_includes_openmebrowser_only_when_relay_configured(self):
+        code, res, _ = self.run_cli("setcommands")
+        self.assertEqual((code, res["count"]), (0, 14))
+        self.assertNotIn("openmebrowser", res["commands"])
+        self.assertNotIn("closemebrowser", res["commands"])
+        self._configure()
+        code, res, _ = self.run_cli("setcommands")
+        self.assertEqual((code, res["count"]), (0, 16))
+        self.assertIn("openmebrowser", res["commands"])
+        self.assertIn("closemebrowser", res["commands"])
+        set_calls = [b for m, b, _ in self.fake.calls
+                     if m == "setMyCommands"]
+        self.assertEqual(len(set_calls[-1]["commands"]), 16)
+        self.assertIn("openmebrowser", [c["command"]
+                                    for c in set_calls[-1]["commands"]])
+        self.assertIn("closemebrowser", [c["command"]
+                                     for c in set_calls[-1]["commands"]])
+
+
+class TestClosemebrowserNative(W):
+    """Native /closemebrowser: the watchman answers in-process (zero wake,
+    zero tokens), closes the relay session and clears the local state.
+    The tap IS the order: no second confirmation."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _RelayHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+        _RelayHandler.seen.clear()
+        _RelayHandler.seen_ua.clear()
+        self.pair()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def _configure(self, secret="test-secret-123456", scheme="http"):
+        self.run_cli("config", "set", "relay_url",
+                     f"{scheme}://127.0.0.1:{self.port}")
+        with mock.patch("sys.stdin", io.StringIO(secret)):
+            self.run_cli("server-browser", "set-secret")
+
+    def _open_session(self, token="tok", sid="s-1"):
+        code, res, _ = self.run_cli(
+            "server-browser", "set", "--session-id", sid,
+            "--token", token, "--url", "https://example.com",
+            "--title", "Example", "--control", "muse", "--chat-id", "111")
+        self.assertEqual(code, 0)
+
+    def _tap_closemebrowser(self):
+        self.fake.updates.append(msg(10, 111, "/closemebrowser"))
+        code, res, _ = self.watch()
+        return code, res
+
+    def test_close_with_open_session_closes_the_relay_and_clears_state(self):
+        self._configure()
+        self._open_session()
+        code, res = self._tap_closemebrowser()
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")  # native: no wake
+        self.assertTrue(any(m == "POST" and p == "/sessions/s-1/close"
+                            for m, p, _, _ in _RelayHandler.seen))
+        sb = tg.load_state()["server_browser"]
+        self.assertIsNone(sb["session_id"])
+        self.assertIsNone(sb["token"])
+        self.assertEqual(sb["secret"], "test-secret-123456")
+        self.assertTrue(any("بسته شد" in (s.get("text") or "")
+                            for s in self.fake.sent))
+
+    def test_close_with_no_session_open_says_nothing_to_close(self):
+        self._configure()
+        code, res = self._tap_closemebrowser()
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")
+        self.assertFalse(any("/close" in p for _, p, _, _ in _RelayHandler.seen))
+        self.assertTrue(any("باز نیست" in (s.get("text") or "")
+                            for s in self.fake.sent))
+
+    def test_close_with_relay_not_configured_says_it_is_not_connected(self):
+        code, res = self._tap_closemebrowser()
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")
+        self.assertFalse(any("/close" in p for _, p, _, _ in _RelayHandler.seen))
+        self.assertTrue(any("وصل نیست" in (s.get("text") or "")
+                            for s in self.fake.sent))
+
+    def test_close_when_relay_says_404_clears_state_anyway(self):
+        self._configure()
+        self._open_session(sid="gone")
+        code, res = self._tap_closemebrowser()
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")
+        self.assertTrue(any(m == "POST" and p == "/sessions/gone/close"
+                            for m, p, _, _ in _RelayHandler.seen))
+        self.assertIsNone(tg.load_state()["server_browser"]["session_id"])
+        self.assertTrue(any("بسته شد" in (s.get("text") or "")
+                            for s in self.fake.sent))
+
+    def test_closemebrowser_in_a_group_is_ignored(self):
+        self._configure()
+        self._open_session()
+        self.pair(chat=-100, uid=2, sender=111)
+        self.run_cli("groupmode", "--chat-id", "-100", "--mode", "everyone")
+        self.fake.updates.append(msg(11, -100, "/closemebrowser", sender=111))
+        _, res, _ = self.watch()
+        self.assertEqual(res["event"], "idle")
+        self.assertFalse(any("/close" in p for _, p, _, _ in _RelayHandler.seen))
+        self.assertEqual(tg.load_state()["server_browser"]["session_id"], "s-1")
+
+
+class TestReadmeServerBrowser(W):
+    """The README's live-browser section and the setup guide agree:
+    two ways first, the port rule, the Cloudflare proxy dance, and the
+    2053 direct-TLS path."""
+
+    def test_readme_has_the_live_browser_section_with_two_ways(self):
+        readme = read("README.md")
+        self.assertIn("Live browser on your own server", readme)
+        self.assertIn("Do it with Muse", readme)
+        self.assertIn("Follow the steps below yourself", readme)
+        # The Muse way comes first.
+        self.assertLess(readme.index("Do it with Muse"),
+                        readme.index("Follow the steps below yourself"))
+
+    def test_readme_states_the_port_rule(self):
+        readme = read("README.md")
+        for needle in ("443 is preferred", "8443 or 2053",
+                       "7443 does NOT work",
+                       "443, 2053, 2083, 2087, 2096, 8443",
+                       "Xray already owns 443"):
+            self.assertIn(needle, readme, needle)
+
+    def test_readme_covers_the_cloudflare_dance_and_full_not_strict(self):
+        readme = read("README.md")
+        for needle in ("DNS only", "Proxied", "certbot",
+                       "do NOT switch the zone to **Full (strict)**",
+                       "WebSockets: On"):
+            self.assertIn(needle, readme, needle)
+
+    def test_readme_covers_the_whole_install(self):
+        readme = read("README.md")
+        for needle in ("more than 1 GB RAM free",
+                       "google-chrome-stable_current_amd64.deb",
+                       "setup_22.x", "/etc/ssl/browser-relay",
+                       "openssl rand -hex 32",
+                       "muse-browser-relay.service",
+                       "RELAY_SECRET", "config set relay_url",
+                       "server-browser set-secret",
+                       "server-browser call GET /health"):
+            self.assertIn(needle, readme, needle)
+
+    def test_guide_agrees_with_the_readme(self):
+        guide = read("connectors", "telegram", "docs",
+                     "server-browser-setup.md")
+        for needle in ("2053", "/etc/ssl/browser-relay",
+                       "renewal-hooks/deploy",
+                       "do NOT switch the zone to",
+                       "Full (strict)", "Xray",
+                       "443, 2053, 2083, 2087, 2096, 8443",
+                       "DNS only", "error 1010", "_relay_opener",
+                       "RELAY_HOST=0.0.0.0"):
+            self.assertIn(needle, guide, needle)

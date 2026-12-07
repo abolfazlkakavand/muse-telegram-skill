@@ -8,7 +8,7 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 - Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when messages arrive (batched within a few seconds, delivered at least once).
 - Text (including standard Markdown converted to Telegram HTML via `--format md`), photos and documents both ways, reply/forward/album context, URL and interactive callback buttons, edit, delete, reactions.
 - Scheduled reminders and wake-ups (`schedule add/list/remove`): static reminders cost zero tokens; wake schedules trigger Muse on time.
-- 14-command bot menu synced automatically via `setMyCommands`: `/start`, `/pair`, `/status`, `/stop`, `/new`, `/help`, `/chats`, `/events`, `/memory`, `/clear`, `/used`, `/task`, `/alarms`, `/browser`.
+- 14-command bot menu by default (16 when the server browser is connected) synced automatically via `setMyCommands`: `/start`, `/pair`, `/status`, `/stop`, `/new`, `/help`, `/chats`, `/events`, `/memory`, `/clear`, `/used`, `/task`, `/alarms`, `/browser`, plus `/openmebrowser` and `/closemebrowser` (the last two appear only when the server browser is connected).
 - Group controls: only the owner can add the bot (unauthorized adds leave immediately), three per-group modes (`owner`, `everyone`, `allowlist`), `/muse` trigger filter to avoid wasting tokens on normal group chat, and hourly rate limits. When the owner adds the bot, it first asks what Muse's job in the group is: answering questions or group control.
 - Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.
 - Long-chat protection: after about 50 messages Muse saves a short memory and continues in a fresh chat, so each wake-up stays cheap. It asks first: it warns you with buttons, you can postpone the change by 10 or 20 messages, and you choose whether the fresh chat gets a full summary or only the main memory.
@@ -41,6 +41,144 @@ Follow the skill's Auth section: open the secure credential form for my bot toke
 
 **Main chat or side chat?** If you want the main chat to stay clean, open a dedicated side chat and connect the bot there (step 5). If you want all your work — in the app and in Telegram — to reach each other and be one, connect the bot to the main chat instead.
 
+## Live browser on your own server
+
+Besides the screenshot browser above, you can run a **live** browser on your own server and drive it from Telegram: you watch the page live in a WebApp, tap and type in it directly (including passwords — they never go through chat), and Muse drives it too until you take over. One tap on `/openmebrowser` reopens it with no Muse wake at all.
+
+**Two ways to set it up — pick one:**
+
+1. **Do it with Muse (recommended).** Tell Muse "connect the live browser" and follow along: Muse guides you step by step from your phone and fixes it if you hit a problem. This is the easy way.
+2. **Follow the steps below yourself**, then connect the bot (or tell Muse). The full guide with every command is in [connectors/telegram/docs/server-browser-setup.md](connectors/telegram/docs/server-browser-setup.md) — this section is the friendly version of the same steps, and both agree.
+
+**What you need:** a server with **Ubuntu 24** and **more than 1 GB RAM free** (the bigger of your servers — Chrome alone takes 300–500 MB), a **domain** you control (a subdomain is enough), and **Termius** on your phone for SSH. Nothing here touches the Telegram bot or the Muse VM — everything runs on your server.
+
+### 1. The port rule — read this first
+
+The relay needs **one main HTTPS port free** on your server:
+
+- **443 is preferred** — the cleanest URL (`https://browser.example.com`, no port in sight) and no network ever blocks it.
+- **If 443 is busy, use 8443 or 2053** — both work fine behind the Cloudflare proxy.
+- **7443 does NOT work behind the Cloudflare proxy.** Cloudflare's HTTPS ports are only **443, 2053, 2083, 2087, 2096, 8443**. With the proxy off (DNS only) any free port works, but behind the proxy you must pick from that list.
+- **If 443 is already used by something else, that is fine** — for example Xray already owns 443 on many servers. Just use 2053 (or 8443) with direct TLS; no nginx sharing is needed and the other service is untouched.
+
+The examples below use port **2053** and subdomain `browser.example.com` — replace them with your port and subdomain.
+
+### 2. Subdomain + the Cloudflare dance
+
+1. In Cloudflare (or your DNS), create an `A` record for the subdomain pointing at the server's IP, with the proxy **ON** (orange cloud).
+2. To get the certificate, the proxy must be **OFF** for a moment: set the record to **DNS only** (grey cloud). Let's Encrypt checks the domain directly, and it cannot do that through the proxy.
+3. Get the certificate (step 5 below), then set the record back to **Proxied** (orange cloud) and leave it there.
+
+Also: leave **SSL/TLS → Overview on "Full"** — do NOT switch the zone to **Full (strict)**. That setting applies to your whole domain, and it would break any other subdomain whose origin has no valid certificate. "Full" is enough here: the relay's own certificate is valid and the connection is still encrypted. And **Network → WebSockets: On** (it is on by default).
+
+### 3. Chrome
+
+```sh
+sudo apt update && sudo apt install -y wget gnupg
+wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+sudo apt install -y ./google-chrome-stable_current_amd64.deb
+google-chrome --version   # check: prints a version like 158.x
+```
+
+### 4. Node.js 22
+
+```sh
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+node --version            # check: prints v22.x
+```
+
+### 5. Certificate (proxy OFF, port 80 free)
+
+```sh
+sudo apt install -y certbot
+sudo certbot certonly --standalone -d browser.example.com
+```
+
+certbot asks for an email (for expiry notices). It saves the certificate at `/etc/letsencrypt/live/browser.example.com/fullchain.pem` (+ `privkey.pem`). **Now set the Cloudflare record back to Proxied (orange cloud).**
+
+### 6. Relay code + secret
+
+```sh
+cd ~
+git clone -b claude-phase-4 https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay
+cd browser-relay/connectors/telegram/server-relay
+npm install
+openssl rand -hex 32   # the relay secret — SAVE it, you paste it to Muse once (step 9)
+```
+
+### 7. Certificate copy (the relay cannot read root's files)
+
+The Let's Encrypt files are root-only and the relay runs as your user, so copy them and refresh the copy on every renewal:
+
+```sh
+sudo mkdir -p /etc/ssl/browser-relay
+sudo cp /etc/letsencrypt/live/browser.example.com/fullchain.pem /etc/ssl/browser-relay/
+sudo cp /etc/letsencrypt/live/browser.example.com/privkey.pem /etc/ssl/browser-relay/
+sudo chown -R $USER:$USER /etc/ssl/browser-relay
+sudo chmod 600 /etc/ssl/browser-relay/privkey.pem
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/browser-relay.sh > /dev/null <<'EOF'
+#!/bin/sh
+cp /etc/letsencrypt/live/browser.example.com/fullchain.pem /etc/ssl/browser-relay/
+cp /etc/letsencrypt/live/browser.example.com/privkey.pem /etc/ssl/browser-relay/
+chown -R ubuntu:ubuntu /etc/ssl/browser-relay
+chmod 600 /etc/ssl/browser-relay/privkey.pem
+systemctl restart muse-browser-relay
+EOF
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/browser-relay.sh
+```
+
+(Replace `ubuntu` in the hook with your SSH login name if it is different.)
+
+### 8. Systemd service + firewall
+
+Create `/etc/systemd/system/muse-browser-relay.service` (replace `USERNAME` with your SSH login name, `browser.example.com` with your subdomain, and the secret with the one from step 6):
+
+```ini
+[Unit]
+Description=Muse Telegram live browser relay
+After=network.target
+
+[Service]
+Type=simple
+User=USERNAME
+WorkingDirectory=/home/USERNAME/browser-relay/connectors/telegram/server-relay
+Environment=RELAY_HOST=0.0.0.0
+Environment=RELAY_PORT=2053
+Environment=RELAY_PUBLIC_URL=https://browser.example.com:2053
+Environment=RELAY_SECRET=PASTE_THE_SECRET_HERE
+Environment=RELAY_TLS_CERT=/etc/ssl/browser-relay/fullchain.pem
+Environment=RELAY_TLS_KEY=/etc/ssl/browser-relay/privkey.pem
+Environment=CHROME_BIN=google-chrome
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now muse-browser-relay
+sudo ufw allow 2053/tcp
+sudo ufw allow 80/tcp   # only for certbot renewals
+```
+
+If your server is on a cloud panel (for example AWS Lightsail), open the same port in its firewall too. Check the relay answers: `curl -sk https://127.0.0.1:2053/health` should show `{"ok":true,"chrome":true,...}`.
+
+### 9. Connect the skill
+
+In the Muse chat (private, never in a group):
+
+1. `config set relay_url https://browser.example.com:2053`
+2. `server-browser set-secret` — paste the secret from step 6 on stdin (the command never prints it back).
+3. `server-browser call GET /health` — check: `{"ok":true,"chrome":true,...}`
+
+Then say «مرورگر زنده رو باز کن» to the bot and test it live: Muse drives it, you take over by tapping in the WebApp, you close the WebApp and tap the button again to reconnect to the same browser, and you type a password in the WebApp — it goes straight to the browser, never through chat. Afterwards `/openmebrowser` reopens the same live browser with one tap and no Muse wake; `/closemebrowser` closes it the same way.
+
+**If the skill cannot reach the relay:** the relay sits behind Cloudflare, which refuses the default Python user agent — the skill sends a browser user agent and goes through the Muse VM's proxy. If a relay call fails, check the relay log first (`sudo journalctl -u muse-browser-relay -n 50`), then tell Muse the exact error. Never paste the relay secret in chat.
+
 ## Using it
 
 | You say | What happens |
@@ -63,7 +201,7 @@ Messages arrive immediately by default — each message wakes Muse at once, with
 
 ## Tips
 
-- **Bot menu:** The 11 commands above are synced automatically on install/connect (`doctor`, `pair`, `watch`) and can be re-pushed with `setcommands`. As a manual fallback, open `@BotFather`, send `/setcommands`, choose your bot, and paste the 11 commands (`start`, `pair`, `status`, `stop`, `new`, `help`, `chats`, `events`, `memory`, `clear`, `used`).
+- **Bot menu:** The commands above are synced automatically on install/connect (`doctor`, `pair`, `watch`) and can be re-pushed with `setcommands`. As a manual fallback, open `@BotFather`, send `/setcommands`, choose your bot, and paste the commands (`start`, `pair`, `status`, `stop`, `new`, `help`, `chats`, `events`, `memory`, `clear`, `used`, `task`, `alarms`, `browser`, `openmebrowser`, `closemebrowser` — the last two only when the server browser is connected; 14 by default, 16 with a server).
 - **Groups:** If you do not want group use, in `@BotFather` send `/setjoingroups`, pick your bot and choose **Disable**. To use groups, set `/setjoingroups` to **Enable** — only the owner can add the bot; if anyone else adds it, the bot leaves immediately (`leaveChat`) and notifies you privately. When you add the bot, it auto-pairs the group in `owner` mode and first asks privately what Muse's job in the group is: answering questions or group control. For answering questions it then asks privately whether to answer `owner`, `everyone`, or `allowlist` (also changeable via `groupmode`). For group control you write the tasks in one message, one per line: a periodic report or summary, answering repeated questions, or reminders. Muse schedules them, rejects anything else (deleting messages, banning, changing settings), and a repeated-question task only works when the group mode is `everyone` or `allowlist`. In all three modes (including existing groups), only messages containing `/muse` reach Muse — regular group chat is ignored with zero token cost. Make the bot a group admin (or disable `/setprivacy` in `@BotFather`) so `/muse` works mid-message as well as at the start. A group paired with an older version has no recorded owner and hears nobody until you pair it once more: ask Muse to pair, then send the new `/pair` code from that group.
 - **Schedules:** Set your timezone first (`config set timezone Asia/Tehran`), then add one-shot (`--at`), daily (`--daily`), or weekly (`--weekly`) reminders. Note that `/stop` and chat rotation pause scheduled reminders until the watchman starts again (reminders delayed up to 6 hours are sent with a delayed tag; older ones are dropped/skipped).
 - **Tokens:** idle costs nothing. Each wake-up is one agent turn, and the longer the chat, the dearer a wake-up. Lower the rotation limit with "set the Telegram skill config rotate_after to 30" if you want cheaper chats; you can also send `/new` any time.

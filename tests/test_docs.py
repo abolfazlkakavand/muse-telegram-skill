@@ -129,8 +129,19 @@ class TestDocs(unittest.TestCase):
              "browser"])
         for doc in ("README.md", os.path.join("connectors", "telegram", "SKILL.md")):
             text = read(doc)
-            for cmd in cmds:
+            for cmd in cmds + ["openmebrowser", "closemebrowser"]:
                 self.assertIn(f"/{cmd}", text, (doc, cmd))
+        # /openmebrowser and /closemebrowser are conditional: they join
+        # the menu only when the server browser is configured (relay_url
+        # set). A default install shows 14 commands, 16 with a server.
+        self.assertEqual(
+            [c["command"] for c in tg._effective_bot_commands({"config": {}})],
+            cmds)
+        self.assertEqual(
+            [c["command"]
+             for c in tg._effective_bot_commands(
+                 {"config": {"relay_url": "https://browser.example.com"}})],
+            cmds + ["openmebrowser", "closemebrowser"])
 
     def test_phase_c_docs_cover_schedules_groups_md_callbacks_and_used(self):
         skill = read("connectors", "telegram", "SKILL.md")

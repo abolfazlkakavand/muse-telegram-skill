@@ -462,7 +462,18 @@ def _blank_server_browser():
     """
     return {"session_id": None, "token": None, "url": None,
             "title": None, "control": None, "opened_at": None,
-            "chat_id": None, "secret": None}
+            "chat_id": None, "secret": None, "token_at": None}
+
+
+def _clear_server_browser_session():
+    """Clear the live session state, keeping the stored relay secret, so
+    the owner never has to paste it again after a session ends."""
+    with state_lock():
+        st = load_state()
+        secret = (st.get("server_browser") or {}).get("secret")
+        st["server_browser"] = _blank_server_browser()
+        st["server_browser"]["secret"] = secret
+        save_state(st)
 
 
 def _blank_usage():
@@ -974,6 +985,11 @@ def _normalize_state(raw, issues=None):
             server_browser["opened_at"] = float(val) if val is not None else None
         else:
             issues.append("server_browser.opened_at")
+        val = raw_server_browser.get("token_at")
+        if val is None or _is_num(val):
+            server_browser["token_at"] = float(val) if val is not None else None
+        else:
+            issues.append("server_browser.token_at")
         cid = raw_server_browser.get("chat_id")
         if cid is None or _is_int(cid):
             server_browser["chat_id"] = cid
@@ -2497,6 +2513,32 @@ BOT_COMMANDS = [
     {"command": "alarms", "description": "Show alarms (private, wakes Muse)"},
     {"command": "browser", "description": "Open the browser with screenshots (private, wakes Muse)"},
 ]
+# /openmebrowser and /closemebrowser are NOT in the base menu: they
+# appear only when the server browser is configured (relay_url set), so
+# a default install without a server never shows them. See
+# _effective_bot_commands.
+OPENMEBROWSER_COMMAND = {"command": "openmebrowser",
+                     "description": "Open the live browser WebApp (private, no wake)"}
+CLOSEMEBROWSER_COMMAND = {"command": "closemebrowser",
+                      "description": "Close the live browser (private, no wake)"}
+# WebApp tokens live 2 hours on the relay; refresh a token older than
+# this before handing the owner a button, so the link never dies mid-tap.
+TOKEN_FRESH_SECONDS = 110 * 60
+
+
+def _effective_bot_commands(st=None):
+    """The bot menu: the base 14 commands plus /openmebrowser and
+    /closemebrowser when the server browser is configured. The menu stays
+    global (this bot has one owner): a per-chat scope would need a second
+    sync path and could leave a stale chat-scoped menu behind if the relay
+    is later disconnected, so the conditional global menu is the safer shape."""
+    cmds = list(BOT_COMMANDS)
+    if st is None:
+        st = load_state()
+    if cfg(st, "relay_url"):
+        cmds.append(dict(OPENMEBROWSER_COMMAND))
+        cmds.append(dict(CLOSEMEBROWSER_COMMAND))
+    return cmds
 MAX_DELIVERIES = 3
 HB_STALE = 120
 HOOK_COOLDOWN = 180
@@ -2522,10 +2564,10 @@ NOTE_MAX_QUOTE_CHARS = 200
 USAGE_WEEKLY_THRESHOLDS = (20, 40, 60, 80, 95, 100)
 USAGE_TOKEN_THRESHOLDS = (95, 100)
 _OWNER_CMD_RE = re.compile(
-    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms|browser)(?:@(\w+))?(?:\s+(confirm))?$")
+    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms|browser|openmebrowser|closemebrowser)(?:@(\w+))?(?:\s+(confirm))?$")
 _MUSE_RE = re.compile(r"(?i)(?:^|(?<!\w))/muse(?:@(\w+))?(?!\w)")
-_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms", "browser")
-_NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear")
+_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms", "browser", "openmebrowser", "closemebrowser")
+_NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear", "openmebrowser", "closemebrowser")
 HELP_TEXT = (
     "Owner commands:\n"
     "/start - welcome and quick help\n"
@@ -2541,7 +2583,9 @@ HELP_TEXT = (
     "/used - show weekly usage (private chat only, wakes Muse)\n"
     "/task - show active tasks (private chat only, wakes Muse)\n"
     "/alarms - show alarms (private chat only, wakes Muse)\n"
-    "/browser - open the browser with screenshots (private chat only, wakes Muse)"
+    "/browser - open the browser with screenshots (private chat only, wakes Muse)\n"
+    "/openmebrowser - open the live browser WebApp directly (private chat only, no Muse wake; only when the server browser is connected)\n"
+    "/closemebrowser - close the live browser directly (private chat only, no Muse wake; only when the server browser is connected)"
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")
@@ -2744,20 +2788,21 @@ def _remember_bot_username(username=None, *, timeout=5.0):
     return False
 
 
-def _menu_hash():
-    raw = json.dumps(BOT_COMMANDS, sort_keys=True, separators=(",", ":"))
+def _menu_hash(commands):
+    raw = json.dumps(commands, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _sync_bot_commands(force=False, *, timeout=5.0):
-    """Push BOT_COMMANDS via setMyCommands only when the menu changed (or forced)."""
-    want = _menu_hash()
-    if not force:
-        with state_lock():
-            if load_state().get("menu_hash") == want:
-                return True
+    """Push the effective bot menu via setMyCommands only when the menu changed (or forced)."""
+    with state_lock():
+        st = load_state()
+        cmds = _effective_bot_commands(st)
+        want = _menu_hash(cmds)
+        if not force and st.get("menu_hash") == want:
+            return True
     try:
-        api("setMyCommands", {"commands": BOT_COMMANDS}, timeout=timeout, retry=False)
+        api("setMyCommands", {"commands": cmds}, timeout=timeout, retry=False)
     except CliError as exc:
         if force:
             raise
@@ -2767,7 +2812,7 @@ def _sync_bot_commands(force=False, *, timeout=5.0):
         st = load_state()
         st["menu_hash"] = want
         save_state(st)
-    log_event("menu_synced", count=len(BOT_COMMANDS))
+    log_event("menu_synced", count=len(cmds))
     return True
 
 
@@ -3675,6 +3720,89 @@ def _bot_is_group_admin(chat_id, fallback=False):
     return fallback
 
 
+def _native_openmebrowser(m):
+    """Native /openmebrowser: one tap opens the live WebApp directly — no
+    wake, no tokens. The watchman answers in-process. The button carries
+    a fresh token: a stale one (tokens live 2h) is refreshed first."""
+    cid = m["chat_id"]
+    st = load_state()
+    relay_url = cfg(st, "relay_url")
+    if not relay_url:
+        _say(cid, "مرورگر روی سرور وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
+        return
+    sb = st.get("server_browser") or _blank_server_browser()
+    sid = sb.get("session_id")
+    token = sb.get("token")
+    if not sid or not token:
+        _say(cid, "مرورگر زنده باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
+        return
+    token_at = sb.get("token_at") or sb.get("opened_at")
+    if not _is_num(token_at) or time.time() - float(token_at) > TOKEN_FRESH_SECONDS:
+        try:
+            _, resp = _relay_request(
+                st, "POST", f"/sessions/{sid}/refresh-token")
+        except CliError:
+            log_event("openmebrowser_refresh_failed", session_id=sid)
+            _say(cid, "نتونستم توکن مرورگر رو تازه کنم. دوباره با /browser بازش کن.")
+            return
+        token = resp.get("token") if isinstance(resp, dict) else None
+        if not token:
+            log_event("openmebrowser_refresh_failed", session_id=sid)
+            _say(cid, "نتونستم توکن مرورگر رو تازه کنم. دوباره با /browser بازش کن.")
+            return
+        with state_lock():
+            st = load_state()
+            sb = dict(st.get("server_browser") or _blank_server_browser())
+            sb["token"] = token
+            sb["token_at"] = time.time()
+            st["server_browser"] = sb
+            save_state(st)
+    app_url = f"{relay_url.rstrip('/')}/app/?s={sid}&t={token}"
+    try:
+        markup = _buttons([f"🌐 مرورگر زنده|web_app:{app_url}"])
+    except CliError:
+        # A WebApp button needs an https URL; a loopback relay over plain
+        # http (local testing) cannot have one. The link still opens the
+        # same browser view in the phone's browser — and this never kills
+        # the watchman.
+        _say(cid, "مرورگر زنده بازه — برای ورود مستقیم این لینک رو بزن:\n" + app_url)
+        log_event("openmebrowser_sent", session_id=sid)
+        return
+    _say(cid, "مرورگر زنده بازه — برای ورود مستقیم بزن روش 👇", reply_markup=markup)
+    log_event("openmebrowser_sent", session_id=sid)
+
+
+def _native_closemebrowser(m):
+    """Native /closemebrowser: one tap closes the live browser — no
+    wake, no tokens. The tap IS the order: no second confirmation (same
+    pattern as alarm delete). The relay session is closed first, then the
+    local session state is cleared (the stored secret stays). A 404 from
+    the relay means the session is already gone (for example the relay
+    restarted) — the local state is cleared anyway."""
+    cid = m["chat_id"]
+    st = load_state()
+    relay_url = cfg(st, "relay_url")
+    if not relay_url:
+        _say(cid, "مرورگر روی سرور وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
+        return
+    sb = st.get("server_browser") or _blank_server_browser()
+    sid = sb.get("session_id")
+    if not sid:
+        _say(cid, "مرورگر زنده باز نیست — چیزی برای بستن نیست.")
+        return
+    try:
+        _relay_request(st, "POST", f"/sessions/{sid}/close")
+    except CliError as e:
+        if "HTTP 404" not in str(e):
+            log_event("closemebrowser_close_failed", session_id=sid)
+            _say(cid, "نتونستم مرورگر رو ببندم. دوباره امتحان کن یا از میوز بخواه.")
+            return
+        log_event("closemebrowser_already_closed", session_id=sid)
+    _clear_server_browser_session()
+    log_event("closemebrowser_closed", session_id=sid)
+    _say(cid, "مرورگر زنده بسته شد ✅")
+
+
 def _effects(fresh, natives, dropped, paired, ack_mode):
     """Side effects that need no model. Returns True when /stop was received."""
     stop = False
@@ -3848,6 +3976,10 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
         elif kind == "memory":
             mem = _read_memory_text().strip()
             _say(m["chat_id"], mem if mem else "Memory is empty.")
+        elif kind == "openmebrowser":
+            _native_openmebrowser(m)
+        elif kind == "closemebrowser":
+            _native_closemebrowser(m)
         else:
             pending = _waiting_count(load_state())
             text = "Watchman stopped. Ask Muse to turn Telegram mode on again."
@@ -5024,6 +5156,31 @@ def _public_server_browser(sb):
     return sb
 
 
+_RELAY_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+
+def _relay_opener():
+    """Opener for relay calls. The Muse VM reaches the internet only
+    through an authenticated egress proxy, and Cloudflare refuses the
+    default Python-urllib user agent (error 1010) — so relay calls go
+    through the environment proxy with its credentials and identify as a
+    browser. Localhost (tests) bypasses the proxy via no_proxy."""
+    handlers = [urllib.request.ProxyHandler()]
+    for var in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
+        raw = os.environ.get(var, "")
+        if not raw:
+            continue
+        parts = urllib.parse.urlparse(raw)
+        if parts.username and parts.password and parts.hostname:
+            auth = urllib.request.ProxyBasicAuthHandler()
+            auth.add_password("proxy", parts.hostname,
+                              parts.username, parts.password)
+            handlers.append(auth)
+        break
+    return urllib.request.build_opener(*handlers)
+
+
 def _relay_request(st, method, path, data=None, timeout=15.0):
     """One authenticated call to the owner's relay. The agent never sees
     the relay secret: this function reads it from state and sends it as a
@@ -5043,9 +5200,10 @@ def _relay_request(st, method, path, data=None, timeout=15.0):
     req = urllib.request.Request(
         url, data=body, method=method,
         headers={"Authorization": "Bearer " + secret,
-                 "Content-Type": "application/json"})
+                 "Content-Type": "application/json",
+                 "User-Agent": _RELAY_USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _relay_opener().open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8") or "{}"
             try:
                 return resp.status, json.loads(raw)
@@ -5088,6 +5246,7 @@ def cmd_server_browser(a):
             sb["session_id"] = a.session_id.strip()
             if a.token is not None:
                 sb["token"] = a.token
+                sb["token_at"] = time.time()
             if a.url is not None:
                 sb["url"] = a.url
             if a.title is not None:
@@ -5104,12 +5263,7 @@ def cmd_server_browser(a):
     if a.action == "clear":
         # Clears the session only: the relay secret stays stored, so the
         # owner does not have to paste it again after every session.
-        with state_lock():
-            st = load_state()
-            secret = (st.get("server_browser") or {}).get("secret")
-            st["server_browser"] = _blank_server_browser()
-            st["server_browser"]["secret"] = secret
-            save_state(st)
+        _clear_server_browser_session()
         log_event("server_browser_clear")
         out({"ok": True, "server_browser": _public_server_browser(
             _blank_server_browser())})
@@ -5374,8 +5528,9 @@ def cmd_schedule(a):
 
 def cmd_setcommands(a):
     _sync_bot_commands(force=True, timeout=30.0)
-    out({"ok": True, "commands": [c["command"] for c in BOT_COMMANDS],
-         "count": len(BOT_COMMANDS)})
+    cmds = _effective_bot_commands()
+    out({"ok": True, "commands": [c["command"] for c in cmds],
+         "count": len(cmds)})
 
 
 def _parse_user_ids(text):

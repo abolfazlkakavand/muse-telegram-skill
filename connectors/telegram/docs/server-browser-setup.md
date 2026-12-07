@@ -13,6 +13,13 @@ What you need before you start:
 - DNS: point that subdomain at the server (an `A` record to the server's
   IPv4). Wait a few minutes until `ping browser.example.com` answers
   from the server's IP.
+- One main HTTPS port free on the server — **443 is preferred** (cleanest
+  URL, never blocked by networks). If 443 is busy, use **8443 or 2053**;
+  both work behind the Cloudflare proxy. **7443 does NOT work behind the
+  proxy**: Cloudflare's HTTPS ports are only 443, 2053, 2083, 2087, 2096, 8443 — with the proxy off (DNS only) any free port works. If
+  443 is already used by something else (for example Xray), that is
+  fine: just use 2053 or 8443 with direct TLS, no nginx sharing needed.
+  The examples below use port **2053**.
 
 ## 1. Chrome
 
@@ -20,7 +27,7 @@ What you need before you start:
 sudo apt update && sudo apt install -y wget gnupg
 wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 sudo apt install -y ./google-chrome-stable_current_amd64.deb
-google-chrome --version   # check: prints a version like 140.x
+google-chrome --version   # check: prints a version like 158.x
 ```
 
 ## 2. Node.js 22 (the relay needs Node 22 or newer; Ubuntu 24 ships 18)
@@ -31,14 +38,40 @@ sudo apt install -y nodejs
 node --version            # check: prints v22.x
 ```
 
-## 3. nginx + certbot
+## 3. DNS + Cloudflare (the proxy dance)
+
+Your domain is already in Cloudflare, so use it — it hides the origin IP
+(harder to filter from Iran) and filters attacks:
+
+1. In the Cloudflare dashboard, set the `browser` subdomain DNS record to
+   **Proxied** (orange cloud).
+2. To get the certificate (step 4), the proxy must be **OFF** for a
+   moment: set the record to **DNS only** (grey cloud). Let's Encrypt
+   checks the domain directly and cannot do that through the proxy.
+3. After the certificate is issued, set the record back to **Proxied**
+   (orange cloud) and leave it there.
+4. SSL/TLS → Overview → leave it on **Full** — do NOT switch the zone to
+   **Full (strict)**. That setting applies to your whole domain and would
+   break any other subdomain whose origin has no valid certificate.
+   "Full" is enough here: the relay's own certificate is valid and the
+   connection is still encrypted.
+5. Network → **WebSockets: On** (it is on by default).
+
+Note: Cloudflare closes a WebSocket after ~100 seconds with no data in either direction, and may drop it when its edge restarts. The relay sends heartbeats and the WebApp reconnects automatically to the same session, so a drop looks like a brief pause, not a lost browser.
+
+## 4. Certificate (proxy OFF, port 80 free)
 
 ```sh
-sudo apt install -y nginx certbot python3-certbot-nginx
-sudo systemctl enable --now nginx
+sudo apt install -y certbot
+sudo certbot certonly --standalone -d browser.example.com
 ```
 
-## 4. The relay code
+certbot asks for an email (for expiry notices). It saves the certificate
+at `/etc/letsencrypt/live/browser.example.com/fullchain.pem` (+
+`privkey.pem`). **Now set the Cloudflare record back to Proxied (orange
+cloud).**
+
+## 5. The relay code
 
 ```sh
 cd ~
@@ -47,7 +80,7 @@ cd browser-relay/connectors/telegram/server-relay
 npm install
 ```
 
-## 5. Secret + systemd service
+## 6. Secret + certificate copy + systemd service
 
 Generate the relay secret (Muse uses it to authenticate; the bot token
 never goes on this server):
@@ -56,9 +89,33 @@ never goes on this server):
 openssl rand -hex 32
 ```
 
-Save that value — you will paste it to Muse once (step 8). Create the
-service file (replace `USERNAME` with your SSH login name, and
-`browser.example.com` with your subdomain):
+Save that value — you will paste it to Muse once (step 8).
+
+The Let's Encrypt files are root-only and the relay runs as your user, so
+copy them — and refresh the copy on every renewal with a deploy hook:
+
+```sh
+sudo mkdir -p /etc/ssl/browser-relay
+sudo cp /etc/letsencrypt/live/browser.example.com/fullchain.pem /etc/ssl/browser-relay/
+sudo cp /etc/letsencrypt/live/browser.example.com/privkey.pem /etc/ssl/browser-relay/
+sudo chown -R $USER:$USER /etc/ssl/browser-relay
+sudo chmod 600 /etc/ssl/browser-relay/privkey.pem
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/browser-relay.sh > /dev/null <<'EOF'
+#!/bin/sh
+cp /etc/letsencrypt/live/browser.example.com/fullchain.pem /etc/ssl/browser-relay/
+cp /etc/letsencrypt/live/browser.example.com/privkey.pem /etc/ssl/browser-relay/
+chown -R ubuntu:ubuntu /etc/ssl/browser-relay
+chmod 600 /etc/ssl/browser-relay/privkey.pem
+systemctl restart muse-browser-relay
+EOF
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/browser-relay.sh
+```
+
+(Replace `ubuntu` in the hook with your SSH login name if it is different.)
+
+Create the service file (replace `USERNAME` with your SSH login name, and
+`browser.example.com` with your subdomain). The relay serves direct TLS
+on 2053 — no nginx in front:
 
 ```sh
 sudo tee /etc/systemd/system/muse-browser-relay.service > /dev/null <<'EOF'
@@ -70,10 +127,12 @@ After=network.target
 Type=simple
 User=USERNAME
 WorkingDirectory=/home/USERNAME/browser-relay/connectors/telegram/server-relay
-Environment=RELAY_HOST=127.0.0.1
-Environment=RELAY_PORT=3000
-Environment=RELAY_PUBLIC_URL=https://browser.example.com
+Environment=RELAY_HOST=0.0.0.0
+Environment=RELAY_PORT=2053
+Environment=RELAY_PUBLIC_URL=https://browser.example.com:2053
 Environment=RELAY_SECRET=PASTE_THE_SECRET_HERE
+Environment=RELAY_TLS_CERT=/etc/ssl/browser-relay/fullchain.pem
+Environment=RELAY_TLS_KEY=/etc/ssl/browser-relay/privkey.pem
 Environment=CHROME_BIN=google-chrome
 ExecStart=/usr/bin/node server.js
 Restart=on-failure
@@ -89,7 +148,7 @@ sudo systemctl enable --now muse-browser-relay
 Check it:
 
 ```sh
-curl -s http://127.0.0.1:3000/health
+curl -sk https://127.0.0.1:2053/health
 # check: {"ok":true,"chrome":true,"sessions":0,...}
 sudo journalctl -u muse-browser-relay -f   # logs; Ctrl+C to leave
 ```
@@ -97,90 +156,66 @@ sudo journalctl -u muse-browser-relay -f   # logs; Ctrl+C to leave
 If `chrome` is `false`, Chrome did not start: run
 `google-chrome --version` again and check the log lines above.
 
-## 6. nginx + HTTPS certificate
-
-```sh
-sudo tee /etc/nginx/sites-available/browser > /dev/null <<'EOF'
-server {
-    listen 80;
-    server_name browser.example.com;
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 3600;
-    }
-}
-EOF
-sudo ln -s /etc/nginx/sites-available/browser /etc/nginx/sites-enabled/browser
-sudo nginx -t && sudo systemctl reload nginx
-sudo certbot --nginx -d browser.example.com
-```
-
-certbot asks for an email (for expiry notices) and rewrites the nginx
-file to HTTPS automatically. Port 443 is shared with other sites on the
-same server — nginx serves each subdomain with its own certificate, so
-the other site is untouched.
-
-Harden TLS (do this after certbot has created the `listen 443 ssl`
-server block — add these lines inside that block, then reload nginx).
-TLS 1.2 minimum, TLS 1.3 preferred; only AEAD ciphers with forward
-secrecy (Mozilla intermediate profile). HSTS is sent by the relay
-itself, so do not add it here as well:
-
-```nginx
-ssl_protocols TLSv1.2 TLSv1.3;
-ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384;
-ssl_prefer_server_ciphers off;
-ssl_session_cache shared:SSL:10m;
-ssl_session_timeout 1d;
-```
-
-```sh
-sudo nginx -t && sudo systemctl reload nginx
-```
-
-Check from the phone browser: `https://browser.example.com/health`
+Check from the phone browser: `https://browser.example.com:2053/health`
 should show `{"ok":true,"chrome":true,...}`.
 
-## 6b. Cloudflare proxy (recommended)
-
-Your domain is already in Cloudflare, so use it — it hides the origin IP (harder to filter from Iran) and filters attacks:
-
-1. In the Cloudflare dashboard, set the `browser` subdomain DNS record to **Proxied** (orange cloud).
-2. SSL/TLS → Overview → **Full (strict)** (Cloudflare still checks the Let's Encrypt certificate on the server).
-3. Network → **WebSockets: On**.
-4. Done — the address stays `https://browser.example.com` (port 443, one of Cloudflare's HTTPS ports).
-
-Optional, stronger — **Authenticated Origin Pulls**: after this, only
-Cloudflare itself can reach your origin; a direct connection to the
-server's IP is refused. In the dashboard: SSL/TLS → Origin Server →
-Authenticated Origin Pulls: **On**. Then put Cloudflare's origin-pull
-CA certificate on the server and require it in nginx:
+## 7. Firewall
 
 ```sh
-sudo mkdir -p /etc/nginx/certs
-sudo curl -fsSL https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem -o /etc/nginx/certs/cloudflare-origin-pull.crt
+sudo ufw allow 2053/tcp
+sudo ufw allow 80/tcp   # only for certbot renewals
 ```
 
-Add these two lines inside the `listen 443 ssl` server block, then
-`sudo nginx -t && sudo systemctl reload nginx`:
+If the server is on a cloud panel (for example AWS Lightsail), open the
+same port in its firewall too.
 
-```nginx
-ssl_client_certificate /etc/nginx/certs/cloudflare-origin-pull.crt;
-ssl_verify_client on;
-```
+## 8. Connect the skill
 
-Behind the orange cloud the port must be one of Cloudflare's HTTPS
-ports (443, 2053, 2083, 2087, 2096, 8443) — 443 and the 8443 fallback
-both qualify.
+In the Muse chat (private, never in a group):
 
-Note: Cloudflare closes a WebSocket after ~100 seconds with no data in either direction, and may drop it when its edge restarts. The relay sends heartbeats and the WebApp reconnects automatically to the same session, so a drop looks like a brief pause, not a lost browser.
+1. `config set relay_url https://browser.example.com:2053`
+2. `server-browser set-secret` — paste the secret from step 6 on stdin
+   (the command never prints it back).
+3. `server-browser call GET /health` — check: `{"ok":true,"chrome":true,...}`
 
-## 6c. Optional: bind the WebApp to your Telegram account (initData check)
+Then say «مرورگر زنده رو باز کن» to the bot and test it live.
+
+**Relay-client note (why the skill reaches the relay at all):** the Muse
+VM reaches the internet only through an authenticated egress proxy, and
+Cloudflare refuses the default Python-urllib user agent (error 1010).
+The skill's relay client therefore goes through the environment proxy
+with its credentials and sends a browser User-Agent (`_relay_opener()`
+in `bin/telegram.py`). If a relay call fails from the skill while `curl`
+from the server works, the proxy or the user agent is the first place to
+look — never paste the relay secret in chat.
+
+## 9. Live test (do all four)
+
+1. **Muse drives it:** «مرورگر زنده رو باز کن و فلان سایت رو سرچ کن» —
+   the page changes in the WebApp without you touching it.
+2. **Takeover:** tap/type in the WebApp — control flips to you and
+   Muse's commands pause (it tells you so); tap «برگردان به میوز» and
+   Muse continues.
+3. **Close and reopen:** close the WebApp, tap the button again — the
+   same browser and page are still there. (Or tap `/openmebrowser`: it sends
+   the button again with a fresh token, no Muse wake.)
+4. **Password typing:** open a login page and type the password in the
+   WebApp — it goes straight to the browser, never through chat.
+
+## 10. Other ports (443 free? 8443?)
+
+- **443 free on your server:** prefer it — the URL has no port in it.
+  Same direct-TLS setup, only the service file changes:
+  `RELAY_PORT=443` and `RELAY_PUBLIC_URL=https://browser.example.com`
+  (no `:443`), plus `sudo ufw allow 443/tcp`. No nginx is needed either.
+- **8443:** the other fallback behind the proxy — same as 2053, only the
+  port number changes.
+- **Behind the proxy you must pick from 443, 2053, 2083, 2087, 2096, 8443.**
+  With the proxy off (DNS only) any free port works in principle.
+  Note: the WebApp page is loaded by your phone, not by Telegram's
+  servers, so the webhook port list (443/80/88/8443) does not apply here.
+
+## 11. Optional: bind the WebApp to your Telegram account (initData check)
 
 By default the session link (id + token) is the only thing guarding
 the WebApp. This step adds a second check: the relay also verifies
@@ -214,52 +249,15 @@ id is the id of your private chat with the bot.
 sudo systemctl restart muse-browser-relay
 ```
 
-## 7. Firewall
+## Why no nginx here
 
-```sh
-sudo ufw allow 443/tcp
-sudo ufw allow 80/tcp   # only for certbot renewals
-```
-
-## 8. Connect the skill
-
-In the Muse chat (private, never in a group):
-
-1. `config set relay_url https://browser.example.com`
-2. `server-browser set-secret` — paste the secret from step 5 on stdin
-   (the command never prints it back).
-3. `server-browser call GET /health` — check: `{"ok":true,"chrome":true,...}`
-
-Then say «مرورگر زنده رو باز کن» to the bot and test it live.
-
-## 9. Live test (do all four)
-
-1. **Muse drives it:** «مرورگر زنده رو باز کن و فلان سایت رو سرچ کن» —
-   the page changes in the WebApp without you touching it.
-2. **Takeover:** tap/type in the WebApp — control flips to you and
-   Muse's commands pause (it tells you so); tap «برگردان به میوز» and
-   Muse continues.
-3. **Close and reopen:** close the WebApp, tap the button again — the
-   same browser and page are still there.
-4. **Password typing:** open a login page and type the password in the
-   WebApp — it goes straight to the browser, never through chat.
-
-## 10. If port 443 cannot be used (fallback)
-
-If 443 is not available at all on this server, run the relay with
-direct TLS on 8443 instead of nginx:
-
-```sh
-sudo certbot certonly --standalone -d browser.example.com
-# then in the service file, replace RELAY_PORT/RELAY_PUBLIC_URL with:
-#   Environment=RELAY_PORT=8443
-#   Environment=RELAY_PUBLIC_URL=https://browser.example.com:8443
-#   Environment=RELAY_TLS_CERT=/etc/letsencrypt/live/browser.example.com/fullchain.pem
-#   Environment=RELAY_TLS_KEY=/etc/letsencrypt/live/browser.example.com/privkey.pem
-sudo ufw allow 8443/tcp
-```
-
-Note: the WebApp page is loaded by your phone, not by Telegram's servers, so the webhook port list (443/80/88/8443) does not apply here — any free HTTPS port works in principle, including 2087. 8443 is the usual fallback. 443 stays preferred because the URL is cleaner and no network ever blocks it; some mobile networks or Wi-Fi may block unusual ports.
+The relay serves direct TLS itself (TLS 1.2 minimum, TLS 1.3 preferred,
+Mozilla intermediate ciphers, HSTS and security headers sent by the
+relay), so no reverse proxy is needed. Cloudflare's Authenticated Origin
+Pulls needs a proxy in front that verifies the client certificate, so it
+does not apply to this direct-TLS setup; the relay's per-session tokens,
+short-lived WebApp tokens, auth lockout, WSS-only WebSockets and Origin
+check cover the connection instead.
 
 ## Day-to-day
 
