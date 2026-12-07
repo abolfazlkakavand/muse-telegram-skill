@@ -213,6 +213,7 @@ class TestServerBrowserCli(W):
 class _RelayHandler(BaseHTTPRequestHandler):
     seen = []
     seen_ua = []
+    fail_count = 0  # drop this many upcoming requests without answering
 
     def log_message(self, *a):
         pass
@@ -224,6 +225,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
             (self.command, self.path,
              self.headers.get("Authorization"), body))
         _RelayHandler.seen_ua.append(self.headers.get("User-Agent"))
+        if _RelayHandler.fail_count > 0:
+            _RelayHandler.fail_count -= 1
+            self.close_connection = True
+            return
         if self.headers.get("Authorization") != "Bearer test-secret-123456":
             self.send_response(401)
             self.send_header("Content-Type", "application/json")
@@ -268,10 +273,12 @@ class TestRelayCall(W):
         self.thread.start()
         _RelayHandler.seen.clear()
         _RelayHandler.seen_ua.clear()
+        _RelayHandler.fail_count = 0
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        _RelayHandler.fail_count = 0
         super().tearDown()
 
     def _configure(self, secret="test-secret-123456", scheme="http"):
@@ -317,6 +324,32 @@ class TestRelayCall(W):
                                     "--method", "GET", "--path", "/health")
         self.assertEqual(code, 5)
         self.assertIn("HTTP 401", err["error"])
+
+    def test_transient_connection_drop_is_retried_once(self):
+        self._configure()
+        _RelayHandler.fail_count = 1
+        code, res, _ = self.run_cli("server-browser", "call",
+                                    "--method", "GET", "--path", "/health")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["status"], 200)
+        self.assertEqual(len(_RelayHandler.seen), 2)
+
+    def test_persistent_connection_drop_fails_after_one_retry(self):
+        self._configure()
+        _RelayHandler.fail_count = 10
+        code, _, err = self.run_cli("server-browser", "call",
+                                    "--method", "GET", "--path", "/health")
+        self.assertEqual(code, 5)
+        self.assertIn("cannot reach", err["error"])
+        self.assertEqual(len(_RelayHandler.seen), 2)
+
+    def test_http_error_is_never_retried(self):
+        self._configure(secret="wrong-secret-12345678")
+        code, _, err = self.run_cli("server-browser", "call",
+                                    "--method", "GET", "--path", "/health")
+        self.assertEqual(code, 5)
+        self.assertIn("HTTP 401", err["error"])
+        self.assertEqual(len(_RelayHandler.seen), 1)
 
     def test_call_with_bad_json_is_a_usage_error(self):
         self._configure()

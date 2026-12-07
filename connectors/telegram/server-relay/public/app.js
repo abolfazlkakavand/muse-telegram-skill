@@ -67,6 +67,11 @@
   }
 
   function connect() {
+    // Never open a second socket while one is open or connecting:
+    // the backoff retry and the return-to-page reconnect both call
+    // here, and a duplicate socket would fight over the status line.
+    if (ws && (ws.readyState === WebSocket.OPEN
+        || ws.readyState === WebSocket.CONNECTING)) return;
     if (!sessionId || !token) {
       hint.textContent = "لینک مرورگر ناقص است — دوباره از ربات بازش کن.";
       setStatus("خطا", "");
@@ -75,10 +80,11 @@
     var proto = location.protocol === "https:" ? "wss:" : "ws:";
     var url = proto + "//" + location.host + "/ws?s="
       + encodeURIComponent(sessionId) + "&t=" + encodeURIComponent(token);
-    ws = new WebSocket(url);
+    var sock = new WebSocket(url);
+    ws = sock;
     setStatus("در حال وصل شدن…", "");
 
-    ws.onopen = function () {
+    sock.onopen = function () {
       connected = true;
       retries = 0;
       hint.style.display = "none";
@@ -90,11 +96,15 @@
       if (tg && tg.initData) send({ type: "init", initData: tg.initData });
     };
 
-    ws.onmessage = function (ev) {
+    sock.onmessage = function (ev) {
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === "frame" && msg.data) {
         frame.src = "data:image/jpeg;base64," + msg.data;
+      } else if (msg.type === "show-keyboard") {
+        // The relay checked the page: the tap focused a writable
+        // field, so open the keyboard. Taps elsewhere never do this.
+        kbd.focus();
       } else if (msg.type === "state") {
         control = msg.control || control;
         setWho();
@@ -102,7 +112,10 @@
       }
     };
 
-    ws.onclose = function (ev) {
+    sock.onclose = function (ev) {
+      // A stale socket (replaced by a newer connect) must not touch
+      // the status line or schedule a retry for the live socket.
+      if (ws !== sock) return;
       connected = false;
       setStatus("قطع شد", "");
       hint.style.display = "flex";
@@ -121,22 +134,57 @@
       setTimeout(connect, Math.min(2000 * retries, 30000));
     };
 
-    ws.onerror = function () {
-      try { ws.close(); } catch (e) { /* ignore */ }
+    sock.onerror = function () {
+      try { sock.close(); } catch (e) { /* ignore */ }
     };
   }
 
   var view = document.getElementById("view");
 
+  // Touch pointers become CDP touch events (a mouse drag does not
+  // scroll a page on a phone, and pinch-zoom needs real touches);
+  // mouse pointers keep the mouse path. touchStart/touchMove carry
+  // every point currently down; touchEnd/touchCancel carry only the
+  // point that left the screen.
+  var activePointers = new Map();
+
+  function touchPoints() {
+    var points = [];
+    activePointers.forEach(function (p, id) {
+      points.push({ id: id, x: p.x, y: p.y });
+    });
+    return points;
+  }
+
   view.addEventListener("pointerdown", function (ev) {
     ev.preventDefault();
     var p = viewPoint(ev);
-    send({ type: "mouse", kind: "mousePressed", x: p.x, y: p.y, button: "left" });
-    kbd.focus();
+    if (ev.pointerType === "touch") {
+      activePointers.set(ev.pointerId, p);
+      try { view.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      send({ type: "touch", kind: "touchStart", points: touchPoints() });
+    } else {
+      send({ type: "mouse", kind: "mousePressed", x: p.x, y: p.y, button: "left" });
+    }
   });
   view.addEventListener("pointerup", function (ev) {
     var p = viewPoint(ev);
-    send({ type: "mouse", kind: "mouseReleased", x: p.x, y: p.y, button: "left" });
+    if (ev.pointerType === "touch") {
+      if (!activePointers.has(ev.pointerId)) return;
+      activePointers.delete(ev.pointerId);
+      send({ type: "touch", kind: "touchEnd",
+        points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
+    } else {
+      send({ type: "mouse", kind: "mouseReleased", x: p.x, y: p.y, button: "left" });
+    }
+  });
+  view.addEventListener("pointercancel", function (ev) {
+    if (ev.pointerType === "touch" && activePointers.has(ev.pointerId)) {
+      var p = viewPoint(ev);
+      activePointers.delete(ev.pointerId);
+      send({ type: "touch", kind: "touchCancel",
+        points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
+    }
   });
   var lastMove = 0;
   view.addEventListener("pointermove", function (ev) {
@@ -144,7 +192,13 @@
     if (t - lastMove < 33) return;
     lastMove = t;
     var p = viewPoint(ev);
-    send({ type: "mouse", kind: "mouseMoved", x: p.x, y: p.y, button: "none" });
+    if (ev.pointerType === "touch") {
+      if (!activePointers.has(ev.pointerId)) return;
+      activePointers.set(ev.pointerId, p);
+      send({ type: "touch", kind: "touchMove", points: touchPoints() });
+    } else {
+      send({ type: "mouse", kind: "mouseMoved", x: p.x, y: p.y, button: "none" });
+    }
   });
   view.addEventListener("wheel", function (ev) {
     ev.preventDefault();
@@ -191,6 +245,27 @@
     try { if (ws) ws.close(); } catch (e) { /* ignore */ }
     connect();
   });
+
+  // The socket dies when the WebApp is minimized or Telegram goes to
+  // the background — and timers are throttled there, so the backoff
+  // retry may not fire until long after the page comes back. Reconnect
+  // at once when the page is visible again: the connection should only
+  // truly stop when the WebApp is closed. The manual button stays as
+  // a fallback.
+  function reconnectNow() {
+    if (connected) return;
+    if (ws && (ws.readyState === WebSocket.OPEN
+        || ws.readyState === WebSocket.CONNECTING)) return;
+    retries = 0;
+    try { if (ws) ws.close(); } catch (e) { /* ignore */ }
+    connect();
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) reconnectNow();
+  });
+  window.addEventListener("pageshow", function () { reconnectNow(); });
+  window.addEventListener("focus", function () { reconnectNow(); });
+  window.addEventListener("online", function () { reconnectNow(); });
 
   setWho();
   connect();

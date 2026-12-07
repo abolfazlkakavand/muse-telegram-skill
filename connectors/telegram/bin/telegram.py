@@ -5185,7 +5185,9 @@ def _relay_request(st, method, path, data=None, timeout=15.0):
     """One authenticated call to the owner's relay. The agent never sees
     the relay secret: this function reads it from state and sends it as a
     Bearer token. Raises CliError (code 5) when the relay cannot be
-    reached or answers with an error status."""
+    reached or answers with an error status. A dropped connection
+    (proxy hiccup, Cloudflare edge restart) is retried exactly once;
+    an HTTP error is an answer, not a drop, so it is never retried."""
     relay_url = cfg(st, "relay_url")
     if not relay_url:
         raise CliError("no relay configured", 2,
@@ -5202,24 +5204,28 @@ def _relay_request(st, method, path, data=None, timeout=15.0):
         headers={"Authorization": "Bearer " + secret,
                  "Content-Type": "application/json",
                  "User-Agent": _RELAY_USER_AGENT})
-    try:
-        with _relay_opener().open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8") or "{}"
-            try:
-                return resp.status, json.loads(raw)
-            except ValueError:
-                raise CliError(f"relay {method} {path} returned non-JSON output", 5)
-    except urllib.error.HTTPError as e:
+    last_error = None
+    for _attempt in range(2):
         try:
-            payload = json.loads(e.read().decode("utf-8") or "{}")
-        except ValueError:
-            payload = {}
-        detail = payload.get("error") if isinstance(payload, dict) else ""
-        raise CliError(f"relay {method} {path} failed: HTTP {e.code}"
-                       + (f" {detail}" if detail else ""), 5)
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise CliError(f"relay {method} {path} failed: cannot reach "
-                       f"{relay_url} ({e})", 5)
+            with _relay_opener().open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8") or "{}"
+                try:
+                    return resp.status, json.loads(raw)
+                except ValueError:
+                    raise CliError(
+                        f"relay {method} {path} returned non-JSON output", 5)
+        except urllib.error.HTTPError as e:
+            try:
+                payload = json.loads(e.read().decode("utf-8") or "{}")
+            except ValueError:
+                payload = {}
+            detail = payload.get("error") if isinstance(payload, dict) else ""
+            raise CliError(f"relay {method} {path} failed: HTTP {e.code}"
+                           + (f" {detail}" if detail else ""), 5)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_error = e
+    raise CliError(f"relay {method} {path} failed: cannot reach "
+                   f"{relay_url} ({last_error})", 5)
 
 
 def cmd_server_browser(a):

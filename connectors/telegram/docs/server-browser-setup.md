@@ -202,6 +202,13 @@ look — never paste the relay secret in chat.
 4. **Password typing:** open a login page and type the password in the
    WebApp — it goes straight to the browser, never through chat.
 
+**Touch and keyboard:** tap, drag and pinch in the WebApp work like a
+real phone screen (scroll and zoom included). The keyboard opens only
+when you tap a writable field — a search box, a login field — never on
+an ordinary tap; the «⌨️ صفحه‌کلید» button opens it by hand any time.
+If you minimize the WebApp or leave Telegram and come back, it
+reconnects by itself — it only truly stops when you close the WebApp.
+
 ## 10. Other ports (443 free? 8443?)
 
 - **443 free on your server:** prefer it — the URL has no port in it.

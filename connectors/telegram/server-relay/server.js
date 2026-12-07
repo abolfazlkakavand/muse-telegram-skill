@@ -74,6 +74,10 @@ const CHROME_PROFILE = process.env.CHROME_PROFILE
 const TLS_CERT = process.env.RELAY_TLS_CERT || "";
 const TLS_KEY = process.env.RELAY_TLS_KEY || "";
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000);
+// A viewer that connects while the screencast is on but receives no
+// frame within this long is looking at a stuck stream (Chrome stopped
+// painting or the CDP session died): the screencast is restarted once.
+const SCREENCAST_STALL_MS = Number(process.env.SCREENCAST_STALL_MS || 5000);
 // A session token is short-lived: it is checked at every (re)connect and
 // a fresh one is issued on refresh-token. Two hours comfortably covers a
 // live browsing session; an expired token means reopening from the bot.
@@ -331,11 +335,12 @@ async function createSession(url) {
   }
   let target;
   try {
-    target = await cdpHttp("PUT", "/json/new", { url: url || "about:blank" });
+    // Chrome 158 ignores the URL in the /json/new PUT body (it wants
+    // the URL as a query parameter) yet answers 200 with a blank tab,
+    // so create the tab blank and navigate with CDP below instead.
+    target = await cdpHttp("PUT", "/json/new", { url: "about:blank" });
   } catch {
-    // Older Chrome wants the URL as a query parameter.
-    const q = url ? `?${encodeURIComponent(url)}` : "";
-    target = await cdpHttp("PUT", `/json/new${q}`);
+    target = await cdpHttp("PUT", "/json/new");
   }
   const cdp = new Cdp(target.webSocketDebuggerUrl);
   await cdp.connect();
@@ -353,10 +358,13 @@ async function createSession(url) {
     lastSeen: Date.now(),
     viewers: new Set(),
     screencastOn: false,
+    screencastRestarted: false,
+    lastFrameAt: 0,
     url: url || "about:blank",
     title: "",
   };
   cdp.on("Page.screencastFrame", async (params) => {
+    session.lastFrameAt = Date.now();
     try {
       await cdp.send("Page.screencastFrameAck", { sessionId: params.sessionId });
     } catch { /* frame ack is best-effort */ }
@@ -366,6 +374,18 @@ async function createSession(url) {
     }
   });
   sessions.set(id, session);
+  if (url) {
+    // The tab above is blank by construction: drive the requested URL
+    // with CDP and verify the tab really landed there.
+    try {
+      if (!(await navigateAndVerify(session, url))) {
+        log(`session ${id} still blank after navigating to ${url}`);
+      }
+    } catch (err) {
+      await closeSession(session);
+      throw err;
+    }
+  }
   if (!(await guardFinalUrl(session))) {
     await closeSession(session);
     const err = new Error("blocked address");
@@ -374,6 +394,21 @@ async function createSession(url) {
   }
   log(`session created ${id}`);
   return session;
+}
+
+// Navigate with CDP and check the tab really landed somewhere other
+// than about:blank. Returns false when the tab is still blank after
+// one retry (a slow first paint can leave it blank); the caller logs
+// that instead of failing, so the session stays usable.
+async function navigateAndVerify(session, url) {
+  await session.cdp.send("Page.navigate", { url });
+  await sleep(800);
+  await refreshPageInfo(session);
+  if (session.url && session.url !== "about:blank") return true;
+  await session.cdp.send("Page.navigate", { url });
+  await sleep(800);
+  await refreshPageInfo(session);
+  return Boolean(session.url && session.url !== "about:blank");
 }
 
 async function startScreencast(session) {
@@ -389,6 +424,28 @@ async function stopScreencast(session) {
   if (!session.screencastOn) return;
   try { await session.cdp.send("Page.stopScreencast"); } catch { /* ignore */ }
   session.screencastOn = false;
+}
+
+// Watch a running screencast: if no frame arrives within the stall
+// window after a viewer connects, restart it once so the viewer is
+// not left on a black screen forever. A frame that arrived after the
+// watch started means the stream is alive and no restart happens.
+function watchScreencast(session) {
+  if (!session.screencastOn || session.screencastRestarted) return;
+  const startedAt = Date.now();
+  setTimeout(async () => {
+    if (session.viewers.size === 0 || !session.screencastOn
+        || session.screencastRestarted) return;
+    if (session.lastFrameAt && session.lastFrameAt >= startedAt) return;
+    session.screencastRestarted = true;
+    log(`screencast stalled ${session.id} — restarting`);
+    try {
+      await stopScreencast(session);
+      await startScreencast(session);
+    } catch (err) {
+      log(`screencast restart failed ${session.id}: ${err.message || err}`);
+    }
+  }, SCREENCAST_STALL_MS).unref();
 }
 
 function broadcastState(session) {
@@ -413,6 +470,27 @@ async function refreshPageInfo(session) {
       if (typeof v.title === "string") session.title = v.title;
     }
   } catch { /* page info is best-effort */ }
+}
+
+// After a tap, open the phone keyboard only when the tap focused a
+// writable field (search box, text area, select, editable text). The
+// check runs in the page, so a tap on plain text or a link never pops
+// the keyboard up. Best-effort: any failure just means no keyboard.
+async function maybeShowKeyboard(session) {
+  if (session.viewers.size === 0) return;
+  try {
+    const res = await session.cdp.send("Runtime.evaluate", {
+      expression: "(() => { const el = document.activeElement; if (!el) return false; const t = el.tagName; return t === \"INPUT\" || t === \"TEXTAREA\" || t === \"SELECT\" || el.isContentEditable; })()",
+      returnByValue: true,
+    });
+    const v = res.result && res.result.value;
+    if (v) {
+      const msg = JSON.stringify({ type: "show-keyboard" });
+      for (const viewer of session.viewers) {
+        if (viewer.readyState === WebSocket.OPEN) viewer.send(msg);
+      }
+    }
+  } catch { /* keyboard check is best-effort */ }
 }
 
 async function closeSession(session) {
@@ -901,8 +979,11 @@ wss.on("connection", async (ws, req) => {
   } else {
     try {
       await startScreencast(session);
+      watchScreencast(session);
       await refreshPageInfo(session);
-    } catch { /* screencast start is best-effort */ }
+    } catch (err) {
+      log(`screencast start failed ${sid}: ${err.message || err}`);
+    }
     ws.send(JSON.stringify({
       type: "state", control: session.control,
       url: session.url, title: session.title,
@@ -922,8 +1003,11 @@ wss.on("connection", async (ws, req) => {
           log(`viewer verified ${sid} user ${v.user.id}`);
           try {
             await startScreencast(session);
+            watchScreencast(session);
             await refreshPageInfo(session);
-          } catch { /* screencast start is best-effort */ }
+          } catch (err) {
+            log(`screencast start failed ${sid}: ${err.message || err}`);
+          }
           ws.send(JSON.stringify({
             type: "state", control: session.control,
             url: session.url, title: session.title,
@@ -944,7 +1028,8 @@ wss.on("connection", async (ws, req) => {
       }
       // Any input takes control for the user and pauses Muse's commands.
       if (msg.type === "mouse" || msg.type === "wheel"
-          || msg.type === "key" || msg.type === "text") {
+          || msg.type === "key" || msg.type === "text"
+          || msg.type === "touch") {
         if (session.control !== "user") {
           session.control = "user";
           broadcastState(session);
@@ -975,6 +1060,35 @@ wss.on("connection", async (ws, req) => {
           button: b,
           clickCount: kind === "mousePressed" || kind === "mouseReleased" ? 1 : 0,
         });
+      } else if (msg.type === "touch") {
+        // Touch from a phone: a mouse drag does not scroll a page on
+        // a touch screen, so forward the touches themselves. At most
+        // 5 simultaneous points; each point needs a finite integer id
+        // and finite coordinates, clamped to the 1280x900 viewport.
+        const kind = msg.kind;
+        if (kind !== "touchStart" && kind !== "touchMove"
+            && kind !== "touchEnd" && kind !== "touchCancel") return;
+        const points = Array.isArray(msg.points) ? msg.points : null;
+        if (!points || points.length === 0 || points.length > 5) return;
+        const touchPoints = [];
+        for (const p of points) {
+          if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)
+              || !Number.isInteger(p.id)) return;
+          touchPoints.push({
+            x: Math.max(0, Math.min(1280, p.x)),
+            y: Math.max(0, Math.min(900, p.y)),
+            id: p.id,
+          });
+        }
+        await session.cdp.send("Input.dispatchTouchEvent", {
+          type: kind, touchPoints,
+        });
+        if (kind === "touchEnd") {
+          // A tap may have focused a text field: ask the page after
+          // the focus settles, and only then tell the phone to open
+          // its keyboard (see maybeShowKeyboard).
+          setTimeout(() => { maybeShowKeyboard(session); }, 150).unref();
+        }
       } else if (msg.type === "wheel") {
         const deltaX = Number(msg.deltaX) || 0;
         const deltaY = Number(msg.deltaY) || 0;
