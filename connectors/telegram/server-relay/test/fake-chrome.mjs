@@ -145,9 +145,12 @@ export async function startFakeChrome(opts = {}) {
         const id = crypto.randomUUID();
         targets.set(id, {
           id, url: "about:blank", title: "", ws: null, screencastOn: false,
-          // A fresh tab has no history yet: the initial about:blank
-          // is replaced by the first navigation, not a back step.
-          history: [], historyIndex: -1,
+          // Real Chrome keeps the initial about:blank as a history
+          // entry: a fresh tab's history is [about:blank], and the
+          // first navigation appends after it — it is not replaced,
+          // so back from the first real page must skip it, not land
+          // on it.
+          history: [newHistoryEntry("about:blank")], historyIndex: 0,
         });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({

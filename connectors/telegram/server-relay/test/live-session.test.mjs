@@ -339,6 +339,55 @@ test("back and forward move through history over the socket", async () => {
   ws.close();
 });
 
+// The initial about:blank entry is real in Chrome — a fresh tab's
+// history is [about:blank] — but back must never land on it: from
+// the first real page back is a no-op and canGoBack is false; from
+// the second real page back goes to the first real page and forward
+// returns.
+test("back never lands on the initial about:blank entry", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession(BASE_A, "https://example.com");
+  const targetId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const target = fake.targets.get(targetId);
+  // The fake models real Chrome: the fresh tab's history opens with
+  // the about:blank entry, and the first navigation appends after it.
+  assert.equal(target.history[0].url, "about:blank");
+  assert.equal(target.history[1].url, "https://example.com");
+  assert.equal(target.historyIndex, 1);
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const first = messages.find((m) => m.type === "state");
+  assert.equal(first.canGoBack, false);
+  // Back from the first real page is a no-op: the URL stays put and
+  // no history move is attempted.
+  const navsBefore = countCalls("Page.navigateToHistoryEntry", targetId);
+  ws.send(JSON.stringify({ type: "action", action: "back" }));
+  await new Promise((r) => setTimeout(r, 800));
+  const session = await getSession(BASE_A, created.session_id);
+  assert.equal(session.url, "https://example.com");
+  assert.equal(countCalls("Page.navigateToHistoryEntry", targetId), navsBefore);
+  // Navigate to a second real page: back goes to the first real page
+  // (about:blank is only behind it), forward returns to the second.
+  let mark = messages.length;
+  ws.send(JSON.stringify({ type: "navigate", url: "https://www.google.com" }));
+  await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.url === "https://www.google.com"));
+  mark = messages.length;
+  ws.send(JSON.stringify({ type: "action", action: "back" }));
+  const backAgain = await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.url === "https://example.com"));
+  assert.equal(backAgain.canGoBack, false);
+  assert.equal(backAgain.canGoForward, true);
+  mark = messages.length;
+  ws.send(JSON.stringify({ type: "action", action: "forward" }));
+  const fwd = await waitFor(() => messages.slice(mark).find(
+    (m) => m.type === "state" && m.url === "https://www.google.com"));
+  assert.equal(fwd.canGoBack, true);
+  assert.equal(fwd.canGoForward, false);
+  ws.close();
+});
+
 test("back and forward work over HTTP and respect the control lock", async () => {
   const created = await createSession(BASE_A, "https://example.com");
   const post = (action, body) => fetch(
@@ -424,8 +473,11 @@ test("the fake Chrome rejects the removed Page.goBack / Page.goForward", async (
   }
   const hist = await send("Page.getNavigationHistory");
   assert.equal(hist.error, undefined);
-  assert.equal(hist.result.currentIndex, -1);
-  assert.deepEqual(hist.result.entries, []);
+  // A fresh tab's history opens with the about:blank entry (real
+  // Chrome keeps it) — it is not empty.
+  assert.equal(hist.result.currentIndex, 0);
+  assert.equal(hist.result.entries.length, 1);
+  assert.equal(hist.result.entries[0].url, "about:blank");
   ws.close();
 });
 

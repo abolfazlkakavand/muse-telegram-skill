@@ -707,17 +707,29 @@ async function refreshActive(session) {
   syncSessionFromTab(session);
 }
 
+// Real Chrome keeps the initial about:blank tab as a history entry —
+// a fresh tab's history is [about:blank], not empty. That entry is
+// not a page the user can go back to, so history moves skip blank
+// entries in both directions. Returns the index of the nearest
+// non-blank entry in the given direction, or -1 when there is none.
+function nearestRealEntry(entries, idx, delta) {
+  let i = idx + delta;
+  while (i >= 0 && i < entries.length
+      && entries[i].url === "about:blank") i += delta;
+  return (i >= 0 && i < entries.length) ? i : -1;
+}
+
 // Chrome 158 removed Page.goBack / Page.goForward entirely — calling
 // them answers "'Page.goBack' wasn't found" and the button silently
 // does nothing. History moves through Page.getNavigationHistory +
 // Page.navigateToHistoryEntry instead. Returns false when there is
-// no entry in that direction (a no-op, not an error).
+// no real entry in that direction (a no-op, not an error).
 async function goHistory(tab, delta) {
   const res = await tab.cdp.send("Page.getNavigationHistory");
   const entries = (res && res.entries) || [];
   const idx = typeof res.currentIndex === "number" ? res.currentIndex : -1;
-  const target = idx + delta;
-  if (target < 0 || target >= entries.length) return false;
+  const target = nearestRealEntry(entries, idx, delta);
+  if (target < 0) return false;
   await tab.cdp.send("Page.navigateToHistoryEntry",
     { entryId: entries[target].id });
   return true;
@@ -725,14 +737,15 @@ async function goHistory(tab, delta) {
 
 // Best-effort: whether the active tab can go back/forward, for the
 // state message (the client greys the back button out when it can't).
-// Flags keep their last value when the check fails.
+// A session whose only earlier entry is about:blank reports
+// canGoBack false. Flags keep their last value when the check fails.
 async function refreshHistory(tab) {
   try {
     const res = await tab.cdp.send("Page.getNavigationHistory");
     const entries = (res && res.entries) || [];
     const idx = typeof res.currentIndex === "number" ? res.currentIndex : -1;
-    tab.canGoBack = idx > 0;
-    tab.canGoForward = idx >= 0 && idx < entries.length - 1;
+    tab.canGoBack = nearestRealEntry(entries, idx, -1) >= 0;
+    tab.canGoForward = nearestRealEntry(entries, idx, +1) >= 0;
   } catch { /* history is best-effort */ }
 }
 
