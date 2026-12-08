@@ -2,15 +2,23 @@
 //
 // The WebApp runs inside the Telegram client, which gives the page
 // `Telegram.WebApp.initData`: a query string signed by Telegram with
-// the bot token (HMAC-SHA256, key = SHA256(bot token)). Validating it
+// the bot token. Telegram's official Mini App algorithm is:
+//   secret_key = HMAC-SHA256(key = "WebAppData", msg = bot token)
+//   hash = HMAC-SHA256(key = secret_key, msg = data_check_string)
+// where data_check_string is every field except `hash`, sorted
+// alphabetically, joined as `key=value` with "\n". Validating it
 // proves the socket was really opened from Telegram, by the owner —
 // even if a session URL ever leaks, the link alone is not enough.
 //
+// (This is the Mini App algorithm, NOT the login-widget one: the
+// login widget uses SHA256(bot token) as the key, which is a
+// different scheme and does NOT verify a Mini App initData.)
+//
 // The relay must NEVER hold the bot token itself (it could call the Bot
-// API). Instead it holds only SHA256(bot token) as hex
-// (TELEGRAM_BOT_TOKEN_SHA256): that hash IS the HMAC key Telegram's
-// scheme uses, so validation works — but the hash cannot be reversed
-// into the token and cannot call the Bot API. TELEGRAM_OWNER_ID binds
+// API). Instead it holds the HMAC value above as hex
+// (TELEGRAM_INITDATA_SECRET_HEX): that value IS the HMAC key Telegram's
+// scheme uses, so validation works — but it cannot be reversed into
+// the token and cannot call the Bot API. TELEGRAM_OWNER_ID binds
 // the check to the owner's Telegram user id.
 //
 // If the env vars are not set, initData validation is off and the
@@ -30,15 +38,18 @@ function safeEqualHex(a, b) {
 
 // initData: Telegram's signed query string, e.g.
 //   "auth_date=...&hash=<hex>&query_id=...&user=%7B%22id%22%3A...%7D"
-// tokenHashHex: hex of SHA256(bot token) (64 hex chars).
+// secretKeyHex: hex of HMAC-SHA256(key = "WebAppData", msg = bot token)
+// (64 hex chars) — the Telegram Mini App secret key. It is NOT
+// SHA256(bot token): that is the login-widget scheme and does not
+// verify a Mini App initData.
 // ownerId: expected Telegram user id as a string, or "" to skip the binding.
 // Returns { ok: true, user } or { ok: false, reason }.
-export function verifyInitData(initData, tokenHashHex, ownerId, nowMs = Date.now()) {
+export function verifyInitData(initData, secretKeyHex, ownerId, nowMs = Date.now()) {
   if (typeof initData !== "string" || !initData) {
     return { ok: false, reason: "missing initData" };
   }
-  if (typeof tokenHashHex !== "string" || !/^[0-9a-fA-F]{64}$/.test(tokenHashHex)) {
-    return { ok: false, reason: "bad token hash" };
+  if (typeof secretKeyHex !== "string" || !/^[0-9a-fA-F]{64}$/.test(secretKeyHex)) {
+    return { ok: false, reason: "bad secret key" };
   }
   let params;
   try {
@@ -55,7 +66,7 @@ export function verifyInitData(initData, tokenHashHex, ownerId, nowMs = Date.now
   }
   pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join("\n");
-  const secretKey = Buffer.from(tokenHashHex, "hex");
+  const secretKey = Buffer.from(secretKeyHex, "hex");
   const expected = crypto.createHmac("sha256", secretKey)
     .update(dataCheckString, "utf8").digest("hex");
   if (!safeEqualHex(expected, hash)) {

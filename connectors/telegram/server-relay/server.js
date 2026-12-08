@@ -48,9 +48,13 @@
 //   AUTH_MAX_FAILURES / AUTH_WINDOW_MS / AUTH_LOCK_MS
 //                    failed-auth lockout: defaults 5 failures in 5 min
 //                    lock the IP out for 15 min (HTTP 429 / WS 4429)
-//   TELEGRAM_BOT_TOKEN_SHA256  optional: hex SHA-256 of the bot token;
-//                    turns on initData validation for the WebApp socket
-//                    (the token itself NEVER goes on this server)
+//   TELEGRAM_INITDATA_SECRET_HEX  optional: hex of HMAC-SHA256(key =
+//                    "WebAppData", msg = bot token); turns on initData
+//                    validation for the WebApp socket (the token itself
+//                    NEVER goes on this server). The old name
+//                    TELEGRAM_BOT_TOKEN_SHA256 held SHA256(bot token),
+//                    which is the login-widget scheme and does NOT
+//                    verify a Mini App initData — it is refused now.
 //   TELEGRAM_OWNER_ID  optional: Telegram user id the initData must
 //                    belong to (empty = any genuine Telegram account)
 //   NOTTE_KEEPALIVE_MS default 60000: remote (Notte) sessions only —
@@ -140,16 +144,30 @@ const authLimiter = createAuthLimiter({
 });
 
 // Optional Telegram initData binding for the WebApp socket (see
-// lib/initdata.js). Only the SHA-256 of the bot token goes on this
-// server — never the token itself. When set, the WebApp must prove
-// with its first message that Telegram really opened it, for the
-// owner's account; without these vars the per-session token alone
-// authenticates the socket (the previous behaviour).
-const INITDATA_HASH = (process.env.TELEGRAM_BOT_TOKEN_SHA256 || "").trim();
+// lib/initdata.js). Only the HMAC-SHA256("WebAppData", bot token)
+// value goes on this server — never the token itself. When set, the
+// WebApp must prove with its first message that Telegram really
+// opened it, for the owner's account; without these vars the
+// per-session token alone authenticates the socket (the previous
+// behaviour).
+const INITDATA_SECRET = (process.env.TELEGRAM_INITDATA_SECRET_HEX || "").trim();
 const INITDATA_OWNER_ID = (process.env.TELEGRAM_OWNER_ID || "").trim();
-const INITDATA_REQUIRED = INITDATA_HASH.length > 0;
-if (INITDATA_REQUIRED && !/^[0-9a-fA-F]{64}$/.test(INITDATA_HASH)) {
-  console.error("TELEGRAM_BOT_TOKEN_SHA256 must be the 64-hex SHA-256 of the bot token.");
+const INITDATA_REQUIRED = INITDATA_SECRET.length > 0;
+if (process.env.TELEGRAM_BOT_TOKEN_SHA256) {
+  // The old variable held SHA256(bot token): the login-widget scheme,
+  // which never verified a Mini App initData. Refuse to start with
+  // it set — silently ignoring it would leave the operator believing
+  // the check is on while it is not.
+  console.error("TELEGRAM_BOT_TOKEN_SHA256 is no longer used: it held"
+    + " SHA256(bot token), which does not verify a Mini App initData."
+    + " Set TELEGRAM_INITDATA_SECRET_HEX to the hex of"
+    + " HMAC-SHA256(key=\"WebAppData\", msg=bot token) instead"
+    + " (see docs/server-browser-setup.md section 11).");
+  process.exit(1);
+}
+if (INITDATA_REQUIRED && !/^[0-9a-fA-F]{64}$/.test(INITDATA_SECRET)) {
+  console.error("TELEGRAM_INITDATA_SECRET_HEX must be the 64-hex"
+    + " HMAC-SHA256(key=\"WebAppData\", msg=bot token).");
   process.exit(1);
 }
 
@@ -216,16 +234,28 @@ function safeEqual(a, b) {
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
-// The client IP for auth logging and rate limiting. Behind nginx or
-// Cloudflare the socket address is the proxy, so prefer the headers the
-// proxy sets: CF-Connecting-IP, then the first X-Forwarded-For entry.
-// This trusts the proxy — correct in the documented deployment, where
-// the relay only listens on loopback and is reached through nginx.
+// Forwarded headers (CF-Connecting-IP, X-Forwarded-For) are only
+// believed when a proxy you control is in front: set TRUST_PROXY=1
+// when nginx or Cloudflare terminates in front of the relay. The
+// relay is directly exposed (0.0.0.0 + direct TLS, no nginx — see
+// docs/server-browser-setup.md), so by default they are ignored:
+// anyone on the internet can forge them, and a forged header used to
+// pick the lockout key, so an attacker could lock the owner out with
+// the correct secret (row 12). The direct socket address is the key
+// unless TRUST_PROXY says a proxy is in front.
+const TRUST_PROXY = process.env.TRUST_PROXY === "1"
+  || process.env.TRUST_PROXY === "true";
+
+// The client IP for auth logging and rate limiting. Without a trusted
+// proxy in front this is the direct socket address — the only value
+// the client cannot forge.
 function getClientIp(req) {
-  const cf = req.headers["cf-connecting-ip"];
-  if (typeof cf === "string" && cf) return cf.split(",")[0].trim();
-  const xff = req.headers["x-forwarded-for"];
-  if (typeof xff === "string" && xff) return xff.split(",")[0].trim();
+  if (TRUST_PROXY) {
+    const cf = req.headers["cf-connecting-ip"];
+    if (typeof cf === "string" && cf) return cf.split(",")[0].trim();
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string" && xff) return xff.split(",")[0].trim();
+  }
   return req.socket.remoteAddress || "unknown";
 }
 
@@ -1645,6 +1675,13 @@ async function handleApi(req, res) {
       return;
     }
 
+    // A Muse driving action is activity too: mark the session active
+    // and resume a stream paused for idleness, so the owner watches
+    // the result live instead of a frozen frame (row 11). Before this,
+    // only viewer input and navigation resumed the stream, so the view
+    // froze 3 seconds into any Muse-driven sequence.
+    await noteViewerInput(session);
+
     try {
       // All driving actions go to the active tab.
       const tab = activeTab(session);
@@ -1935,46 +1972,25 @@ wss.on("connection", async (ws, req) => {
     return;
   }
   session.lastSeen = Date.now();
-  session.viewers.add(ws);
   ws.sessionId = sid; // heartbeat re-checks this socket's token expiry
-  log(`viewer connected ${sid}`);
-  if (INITDATA_REQUIRED) {
-    // The live view starts only after the WebApp proves, with its
-    // first message, that Telegram really opened it for the owner.
-    ws.pendingInit = true;
-    ws.initTimer = setTimeout(() => {
-      try { ws.close(4401, "initData timeout"); } catch { /* already closed */ }
-    }, 10000);
-    ws.send(JSON.stringify({ type: "need-init" }));
-  } else {
-    try {
-      const tab = activeTab(session);
-      if (tab) {
-        await startScreencast(tab);
-        watchScreencast(session, tab);
-        // One screenshot-frame to this viewer only: a static page
-        // emits no screencast frames, so without this the viewer
-        // sees black until something repaints.
-        sendFirstFrame(tab, [ws]);
-      }
-      await refreshActive(session);
-    } catch (err) {
-      log(`screencast start failed ${sid}: ${err.message || err}`);
-    }
-    ws.send(JSON.stringify(stateMessage(session)));
-  }
-
+  // Register the socket handlers BEFORE any await (and before the
+  // viewer joins): a disconnect during the screencast start must
+  // still run the close handler, or the viewer leaks in `viewers`
+  // forever (row 26). The message handler is registered here too, so
+  // an `init` sent at once is never lost.
   ws.on("message", async (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     session.lastSeen = Date.now();
     if (INITDATA_REQUIRED && ws.pendingInit) {
       if (msg.type === "init" && typeof msg.initData === "string") {
-        const v = verifyInitData(msg.initData, INITDATA_HASH, INITDATA_OWNER_ID);
+        const v = verifyInitData(msg.initData, INITDATA_SECRET, INITDATA_OWNER_ID);
         if (v.ok) {
           ws.pendingInit = false;
           clearTimeout(ws.initTimer);
           log(`viewer verified ${sid} user ${v.user.id}`);
+          session.viewers.add(ws);
+          log(`viewer connected ${sid}`);
           try {
             const tab = activeTab(session);
             if (tab) {
@@ -1989,7 +2005,7 @@ wss.on("connection", async (ws, req) => {
           } catch (err) {
             log(`screencast start failed ${sid}: ${err.message || err}`);
           }
-          ws.send(JSON.stringify(stateMessage(session)));
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(stateMessage(session)));
         } else {
           log(`ws initData failed (${v.reason}) ${sid}`);
           ws.close(4401, "bad initData");
@@ -2224,6 +2240,36 @@ wss.on("connection", async (ws, req) => {
       try { await stopScreencast(activeTab(session)); } catch { /* ignore */ }
     }
   });
+  // The viewer joins `viewers` only after initData verification (or
+  // at once when initData binding is off): until then it gets neither
+  // state nor frames (row 1).
+  if (INITDATA_REQUIRED) {
+    // The live view starts only after the WebApp proves, with its
+    // first message, that Telegram really opened it for the owner.
+    ws.pendingInit = true;
+    ws.initTimer = setTimeout(() => {
+      try { ws.close(4401, "initData timeout"); } catch { /* already closed */ }
+    }, 10000);
+    ws.send(JSON.stringify({ type: "need-init" }));
+  } else {
+    session.viewers.add(ws);
+    log(`viewer connected ${sid}`);
+    try {
+      const tab = activeTab(session);
+      if (tab) {
+        await startScreencast(tab);
+        watchScreencast(session, tab);
+        // One screenshot-frame to this viewer only: a static page
+        // emits no screencast frames, so without this the viewer
+        // sees black until something repaints.
+        sendFirstFrame(tab, [ws]);
+      }
+      await refreshActive(session);
+    } catch (err) {
+      log(`screencast start failed ${sid}: ${err.message || err}`);
+    }
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(stateMessage(session)));
+  }
 });
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);

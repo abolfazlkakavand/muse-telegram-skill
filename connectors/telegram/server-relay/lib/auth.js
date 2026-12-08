@@ -9,20 +9,48 @@
 // WebSocket token failures) or a session id (repeated bad tokens aimed at
 // one session). A locked key gets 429 (HTTP) or a 4429 close (WebSocket)
 // instead of another 401/4401 — guessing stops being free.
-
+//
+// The state map is pruned: an entry with no recent failure and no
+// active lock is dead and dropped (at most once a minute, so the
+// sweep never taxes the hot path), and a hard cap drops the oldest
+// entries first — a flood of distinct keys (e.g. forged IPs) cannot
+// grow memory without bound (row 12).
 // Defaults: 5 failures in 5 minutes -> locked out for 15 minutes.
 export function createAuthLimiter({
   maxFailures = 5,
   windowMs = 5 * 60 * 1000,
   lockMs = 15 * 60 * 1000,
+  maxEntries = 10000,
+  pruneIntervalMs = 60 * 1000,
 } = {}) {
   const states = new Map(); // key -> { failures: [ms], lockedUntil: ms }
+  let lastPrune = 0;
+  function prune(now = Date.now()) {
+    // The expiry sweep runs at most once a minute (never on the hot
+    // path); the cap is enforced on every call — it is a no-op while
+    // the map is under the cap.
+    if (now - lastPrune >= pruneIntervalMs) {
+      lastPrune = now;
+      for (const [key, s] of states) {
+        const fresh = s.failures.some((t) => now - t < windowMs);
+        if (!fresh && s.lockedUntil <= now) states.delete(key);
+      }
+    }
+    // Safety valve: never let a flood of distinct keys grow the map
+    // without bound — drop the oldest entries first (Map keeps
+    // insertion order, so the first key is the oldest).
+    while (states.size > maxEntries) {
+      states.delete(states.keys().next().value);
+    }
+  }
   return {
     isLocked(key, now = Date.now()) {
+      prune(now);
       const s = states.get(key);
       return !!s && s.lockedUntil > now;
     },
     recordFailure(key, now = Date.now()) {
+      prune(now);
       let s = states.get(key);
       if (!s) { s = { failures: [], lockedUntil: 0 }; states.set(key, s); }
       s.failures = s.failures.filter((t) => now - t < windowMs);
@@ -31,7 +59,10 @@ export function createAuthLimiter({
         s.lockedUntil = now + lockMs;
         s.failures = [];
       }
+      prune(now); // enforce the cap after the insert
     },
+    // Live entry count (for tests and diagnostics).
+    size() { return states.size; },
   };
 }
 
