@@ -2,9 +2,16 @@
 // the relay service runs as a normal user (ubuntu) and does not need
 // it. Now --no-sandbox is only added when the relay itself runs as
 // root (Chrome refuses to start as root with the sandbox on), and
-// CHROME_NO_SANDBOX=0 forces it off. The test proves it with a
-// recorder script as CHROME_BIN: it writes Chrome's argv to a file
-// instead of starting a browser. Run with `npm test`.
+// CHROME_NO_SANDBOX=0 forces it off (CHROME_NO_SANDBOX=1 forces it
+// on). The test proves it with a recorder script as CHROME_BIN: it
+// writes Chrome's argv to a file instead of starting a browser. Run
+// with `npm test`.
+//
+// The default behaviour depends on the runner's UID, so the test
+// asserts the flag MATCHES the UID instead of assuming root: it
+// passes both as root and as a non-root user (GitHub Actions runs
+// UID 1001 — the old test asserted getuid() === 0 and failed CI
+// on every run while passing locally as root).
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -93,19 +100,37 @@ function fireSessionCreate(base) {
   }).catch(() => {});
 }
 
-test("row 8: as root, Chrome is launched with --no-sandbox (the default)", async () => {
-  assert.equal(process.getuid(), 0,
-    "this test expects to run as root, like the CI/VM runner");
+test("row 8: by default, --no-sandbox follows the runner's UID", async () => {
+  const isRoot = typeof process.getuid === "function"
+    && process.getuid() === 0;
   const port = 18771;
   const argvFile = spawnRelay(port, 18991, {});
   const base = `http://127.0.0.1:${port}`;
   await waitForHealth(base);
   fireSessionCreate(base);
   const argv = await waitForFile(argvFile);
-  assert.match(argv, /(^|\s)--no-sandbox(\s|$)/);
+  if (isRoot) {
+    assert.match(argv, /(^|\s)--no-sandbox(\s|$)/,
+      "as root Chrome must launch with --no-sandbox");
+  } else {
+    assert.doesNotMatch(argv, /--no-sandbox/,
+      "as a non-root user Chrome must launch with the sandbox on");
+  }
   // The rest of the flags are untouched.
   assert.match(argv, /--headless=new/);
   assert.match(argv, /--remote-debugging-port=18991/);
+});
+
+test("row 8: CHROME_NO_SANDBOX=1 forces --no-sandbox even as non-root", async () => {
+  const port = 18773;
+  const argvFile = spawnRelay(port, 18993, { CHROME_NO_SANDBOX: "1" });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHealth(base);
+  fireSessionCreate(base);
+  const argv = await waitForFile(argvFile);
+  assert.match(argv, /(^|\s)--no-sandbox(\s|$)/);
+  assert.match(argv, /--headless=new/);
+  assert.match(argv, /--remote-debugging-port=18993/);
 });
 
 test("row 8: CHROME_NO_SANDBOX=0 launches Chrome with the sandbox on", async () => {

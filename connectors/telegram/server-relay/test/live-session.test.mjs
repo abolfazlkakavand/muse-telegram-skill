@@ -267,11 +267,13 @@ test("touch input reaches Chrome as dispatchTouchEvent and takes control", async
     { type: "touchStart", touchPoints: [{ x: 640, y: 450, id: 1 }] });
   ws.send(JSON.stringify({ type: "touch", kind: "touchMove",
     points: [{ id: 1, x: 640, y: 400 }] }));
+  // touchEnd carries no points (CDP contract): the relay strips
+  // the point the client sent and forwards an empty touchEnd.
   ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
     points: [{ id: 1, x: 640, y: 400 }] }));
   await waitFor(() => fake.touchEvents.length >= before + 3);
   assert.deepEqual(fake.touchEvents[fake.touchEvents.length - 1],
-    { type: "touchEnd", touchPoints: [{ x: 640, y: 400, id: 1 }] });
+    { type: "touchEnd", touchPoints: [] });
   // Out-of-range coordinates are clamped to the 1280x900 viewport.
   ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
     points: [{ id: 7, x: 5000, y: -5 }] }));
@@ -603,6 +605,54 @@ test("the fake Chrome rejects the removed Page.goBack / Page.goForward", async (
   assert.equal(hist.result.currentIndex, 0);
   assert.equal(hist.result.entries.length, 1);
   assert.equal(hist.result.entries[0].url, "about:blank");
+  ws.close();
+});
+
+// The fake Chrome enforces the CDP touch contract, like real Chrome
+// 158: a touchEnd/touchCancel that carries points is a protocol
+// violation and must ERROR (touchPoints must be []), and a
+// touchStart/touchMove with no points must ERROR too. A relay that
+// forwards one fails loudly in tests instead of silently corrupting
+// Chrome's touch state.
+test("the fake Chrome rejects touchEnd/touchCancel with points and touchStart/touchMove without", async () => {
+  const res = await fetch(`http://127.0.0.1:${fake.port}/json/new`, { method: "PUT" });
+  assert.equal(res.status, 200);
+  const target = await res.json();
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.on("open", resolve);
+    ws.on("error", reject);
+  });
+  const send = (method, params) => new Promise((resolve) => {
+    const id = Math.floor(Math.random() * 100000) + 1;
+    const onMsg = (raw) => {
+      const m = JSON.parse(raw.toString());
+      if (m.id === id) { ws.off("message", onMsg); resolve(m); }
+    };
+    ws.on("message", onMsg);
+    ws.send(JSON.stringify({ id, method, params: params || {} }));
+  });
+  const touch = (type, touchPoints) => send("Input.dispatchTouchEvent",
+    { type, touchPoints });
+  const before = fake.touchProtocolViolations.length;
+  // Valid: a start with points, an end with none.
+  assert.equal((await touch("touchStart",
+    [{ x: 640, y: 450, id: 1 }])).error, undefined);
+  assert.equal((await touch("touchEnd", [])).error, undefined);
+  assert.equal((await touch("touchCancel", [])).error, undefined);
+  // Invalid: an end/cancel that carries points.
+  for (const type of ["touchEnd", "touchCancel"]) {
+    const reply = await touch(type, [{ x: 640, y: 450, id: 1 }]);
+    assert.ok(reply.error, `${type} with points must error`);
+    assert.match(reply.error.message, /must not contain touch points/);
+  }
+  // Invalid: a start/move with no points.
+  for (const type of ["touchStart", "touchMove"]) {
+    const reply = await touch(type, []);
+    assert.ok(reply.error, `${type} without points must error`);
+    assert.match(reply.error.message, /must contain at least one touch point/);
+  }
+  assert.equal(fake.touchProtocolViolations.length, before + 4);
   ws.close();
 });
 
@@ -991,17 +1041,25 @@ test("touch points are lifted up, mouse points are not", async () => {
   fire("pointerdown", { ...base, pointerType: "touch" });
   const touch = sent.pop();
   assert.equal(touch.type, "touch");
-  // scale = max(1280/1080, 900/760) = 1.185..., lift = round(10 * scale) = 12.
-  assert.equal(touch.points[0].y, mouse.y - 12);
+  // scale = max(1280/1080, 900/760) = 1.185..., lift = min(round(2 * scale), 8) = 2.
+  assert.equal(touch.points[0].y, mouse.y - 2);
   assert.equal(touch.points[0].x, mouse.x);
   // Near the top edge the lift clamps at 0 instead of going negative;
   // the mouse point at the same spot is unlifted.
   fire("pointerup", { ...base, pointerType: "touch" });
   sent.length = 0;
   fire("pointerdown", { ...base, pointerType: "touch", pointerId: 2, clientY: 105 });
-  assert.equal(sent.pop().points[0].y, 0);
+  assert.equal(sent.pop().points[0].y, 4);
   fire("pointerdown", { ...base, pointerType: "mouse", pointerId: 3, clientY: 105 });
   assert.equal(sent.pop().y, 6);
+  // Closer to the top the lift would go negative, so it clamps at 0.
+  // (Finger 2 is still down, so the start carries both points.)
+  fire("pointerdown", { ...base, pointerType: "touch", pointerId: 4, clientY: 101 });
+  const both = sent.pop().points;
+  assert.equal(both.find((p) => p.id === 4).y, 0);
+  assert.equal(both.find((p) => p.id === 2).y, 4);
+  fire("pointerdown", { ...base, pointerType: "mouse", pointerId: 5, clientY: 101 });
+  assert.equal(sent.pop().y, 1);
 });
 
 // A scroll must never turn into a pinch: a pointer whose up was lost
@@ -1079,7 +1137,8 @@ test("a lost pointer does not turn the next scroll into a pinch", async () => {
   assert.equal(start.points[0].id, 3);
   const purged = sent.pop();
   assert.equal(purged.kind, "touchCancel");
-  assert.equal(purged.points[0].id, 2);
+  assert.deepEqual(purged.points, [],
+    "a touchCancel carries no points (CDP contract)");
 });
 
 // Item 3 (tabs): the client renders the tab strip from state

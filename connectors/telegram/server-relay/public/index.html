@@ -51,7 +51,7 @@
     flex: none; width: 32px; border: none; border-radius: 8px 8px 0 0;
     background: transparent; color: #ccc; font-size: 18px; cursor: pointer;
   }
-  #view { flex: 1; position: relative; overflow: hidden; touch-action: none; }
+  #view { flex: 1; position: relative; overflow: hidden; touch-action: none; background: #000; }
   #nav {
     display: flex; gap: 8px; padding: 8px 10px; background: #222;
     position: relative; align-items: center;
@@ -80,7 +80,14 @@
     border-radius: 8px;
   }
   #menu button:hover { background: #3a3a3a; }
-  #frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  /* The pinch preview is a CSS transform on this wrapper, not on
+     the <img>: scaling the img also scales its black letterbox
+     bars. The wrapper is laid out exactly over the displayed
+     image (the content box) and clipped, so the preview zooms
+     only the image and the bars stay black — the same as Chrome's
+     real zoom, which never touches the bars. */
+  #frame-clip { position: absolute; overflow: hidden; left: 0; top: 0; width: 100%; height: 100%; }
+  #frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; display: block; }
   #hint {
     position: absolute; inset: 0; display: flex; align-items: center;
     justify-content: center; text-align: center; padding: 20px;
@@ -104,7 +111,7 @@
   <div id="nav">
     <button id="btn-back" type="button" title="برگرد">←</button>
     <button id="btn-reload" type="button" title="رفرش">↻</button>
-    <form id="addr-form"><input id="addr" type="text" placeholder="جستجو یا آدرس" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go"></form>
+    <form id="addr-form"><input id="addr" type="text" placeholder="جستجو یا آدرس" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" dir="ltr" enterkeyhint="go"></form>
     <button id="btn-menu" type="button" title="منو">☰</button>
     <div id="menu" style="display:none">
       <button id="menu-open" type="button">🌐 باز کردن در مرورگر گوشی</button>
@@ -114,9 +121,9 @@
   </div>
   <div id="status"><span id="state">… وصل شدن</span><span id="who"></span></div>
   <div id="view">
-    <img id="frame" alt="">
+    <div id="frame-clip"><img id="frame" alt=""></div>
     <div id="hint">در حال وصل شدن به مرورگر…</div>
-    <input id="kbd" type="text" autocomplete="off" autocapitalize="off" autocorrect="off">
+    <input id="kbd" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" dir="ltr" lang="en" inputmode="text">
   </div>
   <div id="bar">
     <button id="btn-kbd" type="button">⌨️ صفحه‌کلید</button>
