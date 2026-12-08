@@ -87,6 +87,16 @@ session. Never leave it open by mistake — sessions cost credits.
 - If a country cannot be used, Notte may fall back to another proxy
   and warn about it (`PROXY_FALLBACK_USED`); the bot tells the owner
   which country the session actually got.
+- **Google "unusual traffic" / captcha:** if Google shows its
+  "unusual traffic" page (or a captcha) during a search, that is the
+  shared proxy IP's reputation — many automated queries come from the
+  same IP, so Google flags it. It is **not** the cookie choice:
+  rejecting cookies does not cause it, and accepting them does not
+  prevent it. The fix is a fresh session in another country (a new
+  proxy IP): close this one and start again with a different country.
+  If a captcha widget is shown, solve it yourself in the WebApp. The
+  relay detects the page and tells the bot, so the bot will suggest
+  the fresh session for you.
 
 ## 5. Day-to-day
 

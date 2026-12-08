@@ -176,9 +176,28 @@ test("remote session creation drives a Notte-style browser, not local Chrome", a
     c.method === "Page.addScriptToEvaluateOnNewDocument");
   assert.ok(script, "webdriver script must be registered on a remote tab");
   assert.ok(script.params.source.includes("webdriver"));
+  // The extra stealth scripts (row 47): a window.chrome object and a
+  // languages list, both plain desktop-Chrome facts, also registered
+  // on a remote tab before the first navigate.
+  const scripts = calls.filter((c) =>
+    c.method === "Page.addScriptToEvaluateOnNewDocument");
+  assert.ok(scripts.some((c) => c.params.source.includes("window, 'chrome'")),
+    "window.chrome stub must be registered on a remote tab");
+  assert.ok(scripts.some((c) => c.params.source.includes("languages")),
+    "languages override must be registered on a remote tab");
+  // Row 46: the viewport is forced to exactly 1280x900 on a remote
+  // tab too (a Notte Chrome opens at its own size, e.g. 1365x681, and
+  // the whole input path assumes 1280x900 — taps land off-target).
+  const metrics = calls.find((c) =>
+    c.method === "Emulation.setDeviceMetricsOverride");
+  assert.ok(metrics, "viewport override must be sent on a remote tab");
+  assert.deepEqual(metrics.params,
+    { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   const firstNav = calls.findIndex((c) => c.method === "Page.navigate");
   assert.ok(calls.findIndex((c) =>
     c.method === "Emulation.setUserAgentOverride") < firstNav);
+  assert.ok(calls.findIndex((c) =>
+    c.method === "Emulation.setDeviceMetricsOverride") < firstNav);
   // Fetch interception is on for the remote tab too.
   assert.ok(calls.some((c) => c.method === "Fetch.enable"));
 });
