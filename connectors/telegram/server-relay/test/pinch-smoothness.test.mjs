@@ -1,7 +1,15 @@
-// Pinch smoothness + adaptive frame rate tests for the relay.
+// Pinch 1:1 passthrough + adaptive frame rate tests for the relay.
 // Runs against a real relay process backed by the fake Chrome, with
 // slow (30ms) CDP replies to model a remote Chrome: move events must
 // pipeline behind slow replies instead of serialising behind them.
+//
+// Row 48: the row-39 damping is GONE — a fast pinch reaches Chrome
+// exactly as the phone sent it (no 12% per-event cap, no ramp), so
+// the zoom follows the finger-distance ratio at the user's own
+// speed. These tests prove the passthrough: a distance jump lands
+// whole, and alternating moves arrive verbatim. (The file keeps its
+// old name so the snapshot push does not orphan a stale copy; the
+// "smoothness" it now proves is the absence of damping.)
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -113,10 +121,10 @@ after(async () => {
   if (fake) await fake.close();
 });
 
-// A huge one-event distance jump must arrive at Chrome as a ramp,
-// not a jump: the first move after 100 -> 260 may move the distance
-// by at most 12% (min 8px), and each following move the same again.
-test("pinch: a one-event distance jump is damped into a ramp", async () => {
+// A fast pinch reaches Chrome exactly as sent: a one-event distance
+// jump from 100 to 260 lands whole (not a 12% ramp), and the next
+// move to 300 lands whole too. The zoom follows the fingers 1:1.
+test("pinch: a fast pinch passes through 1:1, no damping", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
@@ -133,19 +141,17 @@ test("pinch: a one-event distance jump is damped into a ramp", async () => {
   send({ type: "touch", kind: "touchMove", points: two(260) });
   await waitFor(() => touchMoves().length > before);
   const first = pinchDist(touchMoves()[touchMoves().length - 1].touchPoints);
-  assert.ok(first <= 100 * 1.12 + 2, `first damped distance ${first}, want <= 114`);
-  assert.ok(first > 100, `first damped distance ${first}, want > 100`);
-  send({ type: "touch", kind: "touchMove", points: two(260) });
+  assert.ok(Math.abs(first - 260) <= 2, `first distance ${first}, want ~260`);
+  send({ type: "touch", kind: "touchMove", points: two(300) });
   await waitFor(() => touchMoves().length > before + 1);
   const second = pinchDist(touchMoves()[touchMoves().length - 1].touchPoints);
-  assert.ok(second > first, `second ${second} should keep climbing from ${first}`);
-  assert.ok(second <= first * 1.12 + 2, `second ${second} jumped too far from ${first}`);
+  assert.ok(Math.abs(second - 300) <= 2, `second distance ${second}, want ~300`);
   ws.close();
 });
 
-// Alternating jitter (100 <-> 120) must never jump more than the
-// per-event cap between consecutive moves Chrome receives.
-test("pinch: alternating jitter never jumps more than the cap", async () => {
+// Alternating moves arrive verbatim: the forwarded distance equals
+// the sent distance on every move — no cap, no ramp, no smoothing.
+test("pinch: alternating moves pass through verbatim", async () => {
   const created = await createSession("https://example.com");
   const { ws, messages } = connectViewer(created.session_id, created.token);
   await waitFor(() => messages.find((m) => m.type === "state"));
@@ -163,10 +169,10 @@ test("pinch: alternating jitter never jumps more than the cap", async () => {
   }
   await waitFor(() => touchMoves().length >= before + 10);
   const dists = touchMoves().slice(before).map((e) => pinchDist(e.touchPoints));
-  for (let i = 1; i < dists.length; i++) {
-    const cap = Math.max(8, 0.12 * dists[i - 1]) + 2;
-    assert.ok(Math.abs(dists[i] - dists[i - 1]) <= cap,
-      `move ${i}: distance jumped ${dists[i - 1]} -> ${dists[i]} (cap ${cap})`);
+  for (let i = 0; i < dists.length; i++) {
+    const want = i % 2 ? 120 : 100;
+    assert.ok(Math.abs(dists[i] - want) <= 2,
+      `move ${i}: distance ${dists[i]}, want ${want}`);
   }
   ws.close();
 });

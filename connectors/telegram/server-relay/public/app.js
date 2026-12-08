@@ -204,14 +204,12 @@
   // pointers stay in the map, so a later pointermove/pointerup works
   // normally. (The old code cancelled the pointers and dropped them
   // from the map, so the next pointermove was ignored because the
-  // pointer was unknown.) The pinch preview is untouched: the
-  // fingers never left the glass, so the zoom already applied stays
-  // and the next move scales from the original pinch start.
+  // pointer was unknown.) The zoom Chrome already applied stays —
+  // the fingers never left the glass — and the next move continues
+  // from the fingers' real positions.
   function restartPointers() {
-    // No finger down: no pinch can be live, so a stale preview
-    // transform (from a pinch that ended while the socket was down)
-    // is cleared — this is what the old onopen cancel did.
-    if (activePointers.size === 0) { clearPinchPreview(); return; }
+    // No finger down: nothing to re-start.
+    if (activePointers.size === 0) return;
     var points = touchPoints();
     activePointers.forEach(function (p, id) {
       send({ type: "touch", kind: "touchCancel",
@@ -340,89 +338,23 @@
   // point that left the screen.
   var activePointers = new Map();
 
-  // Pinch prediction: a touchMove carries every point down, but only
-  // the moving finger is fresh — the other finger's last event is up
-  // to 33ms old (the move throttle below), so the pinch distance
-  // Chrome sees mixes fresh + stale and the zoom jitters. When two
-  // or more fingers are down, predict each point's current position
-  // from its last two samples: a still finger has ~zero velocity, so
-  // its prediction is just its position, and a finger whose event
-  // was throttled is extrapolated to about where it is now. The
-  // prediction is capped at a few pixels, so a wrong guess can never
-  // yank the gesture. The relay damps what is left (see dampPinch
-  // in server.js) — this is the first half, the relay the guarantee.
-  var PINCH_PREDICT_MAX_PX = 12;
-  var PINCH_PREDICT_MAX_AGE_MS = 100;
-
-  function predictedPoints(now) {
-    var points = [];
-    activePointers.forEach(function (p, id) {
-      var x = p.x, y = p.y;
-      if (p.pat !== undefined && p.at > p.pat
-          && now - p.at <= PINCH_PREDICT_MAX_AGE_MS) {
-        var dt = p.at - p.pat;
-        var dx = (p.x - p.px) / dt * (now - p.at);
-        var dy = (p.y - p.py) / dt * (now - p.at);
-        var len = Math.sqrt(dx * dx + dy * dy);
-        if (len > PINCH_PREDICT_MAX_PX) {
-          dx *= PINCH_PREDICT_MAX_PX / len;
-          dy *= PINCH_PREDICT_MAX_PX / len;
-        }
-        x = Math.round(p.x + dx);
-        y = Math.round(p.y + dy);
-      }
-      points.push({ id: id, x: x, y: y });
-    });
-    return points;
-  }
-
+  // Pinch zoom is 1:1 (row 48): every touch event carries the
+  // exact positions of all fingers down, exactly as the pointer
+  // events reported them — no prediction, no extrapolation, no
+  // smoothing. A still finger is sent where it is, a moving finger
+  // where it moved to; Chrome computes the zoom from the true
+  // finger-distance ratio. (The row-39 prediction that extrapolated
+  // the stale finger was removed: it overshot and made the distance
+  // jump.) The second finger's position in each move is at most one
+  // throttle step (~33ms) old — that staleness is accepted, because
+  // a live probe on real Chrome showed the pinch scale accumulates
+  // per move event, so a faster stream would overshoot more.
   function touchPoints() {
-    if (activePointers.size >= 2) return predictedPoints(Date.now());
     var points = [];
     activePointers.forEach(function (p, id) {
       points.push({ id: id, x: p.x, y: p.y });
     });
     return points;
-  }
-
-  // Instant pinch preview: the zoom Chrome applies only shows up
-  // after the full round trip (touch -> relay -> Chrome -> frame),
-  // so without feedback the user overshoots and the zoom jumps.
-  // While two fingers are down, scale the displayed frame around
-  // the pinch centroid by the distance ratio — the picture follows
-  // the fingers at once, and Chrome's real zoom catches up behind
-  // it. The scale is smoothed, so a jittery sample cannot wobble
-  // the picture. The transform is cleared the moment the pinch
-  // ends, so the next real frame shows the true zoom.
-  var pinchPreview = null; // { dist, smooth } or null
-
-  function pinchScreenGeometry() {
-    var pts = [];
-    activePointers.forEach(function (p) { pts.push(p); });
-    if (pts.length < 2) return null;
-    return {
-      dist: Math.hypot(pts[0].sx - pts[1].sx, pts[0].sy - pts[1].sy),
-      cx: (pts[0].sx + pts[1].sx) / 2,
-      cy: (pts[0].sy + pts[1].sy) / 2,
-    };
-  }
-
-  function updatePinchPreview() {
-    var g = pinchScreenGeometry();
-    if (!g || g.dist <= 0) { clearPinchPreview(); return; }
-    if (!pinchPreview) pinchPreview = { dist: g.dist, smooth: 1 };
-    var scale = Math.max(0.4, Math.min(3.5, g.dist / pinchPreview.dist));
-    pinchPreview.smooth = pinchPreview.smooth * 0.4 + scale * 0.6;
-    var r = frame.getBoundingClientRect();
-    frame.style.transformOrigin =
-      (g.cx - r.left) + "px " + (g.cy - r.top) + "px";
-    frame.style.transform = "scale(" + pinchPreview.smooth.toFixed(3) + ")";
-  }
-
-  function clearPinchPreview() {
-    pinchPreview = null;
-    frame.style.transform = "";
-    frame.style.transformOrigin = "";
   }
 
   // A pointer whose up was lost (capture lost, socket dropped, page
@@ -442,7 +374,6 @@
 
   function cancelAllPointers() {
     activePointers.forEach(function (p, id) { cancelPointer(id, p); });
-    clearPinchPreview();
   }
 
   function purgeStalePointers() {
@@ -458,16 +389,12 @@
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       purgeStalePointers();
-      // Screen position rides along for the pinch preview (the
-      // viewport x/y above is what Chrome gets); px/py/pat are the
-      // previous sample, for the pinch prediction.
-      p.sx = ev.clientX; p.sy = ev.clientY;
-      p.px = p.x; p.py = p.y;
-      p.at = Date.now(); p.pat = p.at;
+      // at is the last-seen time, for the stale-pointer guard;
+      // the viewport x/y above is what Chrome gets.
+      p.at = Date.now();
       activePointers.set(ev.pointerId, p);
       try { view.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
       send({ type: "touch", kind: "touchStart", points: touchPoints() });
-      if (activePointers.size >= 2) updatePinchPreview();
     } else {
       send({ type: "mouse", kind: "mousePressed", x: p.x, y: p.y, button: "left" });
     }
@@ -479,7 +406,6 @@
       activePointers.delete(ev.pointerId);
       send({ type: "touch", kind: "touchEnd",
         points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
-      if (activePointers.size < 2) clearPinchPreview();
     } else {
       send({ type: "mouse", kind: "mouseReleased", x: p.x, y: p.y, button: "left" });
     }
@@ -490,7 +416,6 @@
       activePointers.delete(ev.pointerId);
       send({ type: "touch", kind: "touchCancel",
         points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
-      if (activePointers.size < 2) clearPinchPreview();
     }
   });
   view.addEventListener("lostpointercapture", function (ev) {
@@ -499,24 +424,29 @@
     // pointer lingers and the next scroll pinches.
     if (ev.pointerType === "touch" && activePointers.has(ev.pointerId)) {
       cancelPointer(ev.pointerId, activePointers.get(ev.pointerId));
-      if (activePointers.size < 2) clearPinchPreview();
     }
   });
   var lastMove = 0;
   view.addEventListener("pointermove", function (ev) {
     var t = Date.now();
+    // The move throttle stays 33ms for every move, pinch or not.
+    // A faster stream during a pinch was tried and REVERTED (row 48):
+    // a live probe on real Chrome showed the pinch scale
+    // accumulates per move event — the same 200->300 spread gives
+    // scale 1.30 in 1 move but 2.89 in 10 moves — so a 60/sec
+    // stream would overshoot more, not less. 33ms is the pre-39
+    // rate: the fewest events the pointer stream gives, hence the
+    // least accumulation. Exact 1:1 would need the relay to read
+    // back visualViewport.scale and compensate (a follow-up, not
+    // this batch); the relay's job here is to send true points.
     if (t - lastMove < 33) return;
     lastMove = t;
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       if (!activePointers.has(ev.pointerId)) return;
-      var old = activePointers.get(ev.pointerId);
-      p.px = old.x; p.py = old.y; p.pat = old.at;
-      p.sx = ev.clientX; p.sy = ev.clientY;
       p.at = Date.now();
       activePointers.set(ev.pointerId, p);
       send({ type: "touch", kind: "touchMove", points: touchPoints() });
-      if (activePointers.size >= 2) updatePinchPreview();
     } else {
       send({ type: "mouse", kind: "mouseMoved", x: p.x, y: p.y, button: "none" });
     }

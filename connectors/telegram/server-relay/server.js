@@ -103,15 +103,6 @@ const SCREENCAST_STALL_MS = Number(process.env.SCREENCAST_STALL_MS || 5000);
 // out a hiccup, small enough that the page does not lag the finger
 // on a slow connection.
 const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 131072);
-// Pinch-zoom damping: the phone sends touch points up to 30/sec and
-// only the moving finger is fresh — the other is up to 33ms stale —
-// so the pinch distance Chrome sees jitters and the zoom jumps. The
-// relay clamps how much the two-finger distance may change in ONE
-// touchMove: at most 12% of the current distance (min 8px), so a fast
-// pinch still zooms quickly but a stale-sample wobble cannot yank
-// the zoom in and out. See dampPinch, in the touch handler.
-const PINCH_MAX_STEP_FRAC = 0.12;
-const PINCH_MAX_STEP_MIN_PX = 8;
 // Adaptive frame rate: when a viewer cannot drain the stream, the
 // relay used to only drop whole frames for it — bursts of nothing,
 // then a burst of stale frames. Instead, after enough drops in a
@@ -825,7 +816,6 @@ async function finishTab(session, targetId, cdp, url) {
     screencastOn: false,
     screencastRestarted: false,
     frameSkip: 1, // everyNthFrame in force for this tab (adaptive rate)
-    pinchDist: null, // damped two-finger distance of the last touchMove
     lastFrameAt: 0,
     canGoBack: false,
     canGoForward: false,
@@ -1128,44 +1118,6 @@ async function setFrameSkip(session, tab, skip) {
     await stopScreencast(tab);
     await startScreencast(tab);
   } catch { /* a failed restart retries on the next input */ }
-}
-
-// Pinch-zoom damping: the two-finger distance of a set of points.
-function pinchDistance(points) {
-  let d = 0;
-  for (let i = 0; i < points.length; i++) {
-    for (let j = i + 1; j < points.length; j++) {
-      d = Math.max(d, Math.hypot(points[i].x - points[j].x,
-        points[i].y - points[j].y));
-    }
-  }
-  return d;
-}
-
-// Clamp how much the two-finger distance may change in ONE touchMove:
-// rescale the points around their centroid to the clamped distance.
-// The first move of a pinch sets the baseline and passes through
-// unchanged; a change inside the cap passes through unchanged too.
-// Points are re-clamped to the viewport after rescaling, so a
-// clamped pinch-in can never push a point off the screen.
-function dampPinch(points, tab) {
-  const dist = pinchDistance(points);
-  if (!tab.pinchDist) { tab.pinchDist = dist; return points; }
-  const prev = tab.pinchDist;
-  const cap = Math.max(PINCH_MAX_STEP_MIN_PX, PINCH_MAX_STEP_FRAC * prev);
-  if (Math.abs(dist - prev) <= cap) { tab.pinchDist = dist; return points; }
-  const clamped = prev + Math.sign(dist - prev) * cap;
-  tab.pinchDist = clamped;
-  if (dist === 0 || clamped === 0) return points;
-  let cx = 0, cy = 0;
-  for (const p of points) { cx += p.x; cy += p.y; }
-  cx /= points.length; cy /= points.length;
-  const k = clamped / dist;
-  return points.map((p) => ({
-    id: p.id,
-    x: Math.max(0, Math.min(1280, Math.round(cx + (p.x - cx) * k))),
-    y: Math.max(0, Math.min(900, Math.round(cy + (p.y - cy) * k))),
-  }));
 }
 
 async function stopScreencast(tab) {
@@ -2137,24 +2089,13 @@ wss.on("connection", async (ws, req) => {
             id: p.id,
           });
         }
-        // A pinch starts and ends here: the first two-finger event
-        // sets the damped baseline, a lifted finger clears it — the
-        // next pinch re-baselines on its own touchStart.
-        if (kind === "touchStart" && touchPoints.length >= 2) {
-          tab.pinchDist = pinchDistance(touchPoints);
-        } else if (kind === "touchEnd" || kind === "touchCancel") {
-          tab.pinchDist = null;
-        }
-        if (kind === "touchMove" && touchPoints.length >= 2) {
-          // Pinch-zoom damping (row 39): the phone sends each move
-          // with all points down, but only the moving finger is
-          // fresh — the other is up to 33ms stale — so the distance
-          // Chrome sees jitters and the zoom jumps. dampPinch caps
-          // the per-event distance change; the client also predicts
-          // the stale point (see app.js). Single-finger moves pass
-          // through untouched, so scrolling is unaffected.
-          touchPoints = dampPinch(touchPoints, tab);
-        }
+        // Pinch zoom is 1:1 (row 48): the points go to Chrome exactly
+        // as the client sent them — no damping, no per-event cap.
+        // The zoom factor Chrome computes from the finger-distance
+        // ratio then follows the user's own speed, however fast or
+        // slow the pinch is. (The 12% damping cap from row 39 was
+        // removed: it lagged the zoom behind the fingers and then
+        // jumped to catch up.)
         if (kind === "touchMove") {
           // Same pipelining as mouseMoved above: a fast move stream
           // must not queue behind a slow CDP round trip. Lifecycle
