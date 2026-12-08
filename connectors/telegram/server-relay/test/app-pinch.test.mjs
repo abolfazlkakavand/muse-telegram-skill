@@ -1,0 +1,270 @@
+// Client-side pinch tests for public/app.js: the prediction that
+// fills in the stale finger, the instant local preview, and the
+// reconnect behaviour (row 44): input queued while the socket is
+// down, and a gesture that survives a drop instead of dying.
+// app.js runs in a browser, so this file loads it in a vm context
+// with a minimal DOM stub and a controllable clock (Date.now).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_JS = fs.readFileSync(
+  path.join(__dirname, "..", "public", "app.js"), "utf8");
+
+// The view maps screen px to the 1280x900 viewport the same way
+// app.js does (viewPoint): scale is the larger of 1280/720 and
+// 900/506, a touch point is lifted 10 screen px first.
+const SCALE = Math.max(1280 / 720, 900 / 506);
+const LIFT = Math.round(10 * SCALE);
+
+function viewX(clientX) {
+  const w = 1280 / SCALE;
+  const ox = (720 - w) / 2;
+  return Math.round((clientX - ox) * SCALE);
+}
+
+function viewY(clientY) {
+  const h = 900 / SCALE;
+  const oy = (506 - h) / 2;
+  return Math.round((clientY - oy) * SCALE) - LIFT;
+}
+
+function makeElement(id) {
+  const listeners = new Map();
+  return {
+    id,
+    style: {},
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    disabled: false,
+    classList: { add() {}, remove() {} },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, ev) {
+      for (const fn of listeners.get(type) || []) fn(ev);
+    },
+    focus() {},
+    blur() {},
+    select() {},
+    setPointerCapture() {},
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 720, height: 506 };
+    },
+  };
+}
+
+function loadApp(opts = {}) {
+  const clock = { now: 1_000_000 };
+  const elements = {};
+  const documentStub = {
+    getElementById(id) {
+      if (!elements[id]) elements[id] = makeElement(id);
+      return elements[id];
+    },
+    addEventListener() {},
+    activeElement: null,
+    hidden: false,
+  };
+  const windowStub = { addEventListener() {} };
+  const sockets = [];
+  class FakeSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    constructor(url) {
+      this.url = url;
+      // A real socket starts CONNECTING; the test drives the open.
+      this.readyState = 0;
+      this.sent = [];
+      sockets.push(this);
+    }
+    send(s) { this.sent.push(s); }
+    close() { this.readyState = 3; }
+  }
+  const sandbox = {
+    document: documentStub,
+    window: windowStub,
+    location: {
+      search: "?s=sess&t=tok",
+      protocol: "https:",
+      host: "127.0.0.1",
+    },
+    WebSocket: FakeSocket,
+    Date: { now: () => clock.now },
+    setTimeout,
+    clearTimeout,
+    URLSearchParams,
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(APP_JS, sandbox);
+  const ws = sockets[0];
+  assert.ok(ws, "app.js should open a WebSocket on load");
+  // autoOpen (the default) fires the open at once, like the old
+  // harness did; pass { autoOpen: false } to drive the socket by
+  // hand for the reconnect tests below.
+  if (opts.autoOpen !== false) {
+    ws.readyState = 1;
+    if (ws.onopen) ws.onopen();
+  }
+  return { clock, elements, ws, sockets };
+}
+
+function touchEvent(pointerId, clientX, clientY) {
+  return {
+    pointerId, pointerType: "touch", clientX, clientY,
+    preventDefault() {},
+  };
+}
+
+function sentTouches(ws) {
+  return ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "touch");
+}
+
+// Two fingers down, then spread: the frame scales around the
+// fingers at once (no round trip), and lifting a finger clears it.
+test("pinch preview scales the frame and clears on lift", () => {
+  const { clock, elements } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  view.dispatch("pointerdown", touchEvent(2, 300, 200));
+  assert.equal(frame.style.transform, "scale(1.000)");
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(2, 320, 200));
+  // Distance 200 -> 220 screen px: scale 1.1, smoothed
+  // 1 * 0.4 + 1.1 * 0.6 = 1.06.
+  assert.equal(frame.style.transform, "scale(1.060)");
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(1, 110, 200));
+  // Distance 210 screen px: scale 1.05, smoothed
+  // 1.06 * 0.4 + 1.05 * 0.6 = 1.054.
+  assert.equal(frame.style.transform, "scale(1.054)");
+  view.dispatch("pointerup", touchEvent(2, 320, 200));
+  assert.equal(frame.style.transform, "");
+  assert.equal(frame.style.transformOrigin, "");
+});
+
+// The stale finger is predicted forward: finger B moved at t+40,
+// finger A moves at t+80 — B's sent position must be ahead of its
+// last real sample (capped at 12 viewport px), while the moving
+// finger A is sent exactly where it is.
+test("pinch prediction fills in the stale finger", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  view.dispatch("pointerdown", touchEvent(2, 300, 200));
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(2, 320, 200));
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(1, 110, 200));
+  const moves = sentTouches(ws).filter((m) => m.kind === "touchMove");
+  assert.equal(moves.length, 2);
+  const last = moves[1];
+  const byId = new Map(last.points.map((p) => [p.id, p]));
+  const a = byId.get(1);
+  const b = byId.get(2);
+  assert.ok(Math.abs(a.x - viewX(110)) <= 1,
+    `moving finger A sent at ${a.x}, want ~${viewX(110)}`);
+  assert.equal(a.y, viewY(200));
+  // B's last real sample is x=viewX(320); the prediction moves it
+  // forward along its velocity, capped at 12 viewport px.
+  assert.ok(b.x > viewX(320),
+    `stale finger B sent at ${b.x}, want ahead of ${viewX(320)}`);
+  assert.ok(b.x <= viewX(320) + 12,
+    `stale finger B sent at ${b.x}, prediction must cap at +12`);
+  assert.equal(b.y, viewY(200));
+});
+
+// One finger is not a pinch: no preview, no prediction, exact points.
+test("single finger: no preview and exact points", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(1, 100, 300));
+  assert.equal(frame.style.transform, "");
+  const moves = sentTouches(ws).filter((m) => m.kind === "touchMove");
+  assert.equal(moves.length, 1);
+  assert.deepEqual(moves[0].points, [{ id: 1, x: viewX(100), y: viewY(300) }]);
+});
+
+// Row 44: input while the socket is still connecting is queued and
+// sent on open, in order — nothing vanishes silently.
+test("input while connecting is queued and sent on open", () => {
+  const { clock, elements, ws } = loadApp({ autoOpen: false });
+  const view = elements.view;
+  assert.equal(ws.readyState, 0, "socket should start CONNECTING");
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(1, 100, 300));
+  assert.equal(ws.sent.length, 0, "nothing may be sent before the open");
+  ws.readyState = 1;
+  ws.onopen();
+  // The queued start + move go first, in order; then the still-down
+  // finger is re-started in Chrome (cancel + fresh start).
+  const kinds = sentTouches(ws).map((m) => m.kind);
+  assert.deepEqual(kinds,
+    ["touchStart", "touchMove", "touchCancel", "touchStart"]);
+  // And the gesture is still alive: the next move goes out normally.
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(1, 100, 350));
+  const after = sentTouches(ws);
+  assert.equal(after[after.length - 1].kind, "touchMove");
+  assert.equal(after[after.length - 1].points[0].id, 1);
+});
+
+// Row 44: a drop mid-touch must not kill the gesture — on the
+// reconnect the finger is re-started, and the next move works.
+test("reconnect mid-touch keeps the gesture alive", async () => {
+  const { clock, elements, ws, sockets } = loadApp();
+  const view = elements.view;
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(1, 100, 300));
+  assert.deepEqual(sentTouches(ws).map((m) => m.kind),
+    ["touchStart", "touchMove"]);
+  // Drop the socket: close + onclose schedules the retry in 2s.
+  ws.close();
+  ws.onclose({ code: 1006 });
+  await new Promise((r) => setTimeout(r, 2200));
+  assert.equal(sockets.length, 2, "the retry should open a new socket");
+  const next = sockets[1];
+  next.readyState = 1;
+  next.onopen();
+  // The still-down finger is cancelled in Chrome and started again.
+  assert.deepEqual(sentTouches(next).map((m) => m.kind),
+    ["touchCancel", "touchStart"]);
+  // The old socket got nothing after the drop.
+  assert.deepEqual(sentTouches(ws).map((m) => m.kind),
+    ["touchStart", "touchMove"]);
+  // The gesture continues on the new socket: the next move is sent.
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(1, 100, 350));
+  const after = sentTouches(next);
+  assert.equal(after[after.length - 1].kind, "touchMove");
+  assert.equal(after[after.length - 1].points[0].id, 1);
+});
+
+// Row 44: a finger lifted during the outage still ends cleanly —
+// its end flushes in order and no phantom re-start is sent.
+test("lift during the outage flushes the end and does not re-start", () => {
+  const { clock, elements, ws } = loadApp({ autoOpen: false });
+  const view = elements.view;
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(1, 100, 300));
+  view.dispatch("pointerup", touchEvent(1, 100, 300));
+  assert.equal(ws.sent.length, 0, "nothing may be sent before the open");
+  ws.readyState = 1;
+  ws.onopen();
+  assert.deepEqual(sentTouches(ws).map((m) => m.kind),
+    ["touchStart", "touchMove", "touchEnd"]);
+});

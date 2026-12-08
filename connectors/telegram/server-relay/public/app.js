@@ -140,8 +140,67 @@
     return p;
   }
 
+  // Outbound queue: input sent while the socket is down (still
+  // connecting, or between a drop and the retry) used to vanish
+  // silently, and a gesture that started before the drop died on
+  // the reconnect. Queue it instead and flush on open, in order.
+  // Moves are superseded by newer ones, so when the queue is full
+  // the oldest move goes first — a start, end, key or command is
+  // never dropped to make room for a move.
+  var sendQueue = [];
+  var SEND_QUEUE_MAX = 50;
+
   function send(obj) {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+      return;
+    }
+    if (sendQueue.length >= SEND_QUEUE_MAX) {
+      for (var i = 0; i < sendQueue.length; i++) {
+        var m = sendQueue[i];
+        if ((m.type === "touch" && m.kind === "touchMove")
+            || (m.type === "mouse" && m.kind === "mouseMoved")) {
+          sendQueue.splice(i, 1);
+          break;
+        }
+      }
+      // No move in the queue at all: drop the oldest entry rather
+      // than grow without bound.
+      if (sendQueue.length >= SEND_QUEUE_MAX) sendQueue.shift();
+    }
+    sendQueue.push(obj);
+  }
+
+  function flushSendQueue() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    var queued = sendQueue;
+    sendQueue = [];
+    for (var i = 0; i < queued.length; i++) {
+      ws.send(JSON.stringify(queued[i]));
+    }
+  }
+
+  // Re-start every touch still down after a (re)connect: the touch
+  // reached Chrome on the old socket, so cancel that stale touch and
+  // start it again at its current position — the gesture continues
+  // instead of dying until the user lifts and re-touches. The
+  // pointers stay in the map, so a later pointermove/pointerup works
+  // normally. (The old code cancelled the pointers and dropped them
+  // from the map, so the next pointermove was ignored because the
+  // pointer was unknown.) The pinch preview is untouched: the
+  // fingers never left the glass, so the zoom already applied stays
+  // and the next move scales from the original pinch start.
+  function restartPointers() {
+    // No finger down: no pinch can be live, so a stale preview
+    // transform (from a pinch that ended while the socket was down)
+    // is cleared — this is what the old onopen cancel did.
+    if (activePointers.size === 0) { clearPinchPreview(); return; }
+    var points = touchPoints();
+    activePointers.forEach(function (p, id) {
+      send({ type: "touch", kind: "touchCancel",
+        points: [{ id: id, x: p.x, y: p.y }] });
+    });
+    send({ type: "touch", kind: "touchStart", points: points });
   }
 
   function connect() {
@@ -167,14 +226,17 @@
       retries = 0;
       hint.style.display = "none";
       setStatus("وصل شد", "on");
-      // A touch that was down when the socket dropped never reached
-      // Chrome as an end: cancel it now, or the next scroll pinches.
-      cancelAllPointers();
       // Prove to the relay that Telegram really opened this page, for
       // this account — only when the relay has initData binding on.
       // initData travels inside the socket message, never in the URL,
-      // so it stays out of logs.
+      // so it stays out of logs. It goes first: until it is verified
+      // the relay ignores everything else.
       if (tg && tg.initData) send({ type: "init", initData: tg.initData });
+      // Input queued while the socket was down goes now, in order.
+      flushSendQueue();
+      // A finger still down when the socket comes back keeps working:
+      // re-start it in Chrome at its current position.
+      restartPointers();
     };
 
     sock.onmessage = function (ev) {
@@ -198,6 +260,7 @@
         // it and stop reconnecting — the socket close that follows
         // is expected, not a drop.
         closedByUser = true;
+        sendQueue = []; // queued input is moot once the browser is closed
         hint.textContent = "مرورگر بسته شد ✅";
         hint.style.display = "flex";
         setStatus("بسته شد", "");
@@ -260,12 +323,89 @@
   // point that left the screen.
   var activePointers = new Map();
 
+  // Pinch prediction: a touchMove carries every point down, but only
+  // the moving finger is fresh — the other finger's last event is up
+  // to 33ms old (the move throttle below), so the pinch distance
+  // Chrome sees mixes fresh + stale and the zoom jitters. When two
+  // or more fingers are down, predict each point's current position
+  // from its last two samples: a still finger has ~zero velocity, so
+  // its prediction is just its position, and a finger whose event
+  // was throttled is extrapolated to about where it is now. The
+  // prediction is capped at a few pixels, so a wrong guess can never
+  // yank the gesture. The relay damps what is left (see dampPinch
+  // in server.js) — this is the first half, the relay the guarantee.
+  var PINCH_PREDICT_MAX_PX = 12;
+  var PINCH_PREDICT_MAX_AGE_MS = 100;
+
+  function predictedPoints(now) {
+    var points = [];
+    activePointers.forEach(function (p, id) {
+      var x = p.x, y = p.y;
+      if (p.pat !== undefined && p.at > p.pat
+          && now - p.at <= PINCH_PREDICT_MAX_AGE_MS) {
+        var dt = p.at - p.pat;
+        var dx = (p.x - p.px) / dt * (now - p.at);
+        var dy = (p.y - p.py) / dt * (now - p.at);
+        var len = Math.sqrt(dx * dx + dy * dy);
+        if (len > PINCH_PREDICT_MAX_PX) {
+          dx *= PINCH_PREDICT_MAX_PX / len;
+          dy *= PINCH_PREDICT_MAX_PX / len;
+        }
+        x = Math.round(p.x + dx);
+        y = Math.round(p.y + dy);
+      }
+      points.push({ id: id, x: x, y: y });
+    });
+    return points;
+  }
+
   function touchPoints() {
+    if (activePointers.size >= 2) return predictedPoints(Date.now());
     var points = [];
     activePointers.forEach(function (p, id) {
       points.push({ id: id, x: p.x, y: p.y });
     });
     return points;
+  }
+
+  // Instant pinch preview: the zoom Chrome applies only shows up
+  // after the full round trip (touch -> relay -> Chrome -> frame),
+  // so without feedback the user overshoots and the zoom jumps.
+  // While two fingers are down, scale the displayed frame around
+  // the pinch centroid by the distance ratio — the picture follows
+  // the fingers at once, and Chrome's real zoom catches up behind
+  // it. The scale is smoothed, so a jittery sample cannot wobble
+  // the picture. The transform is cleared the moment the pinch
+  // ends, so the next real frame shows the true zoom.
+  var pinchPreview = null; // { dist, smooth } or null
+
+  function pinchScreenGeometry() {
+    var pts = [];
+    activePointers.forEach(function (p) { pts.push(p); });
+    if (pts.length < 2) return null;
+    return {
+      dist: Math.hypot(pts[0].sx - pts[1].sx, pts[0].sy - pts[1].sy),
+      cx: (pts[0].sx + pts[1].sx) / 2,
+      cy: (pts[0].sy + pts[1].sy) / 2,
+    };
+  }
+
+  function updatePinchPreview() {
+    var g = pinchScreenGeometry();
+    if (!g || g.dist <= 0) { clearPinchPreview(); return; }
+    if (!pinchPreview) pinchPreview = { dist: g.dist, smooth: 1 };
+    var scale = Math.max(0.4, Math.min(3.5, g.dist / pinchPreview.dist));
+    pinchPreview.smooth = pinchPreview.smooth * 0.4 + scale * 0.6;
+    var r = frame.getBoundingClientRect();
+    frame.style.transformOrigin =
+      (g.cx - r.left) + "px " + (g.cy - r.top) + "px";
+    frame.style.transform = "scale(" + pinchPreview.smooth.toFixed(3) + ")";
+  }
+
+  function clearPinchPreview() {
+    pinchPreview = null;
+    frame.style.transform = "";
+    frame.style.transformOrigin = "";
   }
 
   // A pointer whose up was lost (capture lost, socket dropped, page
@@ -285,6 +425,7 @@
 
   function cancelAllPointers() {
     activePointers.forEach(function (p, id) { cancelPointer(id, p); });
+    clearPinchPreview();
   }
 
   function purgeStalePointers() {
@@ -300,10 +441,16 @@
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       purgeStalePointers();
-      p.at = Date.now();
+      // Screen position rides along for the pinch preview (the
+      // viewport x/y above is what Chrome gets); px/py/pat are the
+      // previous sample, for the pinch prediction.
+      p.sx = ev.clientX; p.sy = ev.clientY;
+      p.px = p.x; p.py = p.y;
+      p.at = Date.now(); p.pat = p.at;
       activePointers.set(ev.pointerId, p);
       try { view.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
       send({ type: "touch", kind: "touchStart", points: touchPoints() });
+      if (activePointers.size >= 2) updatePinchPreview();
     } else {
       send({ type: "mouse", kind: "mousePressed", x: p.x, y: p.y, button: "left" });
     }
@@ -315,6 +462,7 @@
       activePointers.delete(ev.pointerId);
       send({ type: "touch", kind: "touchEnd",
         points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
+      if (activePointers.size < 2) clearPinchPreview();
     } else {
       send({ type: "mouse", kind: "mouseReleased", x: p.x, y: p.y, button: "left" });
     }
@@ -325,6 +473,7 @@
       activePointers.delete(ev.pointerId);
       send({ type: "touch", kind: "touchCancel",
         points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
+      if (activePointers.size < 2) clearPinchPreview();
     }
   });
   view.addEventListener("lostpointercapture", function (ev) {
@@ -333,6 +482,7 @@
     // pointer lingers and the next scroll pinches.
     if (ev.pointerType === "touch" && activePointers.has(ev.pointerId)) {
       cancelPointer(ev.pointerId, activePointers.get(ev.pointerId));
+      if (activePointers.size < 2) clearPinchPreview();
     }
   });
   var lastMove = 0;
@@ -343,9 +493,13 @@
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       if (!activePointers.has(ev.pointerId)) return;
+      var old = activePointers.get(ev.pointerId);
+      p.px = old.x; p.py = old.y; p.pat = old.at;
+      p.sx = ev.clientX; p.sy = ev.clientY;
       p.at = Date.now();
       activePointers.set(ev.pointerId, p);
       send({ type: "touch", kind: "touchMove", points: touchPoints() });
+      if (activePointers.size >= 2) updatePinchPreview();
     } else {
       send({ type: "mouse", kind: "mouseMoved", x: p.x, y: p.y, button: "none" });
     }
