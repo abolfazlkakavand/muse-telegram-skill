@@ -688,6 +688,9 @@ async function createSession(url, opts = {}) {
     url: url || "about:blank",
     title: "",
     remote: null, // local Chrome; a remote session carries { cdpUrl, browserCdp }
+    browserCdp: null, // local Chrome only: the browser-level socket
+    // for Target discovery (see startTargetDiscovery); remote
+    // sessions use session.remote.browserCdp instead.
     keepaliveTimer: null, // remote sessions only (see startRemoteKeepalive)
     closed: false, // set by closeSession; guards the onClose teardown (row 3)
     // Pinch zoom: the page scale at the start of the current pinch
@@ -710,6 +713,10 @@ async function createSession(url, opts = {}) {
     await closeSession(session);
     throw err;
   }
+  // Tabs the page opens itself (target=_blank ads) are tracked from
+  // here on (see startTargetDiscovery). Fire-and-forget: discovery
+  // failing must never break session creation.
+  void startTargetDiscovery(session);
   if (!(await guardFinalUrl(tab))) {
     await closeSession(session);
     const err = new Error("blocked address");
@@ -793,6 +800,10 @@ async function createRemoteSession(url, cdpUrl) {
       }
     };
     const tab = await addRemoteTab(session, url);
+    // Tabs the page opens itself (target=_blank ads) are tracked
+    // from here on (see startTargetDiscovery). Fire-and-forget:
+    // discovery failing must never break session creation.
+    void startTargetDiscovery(session);
     if (!(await guardFinalUrl(tab))) {
       await closeSession(session);
       const err = new Error("blocked address");
@@ -853,17 +864,36 @@ async function addTab(session, url) {
   }
   const cdp = new Cdp(target.webSocketDebuggerUrl);
   await cdp.connect();
-  // Row 3: if Chrome dies, this socket drops — tear the session
-  // down instead of leaving a zombie. closeTab clears it before
-  // closing a tab on purpose, so closing one tab never kills the
-  // session.
-  cdp.onClose = () => {
-    if (!session.closed) {
-      log(`local Chrome disconnected, closing session ${session.id}`);
-      void closeSession(session);
-    }
-  };
   return finishTab(session, target.id, cdp, url);
+}
+
+// A tab the PAGE opened itself (target=_blank / window.open —
+// what ads do): attach it over its own DevTools socket, found
+// through /json/list. The tab is already open at its URL, so it is
+// never navigated — finishTab with no URL only wires it up.
+async function attachLocalPageTab(session, targetId) {
+  const list = await cdpHttp("GET", "/json/list");
+  const target = (Array.isArray(list) ? list : [])
+    .find((t) => t && t.id === targetId);
+  if (!target || !target.webSocketDebuggerUrl) {
+    throw new Error("page target not listed");
+  }
+  const cdp = new Cdp(target.webSocketDebuggerUrl);
+  await cdp.connect();
+  return finishTab(session, targetId, cdp, null);
+}
+
+// The same, on a REMOTE Chrome: attach through the browser-level
+// socket as a flattened session (see addRemoteTab). The target is
+// already open at its URL, so it is never navigated.
+async function attachRemotePageTab(session, targetId) {
+  const browserCdp = session.remote.browserCdp;
+  const { sessionId } = await browserCdp.send("Target.attachToTarget",
+    { targetId, flatten: true });
+  const cdp = browserCdp.attachSession(sessionId);
+  const tab = await finishTab(session, targetId, cdp, null);
+  tab.remoteSessionId = sessionId;
+  return tab;
 }
 
 // One tab on a REMOTE Chrome: create the target through the session's
@@ -951,6 +981,17 @@ async function finishTab(session, targetId, cdp, url) {
     canGoBack: false,
     canGoForward: false,
   };
+  // Row 3, narrowed: a tab socket dropping used to mean Chrome died
+  // and tore the session down — but a page can close a tab it opened
+  // (window.close), which drops that one socket while Chrome stays
+  // alive. handleLocalTabSocketClose tells the two apart (see there);
+  // closeTab clears this before closing a tab on purpose, so closing
+  // one tab never kills the session. Remote tabs have no socket of
+  // their own (flattened sessions ride the browser socket), so the
+  // browser socket's own onClose is their row-3 signal.
+  if (!session.remote) {
+    cdp.onClose = () => { void handleLocalTabSocketClose(session, tab); };
+  }
   // The screencast frame handler is registered per tab and only
   // forwards frames from the ACTIVE tab (an inactive tab's screencast
   // is stopped on switch; any stray frame is dropped here).
@@ -1131,10 +1172,6 @@ async function closeTab(session, tabId) {
     throw err;
   }
   const tab = session.tabs[idx];
-  const wasActive = tab.id === session.activeTabId;
-  if (wasActive) {
-    try { await stopScreencast(tab); } catch { /* ignore */ }
-  }
   if (session.remote) {
     await closeRemoteTab(session, tab);
   } else {
@@ -1144,13 +1181,158 @@ async function closeTab(session, tabId) {
     try { tab.cdp.close(); } catch { /* ignore */ }
     try { await cdpHttp("GET", `/json/close/${tab.id}`); } catch { /* ignore */ }
   }
+  // The target is closed now; the record is dropped the same way a
+  // page-destroyed tab is (see removeTabFromSession).
+  await removeTabFromSession(session, tabId);
+}
+
+// Detach and close one remote target. The remote (Notte) session
+// itself is NEVER stopped here: its lifecycle belongs to the caller
+// (the skill), which closes it through the Notte API — the relay
+// only ever gives its own targets back.
+async function closeRemoteTab(session, tab) {
+  const browserCdp = session.remote && session.remote.browserCdp;
+  if (!browserCdp) return;
+  try {
+    await browserCdp.send("Target.detachFromTarget",
+      { sessionId: tab.remoteSessionId });
+  } catch { /* target already gone */ }
+  try {
+    await browserCdp.send("Target.closeTarget", { targetId: tab.id });
+  } catch { /* target already gone */ }
+  browserCdp.detachSession(tab.remoteSessionId);
+  // Mark it: removeTabFromSession (called next by closeTab) must not
+  // detach the same flattened session a second time.
+  tab.remoteDetached = true;
+}
+
+// ---------------------------------------------------------------------------
+// Tabs the page opens itself (Target discovery)
+// ---------------------------------------------------------------------------
+
+// Watch for tabs the PAGE opens itself (target=_blank / window.open
+// — what ads do). Local Chrome: open the browser-level DevTools
+// socket from /json/version and discover there. Remote Chrome: the
+// session already holds the browser socket. Best-effort: discovery
+// is a convenience — a failure only means page-opened tabs are not
+// tracked, never a broken session.
+async function startTargetDiscovery(session) {
+  try {
+    let browserCdp;
+    if (session.remote) {
+      browserCdp = session.remote.browserCdp;
+    } else {
+      const version = await cdpHttp("GET", "/json/version");
+      const wsUrl = version && version.webSocketDebuggerUrl;
+      if (!wsUrl) throw new Error("no browser debugger url");
+      browserCdp = new Cdp(wsUrl);
+      await browserCdp.connect();
+      session.browserCdp = browserCdp;
+      // Row 3 for the browser socket itself: it only ever drops
+      // when Chrome dies (loopback), so its close tears the session
+      // down. A single dead tab never reaches here — the tab sockets
+      // check this socket first (see handleLocalTabSocketClose).
+      browserCdp.onClose = () => {
+        if (!session.closed) {
+          log(`local Chrome disconnected, closing session ${session.id}`);
+          void closeSession(session);
+        }
+      };
+    }
+    browserCdp.on("Target.targetCreated", (params) => {
+      void handleTargetCreated(session, params);
+    });
+    browserCdp.on("Target.targetDestroyed", (params) => {
+      void handleTargetDestroyed(session, params);
+    });
+    await browserCdp.send("Target.setDiscoverTargets", { discover: true });
+  } catch (err) {
+    log(`target discovery unavailable ${session.id}: ${err.message || err}`);
+  }
+}
+
+// A new page target appeared. Only page targets opened by one of
+// THIS session's own tabs are claimed — the local Chrome is shared,
+// and a target with no opener (or another session's opener) is not
+// ours. (A noopener link carries no openerId and cannot be
+// attributed, so it is left alone.)
+async function handleTargetCreated(session, params) {
+  if (session.closed) return;
+  const info = (params && params.targetInfo) || {};
+  if (info.type !== "page" || !info.targetId) return;
+  if (!info.openerId || !findTab(session, info.openerId)) return;
+  if (findTab(session, info.targetId)) return; // already attached
+  await attachPageCreatedTab(session, info.targetId, info.url);
+}
+
+// Attach a page-created tab, start its screencast and make it
+// active, so the phone shows the new tab at once and input goes to
+// it — not to the old tab Chrome backgrounded. The tab is already
+// open at its URL (the page opened it): it is never navigated, its
+// info is refreshed from the page, and the tab list is broadcast.
+async function attachPageCreatedTab(session, targetId, url) {
+  if (session.closed || findTab(session, targetId)) return;
+  let tab;
+  try {
+    tab = session.remote
+      ? await attachRemotePageTab(session, targetId)
+      : await attachLocalPageTab(session, targetId);
+  } catch (err) {
+    log(`page tab attach failed ${session.id}: ${err.message || err}`);
+    return;
+  }
+  await activateTab(session, tab.id);
+}
+
+// A page-created tab was destroyed (the page closed it, or the user
+// closed it in the browser): drop it from the session and fall back
+// to another tab — never kill the session for it (the row-3 teardown
+// is for a dead Chrome, not a dead tab).
+function handleTargetDestroyed(session, params) {
+  if (session.closed) return;
+  const targetId = params && params.targetId;
+  if (!targetId || !findTab(session, targetId)) return;
+  void removeTabFromSession(session, targetId);
+}
+
+// Drop a tab from the session WITHOUT closing its target (the target
+// is already gone). If it was the active tab, fall back to a
+// neighbour — or a fresh Google tab when it was the last one — and
+// broadcast the new tab list. The tab's own socket is disarmed first
+// so its close cannot tear the session down afterwards.
+async function removeTabFromSession(session, tabId) {
+  const idx = session.tabs.findIndex((t) => t.id === tabId);
+  if (idx === -1) return;
+  const tab = session.tabs[idx];
+  const wasActive = tab.id === session.activeTabId;
+  if (wasActive) {
+    try { await stopScreencast(tab); } catch { /* ignore */ }
+  }
+  // The target is gone, but its socket may still be half-open:
+  // disarm the row-3 teardown and close it. A remote tab's flattened
+  // session is detached the same way — unless closeTab already did
+  // it (see closeRemoteTab's remoteDetached mark): detaching twice
+  // would double-count the detach.
+  try { tab.cdp.onClose = null; } catch { /* ignore */ }
+  if (!session.remote) {
+    try { tab.cdp.close(); } catch { /* ignore */ }
+  } else if (tab.remoteSessionId && !tab.remoteDetached) {
+    const browserCdp = session.remote && session.remote.browserCdp;
+    if (browserCdp) {
+      try {
+        await browserCdp.send("Target.detachFromTarget",
+          { sessionId: tab.remoteSessionId });
+      } catch { /* already detached */ }
+      browserCdp.detachSession(tab.remoteSessionId);
+    }
+  }
   session.tabs.splice(idx, 1);
   if (!wasActive) {
     broadcastState(session);
     return;
   }
-  // Never leave zero tabs: closing the last one opens a fresh
-  // Google tab instead.
+  // Never leave zero tabs: the last one gone opens a fresh Google
+  // tab instead.
   if (session.tabs.length === 0) {
     session.activeTabId = null;
     const fresh = await addTabForSession(session, "https://www.google.com");
@@ -1171,21 +1353,45 @@ async function closeTab(session, tabId) {
   await activateTab(session, next.id);
 }
 
-// Detach and close one remote target. The remote (Notte) session
-// itself is NEVER stopped here: its lifecycle belongs to the caller
-// (the skill), which closes it through the Notte API — the relay
-// only ever gives its own targets back.
-async function closeRemoteTab(session, tab) {
-  const browserCdp = session.remote && session.remote.browserCdp;
-  if (!browserCdp) return;
+// A local tab's socket closed. That used to always mean Chrome died
+// — but a page can close a tab it opened (window.close), which drops
+// that one socket while Chrome stays alive. Wait a beat for the
+// browser socket's own close (Chrome really dying drops every
+// socket), then check Chrome is still answering: alive means just
+// this tab is gone (drop it, fall back), dead means the session goes
+// with it (row 3).
+async function handleLocalTabSocketClose(session, tab) {
+  if (session.closed) return;
+  await sleep(200);
+  if (session.closed) return;
+  if (await chromeAlive(session)) {
+    log(`tab socket closed, Chrome alive — dropping tab ${tab.id}`);
+    await removeTabFromSession(session, tab.id);
+    return;
+  }
+  log(`local Chrome disconnected, closing session ${session.id}`);
+  await closeSession(session);
+}
+
+// Is Chrome still alive for this session? The browser-level socket
+// being open proves it; for a local Chrome whose discovery socket
+// never connected, the DevTools HTTP endpoint answers instead. A
+// remote Chrome has no HTTP endpoint, so a closed browser socket
+// there means dead.
+async function chromeAlive(session) {
+  const browser = session.remote
+    ? session.remote.browserCdp : session.browserCdp;
+  if (browser && browser.ws && browser.ws.readyState === WebSocket.OPEN) {
+    return true;
+  }
+  if (session.remote) return false;
   try {
-    await browserCdp.send("Target.detachFromTarget",
-      { sessionId: tab.remoteSessionId });
-  } catch { /* target already gone */ }
-  try {
-    await browserCdp.send("Target.closeTarget", { targetId: tab.id });
-  } catch { /* target already gone */ }
-  browserCdp.detachSession(tab.remoteSessionId);
+    const res = await fetch(`http://127.0.0.1:${CHROME_PORT}/json/version`,
+      { signal: AbortSignal.timeout(500) });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 // Navigate with CDP and check the tab really landed somewhere other
@@ -1448,33 +1654,39 @@ async function readPageScale(tab) {
   } catch { return null; }
 }
 
-// After a pinch, correct the scale Chrome actually reached to the
-// scale the fingers asked for. A single touchMove lands ~13% short
-// of the finger ratio (live probe 2026-12-08: f(r) = 0.8696 * r),
-// and the dead zone swallows small pinches entirely — so the
-// client's corrected move is close but not exact. If the error is
-// over 5%, set the exact scale with Emulation.setPageScaleFactor
-// (verified exact on real Chrome: 1.5 -> 1.5). Best-effort: a
-// missing baseline (the read never came back) means no correction
-// rather than a guess at the wrong scale.
+// After a pinch, set the scale the fingers asked for. The client's
+// corrected move is only a gesture for immediate feedback — it can
+// never land exactly, because the live probe (2026-12-09, real
+// Chrome via Notte) proved the move's scale factor f(r) depends on
+// the finger distance AND on the starting scale: from scale 1,
+// f(1.5) = 1.15 at d0=100, 1.30 at d0=200, 1.36 at d0=300; from
+// scale 2 the same ratios land 5-13% higher again. No constant
+// correction factor can cover that, so the final scale is always set
+// directly with Emulation.setPageScaleFactor (verified exact on
+// real Chrome: 1.5 -> 1.5) — whenever the gesture-start baseline
+// was actually read. Only when the baseline read failed (so `from`
+// is the last known scale, possibly stale) does the old >5% rule
+// apply: a clear error is corrected, a small one is left alone
+// rather than setting a scale we are not sure about.
 async function correctPinchScale(session, tab, pinch, ratio) {
   const baseline = await Promise.race([
     pinch.baseline,
     sleep(500).then(() => null),
   ]);
-  const from = baseline !== null && baseline !== undefined
-    ? baseline : pinch.fallback;
+  const baselineRead = baseline !== null && baseline !== undefined;
+  const from = baselineRead ? baseline : pinch.fallback;
   if (!Number.isFinite(from) || from <= 0) return;
   const expected = from * ratio;
   if (!Number.isFinite(expected) || expected <= 0) return;
-  // The move takes a moment to land: read after a beat, then
-  // correct only if the error is real.
+  const clamped = Math.max(1, expected);
+  // The move takes a moment to land: read after a beat.
   await sleep(150);
   if (session.closed) return;
   const actual = await readPageScale(tab);
   if (actual === null) return;
-  const clamped = Math.max(1, expected);
-  if (Math.abs(actual - clamped) / clamped > 0.05) {
+  const needsSet = baselineRead
+    || Math.abs(actual - clamped) / clamped > 0.05;
+  if (needsSet) {
     try {
       await tab.cdp.send("Emulation.setPageScaleFactor", {
         pageScaleFactor: clamped,
@@ -1548,6 +1760,15 @@ async function closeSession(session) {
     // not — the caller closes that through the Notte API.
     try { session.remote.browserCdp.close(); } catch { /* ignore */ }
     session.remote.browserCdp = null;
+  }
+  if (session.browserCdp) {
+    // Local Chrome only: the Target-discovery socket (see
+    // startTargetDiscovery). Disarm its row-3 teardown first: this
+    // close is on purpose.
+    const browserCdp = session.browserCdp;
+    session.browserCdp = null;
+    browserCdp.onClose = null;
+    try { browserCdp.close(); } catch { /* ignore */ }
   }
   sessions.delete(session.id);
   log(`session closed ${session.id}`);
@@ -2294,14 +2515,55 @@ wss.on("connection", async (ws, req) => {
         // 2026-12-08: 200->300 in 1 move = 1.30, in 10 moves =
         // 3.01). The relay corrects any residual after the release.
         //
-        // The baseline scale for the correction is read HERE, before
-        // the start dispatch: the start is awaited, and the
-        // pipelined move that follows would overtake a read fired
-        // after it — the baseline would come back as the
-        // post-move scale and the correction would zoom twice.
-        let pinchBaseline = null;
+        // Pinch bookkeeping happens HERE, in this synchronous prefix
+        // — not after the dispatch below: the ws message handler is
+        // not serialised, so a second touch event in the same burst
+        // must see the record already claimed, taken or cleared.
+        // The baseline scale for the correction is read before the
+        // start dispatch: the start is awaited, and the pipelined
+        // move that follows would overtake a read fired after it —
+        // the baseline would come back as the post-move scale and
+        // the correction would zoom twice (the giant zoom in the
+        // 2026-12-09 video). Only a pinch with no record reads one:
+        // the release sequence re-starts the SAME pinch (touchEnd,
+        // touchStart, one move, touchEnd), and a fresh read there
+        // would race the pipelined move the same way — the original
+        // baseline (read when the second finger first went down) is
+        // kept instead.
+        let pinchToCorrect = null;
         if (kind === "touchStart" && touchPoints.length === 2) {
-          pinchBaseline = readPageScale(tab);
+          if (!session.pinch) {
+            // A pinch starts: claim the record now, with the
+            // baseline read above. The read is awaited (with a
+            // timeout) by the correction, not here.
+            session.pinch = {
+              baseline: readPageScale(tab),
+              fallback: session.lastPageScale || 1,
+            };
+          }
+          // else: the release's touchStart re-starts the SAME pinch
+          // — it keeps its original baseline.
+        } else if (kind === "touchStart" && touchPoints.length === 1) {
+          // A lone finger is a new gesture (or the re-start after a
+          // pinch release): any pinch record left over from an
+          // earlier gesture — e.g. a pinch that barely moved and
+          // never sent a ratio — is stale and must not be reused
+          // by the next pinch.
+          session.pinch = null;
+        } else if (kind === "touchEnd") {
+          // A pinch release carries the target ratio: take the
+          // record NOW, so the re-start that follows cannot clear
+          // it first, and correct the scale once the end lands
+          // (see below). A plain end is the FIRST end of the
+          // release sequence, and the record stays for the
+          // release's own correction.
+          const ratio = Number(msg.pinchRatio);
+          if (session.pinch && Number.isFinite(ratio) && ratio > 0) {
+            pinchToCorrect = { pinch: session.pinch, ratio };
+            session.pinch = null;
+          }
+        } else if (kind === "touchCancel") {
+          session.pinch = null;
         }
         if (kind === "touchMove") {
           // Same pipelining as mouseMoved above: a fast move stream
@@ -2316,16 +2578,6 @@ wss.on("connection", async (ws, req) => {
             type: kind, touchPoints,
           });
         }
-        if (kind === "touchStart" && touchPoints.length === 2) {
-          // A pinch starts: the baseline above is what the
-          // correction after the release measures against. The
-          // read is awaited (with a timeout) by the correction,
-          // not here.
-          session.pinch = {
-            baseline: pinchBaseline,
-            fallback: session.lastPageScale || 1,
-          };
-        }
         if (kind === "touchEnd") {
           // A tap may have focused a text field: ask the page after
           // the focus settles, and only then tell the phone to open
@@ -2333,17 +2585,19 @@ wss.on("connection", async (ws, req) => {
           setTimeout(() => { maybeShowKeyboard(session); }, 150).unref();
           // A pinch release carries the target ratio: correct the
           // scale Chrome reached to the scale the fingers asked
-          // for (see correctPinchScale). The pinch record is taken
-          // here so a later touch cannot reuse it.
-          const pinch = session.pinch;
-          session.pinch = null;
-          const ratio = Number(msg.pinchRatio);
-          if (pinch && Number.isFinite(ratio) && ratio > 0) {
-            void correctPinchScale(session, tab, pinch, ratio);
+          // for (see correctPinchScale).
+          if (pinchToCorrect) {
+            void correctPinchScale(session, tab,
+              pinchToCorrect.pinch, pinchToCorrect.ratio)
+              .then(() => {
+                // The corrected page may be fully static (no
+                // repaint, no screencast frames): send one fresh
+                // frame so the view does not sit frozen on the
+                // pre-correction frame.
+                if (!session.closed) sendFirstFrame(tab, session.viewers);
+              })
+              .catch(() => { /* correction is best-effort */ });
           }
-        }
-        if (kind === "touchCancel") {
-          session.pinch = null;
         }
       } else if (msg.type === "wheel") {
         const deltaX = Number(msg.deltaX) || 0;

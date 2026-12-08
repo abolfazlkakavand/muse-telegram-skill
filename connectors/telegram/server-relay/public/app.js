@@ -162,13 +162,25 @@
   // bars stay black — the same as Chrome's real zoom, which never
   // touches the bars (they are the frame's letterbox, not page).
   // The frame's natural size (and the window) can change the box, so
-  // lay it out on load, on resize, and on every preview update.
+  // lay it out on load, on resize, and when a pinch starts — but
+  // NEVER while a preview transform is applied: getBoundingClientRect
+  // then returns the TRANSFORMED rect, and laying out from it
+  // compounds the scale on every frame load and pointermove until
+  // the image flies off-screen (black frame, floating white rect
+  // mid-pinch, and a release move mapped through the wrong box).
   function layoutFrameClip() {
     if (!frameClip) return;
-    var r = frame.getBoundingClientRect();
+    if (pinch) return; // a preview transform is applied: the
+    // measurement below would read the transformed rect.
+    // The clip is positioned inside #view (its offset parent), so
+    // its left/top are measured from the view's edge — not from the
+    // frame's own rect, which IS the clip once laid out (measuring
+    // from it zeroes the letterbox offset on the second layout and
+    // the frame drifts to the view's left edge on every frame load).
+    var v = view.getBoundingClientRect();
     var b = contentBox();
-    frameClip.style.left = (b.ox - r.left) + "px";
-    frameClip.style.top = (b.oy - r.top) + "px";
+    frameClip.style.left = (b.ox - v.left) + "px";
+    frameClip.style.top = (b.oy - v.top) + "px";
     frameClip.style.width = b.w + "px";
     frameClip.style.height = b.h + "px";
   }
@@ -434,7 +446,8 @@
 
   // Pinch state, set when the second finger goes down: the start
   // distance (screen px) and the two fingers' start points
-  // (viewport px, for the release move).
+  // (viewport px, for the release move), plus the content box
+  // cached once at the pinch start (see startPinch).
   var pinch = null;
 
   function startPinch() {
@@ -446,10 +459,25 @@
     var a = list[0], b = list[1];
     var d = Math.hypot(a.p.sx - b.p.sx, a.p.sy - b.p.sy);
     if (d <= 0) return;
+    // Drop any previous preview first (pinch = null lets
+    // layoutFrameClip measure again): its transform is cleared and
+    // the wrapper is laid out over the true, untransformed frame,
+    // so the cache below measures the real content box.
+    pinch = null;
+    if (frameClip) {
+      frameClip.style.transform = "";
+      frameClip.style.transformOrigin = "";
+    }
+    layoutFrameClip();
     pinch = {
       d0: d,
       a: { id: a.id, x: a.p.x, y: a.p.y },
       b: { id: b.id, x: b.p.x, y: b.p.y },
+      // The content box, cached ONCE at the pinch start, before any
+      // transform is applied: updatePinchPreview reads only this
+      // cache, so the box and the origin can never drift while the
+      // fingers move.
+      box: contentBox(),
     };
   }
 
@@ -458,7 +486,7 @@
   // ratio, origin = current midpoint), clipped to the displayed
   // image so the black bars never scale. Cleared on release.
   function updatePinchPreview() {
-    if (!pinch || !frameClip || activePointers.size < 2) return;
+    if (!pinch || !frameClip || activePointers.size < 2 || !pinch.box) return;
     var list = [];
     activePointers.forEach(function (p) { list.push(p); });
     var a = list[0], b = list[1];
@@ -466,19 +494,26 @@
     var ratio = pinch.d0 > 0 ? d / pinch.d0 : 1;
     var midX = (a.sx + b.sx) / 2;
     var midY = (a.sy + b.sy) / 2;
-    layoutFrameClip();
-    var box = contentBox();
+    // The box is the one cached at the pinch start — never
+    // re-measured mid-pinch (see layoutFrameClip): the wrapper
+    // geometry and the origin stay put while the fingers move, and
+    // only the scale follows the ratio.
+    var box = pinch.box;
     frameClip.style.transformOrigin =
       (midX - box.ox) + "px " + (midY - box.oy) + "px";
     frameClip.style.transform = "scale(" + ratio + ")";
   }
 
   function clearPinchPreview() {
+    pinch = null;
     if (frameClip) {
       frameClip.style.transform = "";
       frameClip.style.transformOrigin = "";
+      // The transform is gone, so the measurement is the true box
+      // again: restore the wrapper geometry the preview may have
+      // left behind, so the frame sits exactly where it started.
+      layoutFrameClip();
     }
-    pinch = null;
   }
 
   // End a pinch: apply the zoom in ONE move on release. Sequence:

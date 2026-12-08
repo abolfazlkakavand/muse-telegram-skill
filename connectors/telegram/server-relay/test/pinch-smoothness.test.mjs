@@ -297,8 +297,11 @@ test("screenshot action uses quality 60 like the screencast", async () => {
 // no move during the pinch, then ONE corrected move on release.
 // A 200->300 pinch (user ratio 1.5) is sent at 200 * 1.5 / 0.8696
 // = 345, and the fake Chrome's measured curve (f(r) = 0.8696 * r)
-// lands the page at scale ~1.5 — so the relay needs no correction.
-test("pinch: one corrected move lands scale 1.5, no correction sent", async () => {
+// lands the page at scale ~1.5. The move can never be trusted to
+// land exactly (live probe 2026-12-09: f(r) depends on the finger
+// distance and the starting scale), so the relay always sets the
+// exact scale afterwards — even when the move already landed on it.
+test("pinch: one corrected move lands scale 1.5, relay sets it exactly", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
@@ -324,8 +327,11 @@ test("pinch: one corrected move lands scale 1.5, no correction sent", async () =
     `page scale is ${scale}, want ~1.5`);
   const corrections = fake.calls.filter((c) =>
     c.method === "Emulation.setPageScaleFactor" && c.target === tabId);
-  assert.equal(corrections.length, 0,
-    "a move that lands the target needs no correction");
+  assert.ok(corrections.length >= 1,
+    "the relay always sets the exact scale after a pinch");
+  assert.ok(Math.abs(
+    corrections[corrections.length - 1].params.pageScaleFactor - 1.5) < 0.01,
+    `correction factor is ${corrections[corrections.length - 1].params.pageScaleFactor}, want 1.5`);
   assert.equal(fake.touchProtocolViolations.length, violationsBefore);
   ws.close();
 });
@@ -434,6 +440,71 @@ test("a swipe reaches Chrome end to end, in order", async () => {
     [660, 620, 580, 540, 500, 460]);
   assert.deepEqual(got[7].touchPoints, []);
   assert.equal(fake.touchProtocolViolations.length, violationsBefore);
+  ws.close();
+});
+
+// The pinch baseline is read ONCE, when the second finger first
+// goes down, and the release re-uses it: the release sequence
+// re-starts the same pinch (touchEnd, touchStart, one move,
+// touchEnd), and a fresh read at the release's touchStart would race
+// the pipelined move — the baseline would come back as the post-move
+// scale and the correction would apply the ratio twice (the giant
+// zoom in the 2026-12-09 video). So between the release's touchStart
+// and its ratio touchEnd there must be NO visualViewport read at all
+// (the only reads are the gesture-start baseline and the correction's
+// own post-move read), and the page must land at the target scale.
+test("pinch: the release re-uses the gesture-start baseline, no re-read", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  const two = (d) => ([
+    { id: 1, x: 640 - d / 2, y: 450 },
+    { id: 2, x: 640 + d / 2, y: 450 },
+  ]);
+  const mark = fake.calls.length;
+  const isScaleRead = (c) => c.method === "Runtime.evaluate"
+    && c.params && String(c.params.expression).includes("visualViewport");
+  // The client's release sequence for a 200->300 pinch.
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  await waitFor(() => fake.touchEvents.some((e) => e.type === "touchStart"));
+  send({ type: "touch", kind: "touchEnd", points: [] });
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  send({ type: "touch", kind: "touchMove", points: two(345) });
+  send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.5 });
+  // The correction (~150ms) plus a fresh frame afterwards.
+  await new Promise((r) => setTimeout(r, 900));
+  const slice = fake.calls.slice(mark);
+  // The second two-point touchStart is the release's re-start:
+  // find it after the first touchEnd in the slice.
+  const firstEnd = slice.findIndex((c) =>
+    c.method === "Input.dispatchTouchEvent"
+    && c.params && c.params.type === "touchEnd");
+  const releaseStart = slice.findIndex((c, i) => i > firstEnd
+    && c.method === "Input.dispatchTouchEvent"
+    && c.params && c.params.type === "touchStart"
+    && c.params.touchPoints && c.params.touchPoints.length === 2);
+  const ratioEnd = slice.findIndex((c, i) => i > releaseStart
+    && c.method === "Input.dispatchTouchEvent"
+    && c.params && c.params.type === "touchEnd");
+  assert.ok(firstEnd >= 0 && releaseStart > firstEnd && ratioEnd > releaseStart,
+    "the release sequence did not arrive as expected");
+  const readsBetween = slice
+    .slice(releaseStart, ratioEnd + 1).filter(isScaleRead);
+  assert.equal(readsBetween.length, 0,
+    "the release's touchStart must not re-read the baseline");
+  // Exactly two scale reads overall: the gesture-start baseline and
+  // the correction's post-move read.
+  assert.equal(slice.filter(isScaleRead).length, 2,
+    `scale reads: ${slice.filter(isScaleRead).length}, want 2`);
+  assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.5) <= 0.01,
+    `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.5`);
+  // A fresh frame follows the correction, so the view does not sit
+  // frozen on the pre-correction frame.
+  assert.ok(slice.some((c) => c.method === "Page.captureScreenshot"),
+    "no fresh frame was sent after the pinch correction");
   ws.close();
 });
 

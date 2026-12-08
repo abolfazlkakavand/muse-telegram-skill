@@ -362,13 +362,16 @@ test("remote session close detaches the target but never stops the remote browse
   const again = await createRemoteSession(BASE_C, "https://example.com");
   assert.ok(again.session_id);
   // The relay's browser-level traffic is only the Target lifecycle:
-  // create, attach, detach, close (and getTargets, which it never
-  // sends) — nothing that could stop the remote session.
+  // create, attach, detach, close — plus setDiscoverTargets, which
+  // only subscribes to target events so page-opened tabs are tracked
+  // (and getTargets, which it never sends) — nothing that could stop
+  // the remote session.
   const browserCalls = fake.calls.filter((c) => c.method.startsWith("Target."));
   for (const call of browserCalls) {
     assert.ok([
       "Target.createTarget", "Target.attachToTarget",
       "Target.detachFromTarget", "Target.closeTarget",
+      "Target.setDiscoverTargets",
     ].includes(call.method), `unexpected browser-level call ${call.method}`);
   }
 });
