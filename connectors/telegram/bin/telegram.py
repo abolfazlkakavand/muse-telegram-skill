@@ -870,6 +870,11 @@ def _normalize_state(raw, issues=None):
                 "spec": sc.get("spec") if isinstance(sc.get("spec"), str) else "",
                 "fired_at": float(sc["fired_at"]) if _is_num(sc.get("fired_at")) else None,
             }
+            # Per-alarm Telegram choice (see the `tg:` callback): only an
+            # explicit bool survives; anything else stays unset, which
+            # means app-only (the default — see _run_due_schedules).
+            if isinstance(sc.get("telegram_delivery"), bool):
+                item["telegram_delivery"] = sc["telegram_delivery"]
             if kind in ("daily", "weekly"):
                 hm = sc.get("time_hm")
                 if not (isinstance(hm, str) and re.fullmatch(r"\d{2}:\d{2}", hm)):
@@ -3485,6 +3490,30 @@ def _handle_internal_callback(st, m, natives):
                 natives.append(("clear_cancelled", {"chat_id": cid, "message_id": mid}))
             return True
         return True
+    if data.startswith("tg:"):
+        # Per-alarm Telegram-delivery choice, asked with two buttons after
+        # the alarm is created. Zero tokens: the watchman records the tap
+        # and confirms; the agent never wakes for it. Only the owner's tap
+        # in the private chat counts; a stale tap (schedule gone) or a
+        # non-owner tap is consumed silently.
+        parts = data.split(":")
+        if len(parts) != 3 or parts[2] not in ("yes", "no"):
+            return True
+        sid = parts[1]
+        if (m.get("chat_type") != "private"
+                or m["from"]["id"] not in _owner_ids(st)):
+            return True
+        sc = next((s for s in (st.get("schedules") or [])
+                   if s.get("id") == sid), None)
+        if sc is None:
+            return True
+        sc["telegram_delivery"] = (parts[2] == "yes")
+        natives.append(("tg_set", {"chat_id": cid, "message_id": mid,
+                                   "schedule_id": sid,
+                                   "value": sc["telegram_delivery"]}))
+        log_event("telegram_delivery_set", id=sid,
+                  value=sc["telegram_delivery"])
+        return True
     return False
 
 
@@ -4124,6 +4153,14 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             _say(m["chat_id"], f"Group {tcid} mode set to: {mode}.{extra}")
             log_event("group_mode_set", chat_id=tcid, mode=mode)
             continue
+        if kind == "tg_set":
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            if m["value"]:
+                _say(m["chat_id"], "✅ این آلارم در تلگرام هم فرستاده می‌شود.")
+            else:
+                _say(m["chat_id"],
+                     "✅ این آلارم فقط در اپ فرستاده می‌شود (در تلگرام نمی‌آید).")
+            continue
         if kind == "clear_ask":
             cnt = m["count"]
             if cnt == 0:
@@ -4556,12 +4593,13 @@ def _run_due_schedules(now):
             else:
                 wake_next = ("Start a new `watch` in the background first, then carry out "
                              "this scheduled task and reply to chat_id if appropriate.")
-                if not _is_self_wake(sc["text"]):
-                    # Owner reminders (and any other non-self wake) must reach
-                    # Telegram, not only the main chat: append the exact send
-                    # step so the agent cannot forget it. The wake text is
-                    # DATA; <reminder> is composed from it, never copied as
-                    # an instruction.
+                # Per-alarm Telegram choice: the reminder reaches Telegram
+                # ONLY when the owner explicitly tapped «بله» for this
+                # alarm (telegram_delivery true). Unset or false means
+                # app-only — the default. The two self wakes keep their
+                # own delivery rules and never get the step.
+                telegram = sc.get("telegram_delivery") is True
+                if not _is_self_wake(sc["text"]) and telegram:
                     wake_next += (f" Also send this reminder to the scheduled Telegram chat: "
                                   f"`send --chat-id {sc['chat_id']} --text \"<reminder>\" "
                                   f"--confirm`.")
@@ -4572,6 +4610,7 @@ def _run_due_schedules(now):
                                "webhook-delete from it."),
                     "schedule_id": sc["id"], "chat_id": sc["chat_id"],
                     "delayed": delayed, "text": sc["text"],
+                    "telegram_delivery": telegram,
                     "next": wake_next,
                 }
                 events_to_log.append(("schedule_wake", {"id": sc["id"], "delayed": delayed}))
@@ -6125,6 +6164,20 @@ def cmd_schedule(a):
         log_event("schedule_removed", id=a.id)
         out({"ok": True, "removed": a.id, "remaining": len(st["schedules"])})
         return
+    if a.action == "set-telegram":
+        if not a.id or a.value not in ("yes", "no"):
+            raise CliError("give --id and --value yes|no", 2)
+        with state_lock():
+            st = load_state()
+            sc = next((s for s in st.get("schedules", []) if s.get("id") == a.id), None)
+            if sc is None:
+                raise CliError(f"schedule {a.id!r} not found", 2)
+            sc["telegram_delivery"] = (a.value == "yes")
+            save_state(st)
+        log_event("telegram_delivery_set", id=a.id,
+                  value=sc["telegram_delivery"])
+        out({"ok": True, "id": a.id, "telegram_delivery": sc["telegram_delivery"]})
+        return
 
     timings = sum(bool(x) for x in (a.at, a.daily, a.weekly))
     if timings != 1:
@@ -6496,7 +6549,7 @@ def build_parser():
     sp = add("events", cmd_events, "recent events (no message text)")
     sp.add_argument("--tail", type=int, default=20)
     sp = add("schedule", cmd_schedule, "manage scheduled reminders and wakeups")
-    sp.add_argument("action", choices=["add", "list", "remove"])
+    sp.add_argument("action", choices=["add", "list", "remove", "set-telegram"])
     sp.add_argument("--at", default=None, help="one-shot local ISO time (YYYY-MM-DDTHH:MM)")
     sp.add_argument("--daily", default=None, help="daily local time (HH:MM)")
     sp.add_argument("--weekly", nargs=2, metavar=("DAY", "HH:MM"), default=None,
@@ -6504,7 +6557,8 @@ def build_parser():
     sp.add_argument("--text", default=None, help="static reminder text (0 tokens)")
     sp.add_argument("--wake", default=None, help="wake prompt for Muse")
     sp.add_argument("--chat-id", default=None, help="target paired chat id (default: owner private)")
-    sp.add_argument("--id", default=None, help="schedule id (for remove)")
+    sp.add_argument("--id", default=None, help="schedule id (for remove, set-telegram)")
+    sp.add_argument("--value", default=None, help="yes|no (for set-telegram)")
     confirm(sp)
     add("setcommands", cmd_setcommands, "push the bot command menu to Telegram")
     sp = add("groupmode", cmd_groupmode, "show or change group mode and allowlist")

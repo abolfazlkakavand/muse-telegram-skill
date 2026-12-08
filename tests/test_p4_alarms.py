@@ -145,21 +145,22 @@ class TestAlarmsFlow(W):
 
 
 class TestWakeDeliversToTelegram(W):
-    """Skill-created wake reminders must reach Telegram, not only the main chat.
-
-    The watchman appends the exact Telegram-send step to the wake event's
-    instruction (the code-constructed `next`), so the agent cannot forget it;
-    SKILL.md step 3 states the same rule. The two self-scheduled wakes keep
-    their own delivery rules (steps 4/5) and get no appended step.
+    """Per-alarm Telegram choice: app-only is the default; only an
+    explicit «بله» (telegram_delivery true) sends the reminder to
+    Telegram too. The two self-scheduled wakes keep their own delivery
+    rules (steps 4/5) and get no appended step.
     """
 
     def _add_daily_wake(self, text, base):
         with mock.patch.object(tg.time, "time", return_value=base):
-            code, _, _ = self.run_cli(
+            code, res, _ = self.run_cli(
                 "schedule", "add", "--daily", "10:05", "--wake", text, "--confirm")
         self.assertEqual(code, 0)
+        return res["schedule"]["id"]
 
-    def test_wake_instruction_includes_telegram_send_step(self):
+    def test_unset_flag_gets_no_telegram_send_step(self):
+        # Default is app-only: a schedule whose flag was never set fires
+        # in the main chat only — no Telegram-send step is appended.
         self.pair()
         self.run_cli("config", "set", "timezone", "UTC")
         base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
@@ -169,10 +170,41 @@ class TestWakeDeliversToTelegram(W):
         self.assertEqual((code, res["event"]), (0, "scheduled"))
         self.assertEqual(res["text"], "Remind me to call mom")
         self.assertEqual(res["chat_id"], 111)
+        self.assertFalse(res["telegram_delivery"])
+        self.assertNotIn("send --chat-id", res["next"])
+
+    def test_telegram_yes_gets_the_send_step(self):
+        self.pair()
+        self.run_cli("config", "set", "timezone", "UTC")
+        base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        sid = self._add_daily_wake("Remind me to call mom", base)
+        code, res, _ = self.run_cli(
+            "schedule", "set-telegram", "--id", sid, "--value", "yes")
+        self.assertEqual(code, 0)
+        self.assertTrue(res["telegram_delivery"])
+        with mock.patch.object(tg.time, "time", return_value=base + 310):
+            code, res, _ = self.watch(1)
+        self.assertEqual((code, res["event"]), (0, "scheduled"))
+        self.assertTrue(res["telegram_delivery"])
         # The code-appended send step names the exact chat and command.
         self.assertIn("send --chat-id 111", res["next"])
         self.assertIn('--text "<reminder>"', res["next"])
         self.assertIn("--confirm", res["next"])
+
+    def test_telegram_no_gets_no_send_step(self):
+        self.pair()
+        self.run_cli("config", "set", "timezone", "UTC")
+        base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        sid = self._add_daily_wake("Remind me to call mom", base)
+        code, res, _ = self.run_cli(
+            "schedule", "set-telegram", "--id", sid, "--value", "no")
+        self.assertEqual(code, 0)
+        self.assertFalse(res["telegram_delivery"])
+        with mock.patch.object(tg.time, "time", return_value=base + 310):
+            code, res, _ = self.watch(1)
+        self.assertEqual((code, res["event"]), (0, "scheduled"))
+        self.assertFalse(res["telegram_delivery"])
+        self.assertNotIn("send --chat-id", res["next"])
 
     def test_self_wakes_get_no_telegram_send_step(self):
         self.pair()
@@ -191,16 +223,117 @@ class TestWakeDeliversToTelegram(W):
 
 
 class TestWakeTelegramRuleDocs(unittest.TestCase):
-    def test_skill_states_wake_reminders_must_reach_telegram(self):
+    def test_skill_states_app_only_default_for_wake_reminders(self):
         here = os.path.dirname(os.path.abspath(__file__))
         path = os.path.join(here, "..", "connectors", "telegram", "SKILL.md")
         with open(path, encoding="utf-8") as fh:
             skill = fh.read()
         rule = re.search(r"(?m)^3\. Carry out the scheduled task.*$", skill).group(0)
         self.assertIn("send --chat-id", rule)
-        self.assertIn("must reach Telegram", rule)
+        self.assertIn("telegram_delivery", rule)
+        self.assertIn("APP-ONLY", rule)
         # The /alarms section is honest about Muse-app crons.
         self.assertIn("the skill cannot rewrite crons it did not create", skill)
+
+
+class TestTelegramDeliveryFlag(W):
+    """The `tg:` question stores the owner's choice on the schedule."""
+
+    def _add_future_wake(self, text="Remind me to call mom"):
+        self.pair()
+        self.run_cli("config", "set", "timezone", "UTC")
+        code, res, _ = self.run_cli(
+            "schedule", "add", "--at", "2026-12-20T10:05", "--wake", text,
+            "--confirm")
+        self.assertEqual(code, 0)
+        return res["schedule"]["id"]
+
+    def _flag(self, sid):
+        sc = next(s for s in tg.load_state()["schedules"] if s["id"] == sid)
+        return sc.get("telegram_delivery")
+
+    def test_schedule_add_leaves_flag_unset(self):
+        sid = self._add_future_wake()
+        self.assertIsNone(self._flag(sid))
+
+    def test_set_telegram_yes_no_and_unknown_id(self):
+        sid = self._add_future_wake()
+        code, res, _ = self.run_cli(
+            "schedule", "set-telegram", "--id", sid, "--value", "yes")
+        self.assertEqual(code, 0)
+        self.assertTrue(res["telegram_delivery"])
+        self.assertTrue(self._flag(sid))
+        code, res, _ = self.run_cli(
+            "schedule", "set-telegram", "--id", sid, "--value", "no")
+        self.assertEqual(code, 0)
+        self.assertFalse(res["telegram_delivery"])
+        self.assertFalse(self._flag(sid))
+        code, _, _ = self.run_cli(
+            "schedule", "set-telegram", "--id", "deadbeef", "--value", "yes")
+        self.assertEqual(code, 2)
+        code, _, _ = self.run_cli(
+            "schedule", "set-telegram", "--id", sid, "--value", "maybe")
+        self.assertEqual(code, 2)
+
+    def test_tg_yes_tap_sets_flag_and_confirms(self):
+        from test_c1_callbacks_menu import cb_update
+        sid = self._add_future_wake()
+        self.fake.updates.append(
+            cb_update(10, 111, f"tg:{sid}:yes", sender=111, message_id=50,
+                      cb_id="cq-tg-yes"))
+        self.assertEqual(self.watch()[1]["event"], "idle")
+        self.assertTrue(self._flag(sid))
+        self.assertTrue(any("در تلگرام هم فرستاده می‌شود" in (m.get("text") or "")
+                            for m in self.fake.sent))
+        edits = [b for m, b, _ in self.fake.calls if m == "editMessageReplyMarkup"]
+        self.assertTrue(any(e["message_id"] == 50 for e in edits))
+
+    def test_tg_no_tap_sets_flag_false(self):
+        from test_c1_callbacks_menu import cb_update
+        sid = self._add_future_wake()
+        self.fake.updates.append(
+            cb_update(10, 111, f"tg:{sid}:no", sender=111, message_id=50,
+                      cb_id="cq-tg-no"))
+        self.assertEqual(self.watch()[1]["event"], "idle")
+        self.assertFalse(self._flag(sid))
+        self.assertTrue(any("فقط در اپ فرستاده می‌شود" in (m.get("text") or "")
+                            for m in self.fake.sent))
+
+    def test_tg_tap_by_non_owner_is_ignored(self):
+        from test_c1_callbacks_menu import cb_update
+        sid = self._add_future_wake()
+        self.fake.updates.append(
+            cb_update(10, 111, f"tg:{sid}:yes", sender=999, message_id=50,
+                      cb_id="cq-tg-stranger"))
+        self.assertEqual(self.watch()[1]["event"], "idle")
+        self.assertIsNone(self._flag(sid))
+        self.assertFalse(any("در تلگرام هم فرستاده می‌شود" in (m.get("text") or "")
+                             for m in self.fake.sent))
+
+    def test_tg_tap_for_unknown_schedule_is_ignored(self):
+        from test_c1_callbacks_menu import cb_update
+        sid = self._add_future_wake()
+        self.fake.updates.append(
+            cb_update(10, 111, "tg:deadbeef:yes", sender=111, message_id=50,
+                      cb_id="cq-tg-gone"))
+        self.assertEqual(self.watch()[1]["event"], "idle")
+        self.assertIsNone(self._flag(sid))
+
+
+class TestTelegramDeliveryDocs(unittest.TestCase):
+    def test_skill_asks_the_telegram_question_after_creating_an_alarm(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, "..", "connectors", "telegram", "SKILL.md")
+        with open(path, encoding="utf-8") as fh:
+            skill = fh.read()
+        self.assertIn("می‌خواهی این آلارم در تلگرام هم فرستاده شود؟", skill)
+        self.assertIn("بله، در تلگرام هم فرستاده شود|cb:tg:<schedule-id>:yes", skill)
+        self.assertIn("خیر، فقط در اپ فرستاده شود|cb:tg:<schedule-id>:no", skill)
+        self.assertIn("DEFAULT IS APP-ONLY", skill)
+        # /alarms shows the choice per skill schedule.
+        self.assertIn("📩 تلگرام هم", skill)
+        self.assertIn("📵 فقط اپ", skill)
+        self.assertIn("schedule list", skill)
 
 
 if __name__ == "__main__":
