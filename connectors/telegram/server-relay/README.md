@@ -31,8 +31,9 @@ localhost only), `CHROME_PROFILE` (default `./chrome-profile`),
 `SESSION_TTL_MS` (default 24h idle), `TOKEN_TTL_MS` (default 2h),
 `AUTH_MAX_FAILURES` / `AUTH_WINDOW_MS` / `AUTH_LOCK_MS` (lockout
 defaults: 5 failures in 5 min lock an IP out for 15 min),
-`TELEGRAM_BOT_TOKEN_SHA256` / `TELEGRAM_OWNER_ID` (optional initData
-binding — only the SHA-256 of the bot token, never the token itself),
+`TELEGRAM_INITDATA_SECRET_HEX` / `TELEGRAM_OWNER_ID` (optional initData
+binding — only the HMAC-SHA256("WebAppData", bot token) value, never
+the token itself),
 `WS_HEARTBEAT_MS` (default 30000), `NOTTE_KEEPALIVE_MS` (default
 60000, remote sessions only — see below), `ALLOW_LOCAL_CDP_URL`
 (test-only: `"1"` lets a remote session use a loopback `ws://` CDP
@@ -99,10 +100,10 @@ sessions, but Chrome is left running and the relay re-attaches to it.
   are rotated on `POST /sessions/<id>/refresh-token`. Failed auth is
   rate-limited: 5 failures in 5 minutes locks an IP out for 15
   minutes (HTTP 429 / WS 4429). Comparisons are timing-safe.
-- Optional initData binding (`TELEGRAM_BOT_TOKEN_SHA256` +
+- Optional initData binding (`TELEGRAM_INITDATA_SECRET_HEX` +
   `TELEGRAM_OWNER_ID`): the WebApp must also prove with Telegram's
   signature that the owner's account opened it. The relay holds only
-  the SHA-256 of the bot token — never the token itself.
+  the HMAC-SHA256("WebAppData", bot token) value — never the token itself.
 - SSRF guard: the browser is never sent to loopback, private
   (RFC1918), link-local (incl. `169.254.169.254`) or the relay's own
   host; hostnames are resolved and every answer checked. The final URL

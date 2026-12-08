@@ -255,14 +255,16 @@ the WebApp. This step adds a second check: the relay also verifies
 Telegram's own signature (`initData`), so even if a session link ever
 leaks, only your Telegram account can open the socket.
 
-The relay must NEVER hold the bot token itself — only its SHA-256
-hash, which can verify signatures but cannot call the Bot API:
+Telegram's official Mini App algorithm signs `initData` with the key
+`HMAC-SHA256(key = "WebAppData", msg = bot token)`. The relay must
+NEVER hold the bot token itself — only that HMAC value (as hex),
+which can verify signatures but cannot call the Bot API:
 
 ```sh
 set +o history   # keep the token out of the shell history
-printf '%s' 'PASTE_BOT_TOKEN_HERE' | sha256sum
+node -e "const c=require('crypto');let t='';process.stdin.on('data',d=>t+=d).on('end',()=>console.log(c.createHmac('sha256','WebAppData').update(t.trim()).digest('hex')))"
+# paste the bot token, then Ctrl-D — copy only the 64-hex output, never the token itself
 set -o history
-# copy only the 64-hex output, never the token itself
 ```
 
 Get the token from @BotFather (`/mybots` → your bot → API Token).
@@ -270,7 +272,7 @@ Then add two lines to the service file (`Environment=` section) and
 restart the relay:
 
 ```
-Environment=TELEGRAM_BOT_TOKEN_SHA256=<the 64-hex hash>
+Environment=TELEGRAM_INITDATA_SECRET_HEX=<the 64-hex HMAC value>
 Environment=TELEGRAM_OWNER_ID=<your Telegram user id>
 ```
 
@@ -282,6 +284,11 @@ id is the id of your private chat with the bot.
 sudo systemctl restart muse-browser-relay
 ```
 
+(The old variable `TELEGRAM_BOT_TOKEN_SHA256` held SHA256(bot token):
+that is the login-widget scheme and does NOT verify a Mini App
+initData — the relay refuses to start if it is set. Recompute the
+value with the command above and use the new name.)
+
 ## Why no nginx here
 
 The relay serves direct TLS itself (TLS 1.2 minimum, TLS 1.3 preferred,
@@ -291,6 +298,15 @@ Pulls needs a proxy in front that verifies the client certificate, so it
 does not apply to this direct-TLS setup; the relay's per-session tokens,
 short-lived WebApp tokens, auth lockout, WSS-only WebSockets and Origin
 check cover the connection instead.
+
+Because the relay is directly exposed, it ignores forwarded headers
+(`CF-Connecting-IP`, `X-Forwarded-For`) by default: anyone on the
+internet can forge them, and a forged header used to pick the auth
+lockout key (an attacker could lock the owner out with the correct
+secret). The lockout keys on the direct socket address instead. Only
+set `TRUST_PROXY=1` in the service file if a proxy you control
+(nginx or Cloudflare) terminates in front of the relay — then the
+headers from that proxy are believed.
 
 ## Day-to-day
 

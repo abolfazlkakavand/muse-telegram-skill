@@ -4,6 +4,7 @@
 // so no real browser is needed. Run with `npm test`.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -16,12 +17,37 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RELAY_DIR = path.join(__dirname, "..");
 const PORT_A = 18721; // session/touch tests: stall watchdog effectively off
 const PORT_B = 18722; // screencast stall tests: 500ms watchdog
+const PORT_C = 18725; // initData binding tests (row 1, row 10)
 const SECRET = "test-secret-1234567890";
+// The initData signing key, the way Telegram computes it: the secret
+// is HMAC-SHA256(key = "WebAppData", msg = bot token) — NOT
+// SHA256(bot token) (row 10).
+const INIT_TOKEN = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11";
+const INIT_SECRET_HEX = crypto.createHmac("sha256", "WebAppData")
+  .update(INIT_TOKEN, "utf8").digest("hex");
+const INIT_OWNER_ID = "5894848952";
 
 let fake = null;
 let relayA = null;
 let relayB = null;
+let relayC = null;
 let logsB = "";
+
+// Sign an initData the way Telegram does (official Mini App
+// algorithm): data-check string of every field except `hash`,
+// sorted, joined with "\n", HMAC-SHA256 with the secret key.
+function buildInitData({ userId = 5894848952, authDate = Math.floor(Date.now() / 1000) } = {}) {
+  const params = new Map([
+    ["auth_date", String(authDate)],
+    ["query_id", "AAHdF6IQAAAAAN0XohDhrOrc"],
+    ["user", JSON.stringify({ id: userId, first_name: "Abolfazl", username: "test" })],
+  ]);
+  const check = [...params.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([k, v]) => `${k}=${v}`).join("\n");
+  const hash = crypto.createHmac("sha256", Buffer.from(INIT_SECRET_HEX, "hex"))
+    .update(check, "utf8").digest("hex");
+  return new URLSearchParams([...params.entries(), ["hash", hash]]).toString();
+}
 
 async function waitForHealth(base, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
@@ -112,18 +138,25 @@ before(async () => {
   relayA = spawnRelay(PORT_A, { SCREENCAST_STALL_MS: "60000" });
   relayB = spawnRelay(PORT_B, { SCREENCAST_STALL_MS: "500" },
     (text) => { logsB += text; });
+  relayC = spawnRelay(PORT_C, {
+    TELEGRAM_INITDATA_SECRET_HEX: INIT_SECRET_HEX,
+    TELEGRAM_OWNER_ID: INIT_OWNER_ID,
+  });
   await waitForHealth(`http://127.0.0.1:${PORT_A}`);
   await waitForHealth(`http://127.0.0.1:${PORT_B}`);
+  await waitForHealth(`http://127.0.0.1:${PORT_C}`);
 });
 
 after(async () => {
   if (relayA) relayA.kill("SIGTERM");
   if (relayB) relayB.kill("SIGTERM");
+  if (relayC) relayC.kill("SIGTERM");
   if (fake) await fake.close();
 });
 
 const BASE_A = `http://127.0.0.1:${PORT_A}`;
 const BASE_B = `http://127.0.0.1:${PORT_B}`;
+const BASE_C = `http://127.0.0.1:${PORT_C}`;
 
 // Item 1: Chrome 158 ignores the URL in the /json/new PUT body, so a
 // session created with a URL used to open a blank tab (the WebApp
@@ -1386,4 +1419,162 @@ test("a viewer connecting while screencast frames flow gets at most one screensh
   assert.equal(messages.filter((m) => m.type === "frame").length, 2);
   assert.equal(countCalls("Page.captureScreenshot", targetId), 1);
   ws.close();
+});
+
+// Row 1: with initData binding on, a socket that never verifies gets
+// neither state nor frames — even while a verified viewer watches the
+// same session and the page paints. Before the fix the unverified
+// socket joined `viewers` at once and received both for up to 10s.
+test("an unverified socket gets no state and no frames (row 1)", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession(BASE_C, "https://example.com");
+  const targetId = [...fake.targets.keys()].find((id) => !known.has(id));
+  // Socket 1 verifies with a genuine Telegram-signed initData.
+  const v1 = connectViewer(BASE_C, created.session_id, created.token);
+  await waitFor(() => v1.messages.find((m) => m.type === "need-init"));
+  v1.ws.send(JSON.stringify({ type: "init", initData: buildInitData() }));
+  await waitFor(() => v1.messages.find((m) => m.type === "state"));
+  // Socket 2 has the right session token but never sends `init`.
+  const v2 = connectViewer(BASE_C, created.session_id, created.token);
+  await waitFor(() => v2.messages.find((m) => m.type === "need-init"));
+  // Something that broadcasts state, and a frame, while socket 2 is pending.
+  v1.ws.send(JSON.stringify({ type: "control", control: "user" }));
+  fake.emitFrame(targetId);
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(v2.messages.filter((m) => m.type === "state").length, 0,
+    "unverified socket must get no state");
+  assert.equal(v2.messages.filter((m) => m.type === "frame").length, 0,
+    "unverified socket must get no frames");
+  // The verified socket got both, so the test actually exercised the flow.
+  assert.ok(v1.messages.some((m) => m.type === "state"));
+  assert.ok(v1.messages.some((m) => m.type === "frame"));
+  v1.ws.close();
+  v2.ws.close();
+});
+
+// Row 10 (live): the relay accepts a genuinely-signed initData, and
+// refuses to start with the old TELEGRAM_BOT_TOKEN_SHA256 variable
+// (SHA256(bot token) never verified a Mini App initData).
+test("the relay refuses the old initData variable (row 10)", async () => {
+  const child = spawnRelay(18726, {
+    TELEGRAM_BOT_TOKEN_SHA256: "a".repeat(64),
+  });
+  const code = await Promise.race([
+    new Promise((r) => child.on("exit", r)),
+    new Promise((r) => setTimeout(() => r("no-exit"), 10000)),
+  ]);
+  child.kill("SIGTERM");
+  assert.equal(code, 1, "old initData variable must refuse to start");
+});
+
+// Row 11: the 3s idle pause used to freeze the view while Muse drove
+// over HTTP — only viewer input and navigation resumed the stream.
+// An HTTP driving action must resume it at once.
+test("an HTTP driving action resumes the stream after the idle pause (row 11)", async () => {
+  const created = await createSession(BASE_A, "https://example.com");
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const stopsBefore = fake.stopScreencastCalls;
+  // No input for longer than the 3s idle window: the stream pauses.
+  await new Promise((r) => setTimeout(r, 4000));
+  assert.ok(fake.stopScreencastCalls > stopsBefore,
+    "idle pause must stop the screencast");
+  // A Muse HTTP action (scroll) resumes the stream at once.
+  const startsBefore = fake.startScreencastCalls;
+  const res = await fetch(`${BASE_A}/sessions/${created.session_id}/scroll`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${SECRET}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ deltaY: -100 }),
+  });
+  assert.equal(res.status, 200);
+  await waitFor(() => fake.startScreencastCalls > startsBefore);
+  ws.close();
+});
+
+// Row 26: a viewer that disconnects at once — before the screencast
+// start finishes — must still run the close handler (no leaked
+// viewer). The handler is registered before any await now, so the
+// disconnect is logged even for an immediate close.
+test("a viewer that disconnects at once is removed, not leaked (row 26)", async () => {
+  const created = await createSession(BASE_B, "https://example.com");
+  const { ws } = connectViewer(BASE_B, created.session_id, created.token);
+  await new Promise((r) => ws.on("open", r));
+  ws.close();
+  await waitFor(() => logsB.includes(`viewer disconnected ${created.session_id}`));
+  // And the session still works for the next viewer.
+  const v2 = connectViewer(BASE_B, created.session_id, created.token);
+  await waitFor(() => v2.messages.find((m) => m.type === "state"));
+  v2.ws.close();
+});
+
+// Row 12: forwarded headers are ignored unless a trusted proxy is
+// configured — a forged X-Forwarded-For must not pick the lockout
+// key. Five failed auths claiming to come from 9.9.9.9 lock the
+// direct socket IP instead: a correct request from this socket is
+// then locked out too.
+test("a forged X-Forwarded-For cannot pick the lockout key (row 12)", async () => {
+  const relay = spawnRelay(18723, {});
+  try {
+    await waitForHealth("http://127.0.0.1:18723");
+    const base = "http://127.0.0.1:18723";
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`${base}/sessions`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer wrong-secret",
+          "X-Forwarded-For": "9.9.9.9",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(r.status, 401);
+    }
+    const locked = await fetch(`${base}/sessions/nope`, {
+      headers: { Authorization: `Bearer ${SECRET}` },
+    });
+    assert.equal(locked.status, 429);
+    const locked2 = await fetch(`${base}/sessions/nope`, {
+      headers: { Authorization: `Bearer ${SECRET}`, "X-Forwarded-For": "9.9.9.9" },
+    });
+    assert.equal(locked2.status, 429);
+  } finally {
+    relay.kill("SIGTERM");
+  }
+});
+
+// Row 12 (complement): with TRUST_PROXY=1 the forwarded header IS
+// believed — the same five failures lock 9.9.9.9, and a correct
+// request without the header still works.
+test("with TRUST_PROXY=1 a forwarded header is believed (row 12)", async () => {
+  const relay = spawnRelay(18724, { TRUST_PROXY: "1" });
+  try {
+    await waitForHealth("http://127.0.0.1:18724");
+    const base = "http://127.0.0.1:18724";
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`${base}/sessions`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer wrong-secret",
+          "X-Forwarded-For": "9.9.9.9",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(r.status, 401);
+    }
+    const clean = await fetch(`${base}/sessions/nope`, {
+      headers: { Authorization: `Bearer ${SECRET}` },
+    });
+    assert.equal(clean.status, 404);
+    const locked = await fetch(`${base}/sessions/nope`, {
+      headers: { Authorization: `Bearer ${SECRET}`, "X-Forwarded-For": "9.9.9.9" },
+    });
+    assert.equal(locked.status, 429);
+  } finally {
+    relay.kill("SIGTERM");
+  }
 });
