@@ -3514,6 +3514,32 @@ def _handle_internal_callback(st, m, natives):
         log_event("telegram_delivery_set", id=sid,
                   value=sc["telegram_delivery"])
         return True
+    if data.startswith("tgf:"):
+        # Toggle the per-alarm Telegram-delivery choice from the
+        # skill-alarm detail view in /alarms. Zero tokens: the watchman
+        # flips the flag and the detail view's button updates in place;
+        # the agent never wakes for it. Only the owner's tap in the
+        # private chat counts; a stale tap (schedule gone) or a
+        # non-owner tap is consumed silently. Unset flips to True
+        # (the flag was never set, so the alarm was app-only).
+        parts = data.split(":")
+        if len(parts) != 2:
+            return True
+        sid = parts[1]
+        if (m.get("chat_type") != "private"
+                or m["from"]["id"] not in _owner_ids(st)):
+            return True
+        sc = next((s for s in (st.get("schedules") or [])
+                   if s.get("id") == sid), None)
+        if sc is None:
+            return True
+        sc["telegram_delivery"] = not (sc.get("telegram_delivery") is True)
+        natives.append(("tg_flip", {"chat_id": cid, "message_id": mid,
+                                    "schedule_id": sid,
+                                    "value": sc["telegram_delivery"]}))
+        log_event("telegram_delivery_set", id=sid,
+                  value=sc["telegram_delivery"])
+        return True
     return False
 
 
@@ -4156,6 +4182,38 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
         if kind == "tg_set":
             _clear_keyboard(m["chat_id"], m.get("message_id"))
             if m["value"]:
+                _say(m["chat_id"], "✅ این آلارم در تلگرام هم فرستاده می‌شود.")
+            else:
+                _say(m["chat_id"],
+                     "✅ این آلارم فقط در اپ فرستاده می‌شود (در تلگرام نمی‌آید).")
+            continue
+        if kind == "tg_flip":
+            # Toggle flipped in _handle_internal_callback: update the
+            # skill-alarm detail view in place. The detail text never
+            # mentions the choice (it lives on the toggle button), so
+            # only the markup needs editing — the button label flips
+            # and the delete button stays. Then confirm in one line.
+            sid = m["schedule_id"]
+            value = m["value"]
+            st2 = load_state()
+            sc = next((s for s in (st2.get("schedules") or [])
+                       if s.get("id") == sid), None)
+            if sc is None:
+                _clear_keyboard(m["chat_id"], m.get("message_id"))
+                continue
+            toggle_label = "📩 تلگرام هم" if value else "📵 فقط اپ"
+            markup = {"inline_keyboard": [
+                [{"text": toggle_label, "callback_data": f"tgf:{sid}"}],
+                [{"text": "❌ حذف", "callback_data": f"sa_del:{sid}"}],
+            ]}
+            if m.get("message_id"):
+                try:
+                    api("editMessageReplyMarkup", {
+                        "chat_id": m["chat_id"], "message_id": m["message_id"],
+                        "reply_markup": markup}, retry=False)
+                except CliError:
+                    pass
+            if value:
                 _say(m["chat_id"], "✅ این آلارم در تلگرام هم فرستاده می‌شود.")
             else:
                 _say(m["chat_id"],
