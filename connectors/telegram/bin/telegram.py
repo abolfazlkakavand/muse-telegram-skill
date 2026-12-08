@@ -436,7 +436,8 @@ def _blank_state():
             "delivered": {}, "session": None, "config": {}, "bot_username": None,
             "held_notified": [], "schedules": [], "group_mode": {},
             "group_allowlist": {}, "group_rate": {}, "menu_hash": None,
-            "clear_pending": {}, "rotation_prompt": _blank_rotation_prompt(),
+            "clear_pending": {}, "alarm_edit_pending": None,
+            "rotation_prompt": _blank_rotation_prompt(),
             "refresh_watermark": 0, "group_role": {}, "usage": _blank_usage(),
             "browser": _blank_browser(),
             "server_browser": _blank_server_browser(),
@@ -962,6 +963,26 @@ def _normalize_state(raw, issues=None):
     elif grole is not None:
         issues.append("group_role")
     st["group_role"] = group_role
+    # Pending skill-alarm change (see the `sa_edit:` callback): the owner
+    # tapped «تغییر» on a skill alarm's detail view and the next plain-text
+    # message in that chat is the change for that alarm. Only a record
+    # with a schedule id, a chat id and a numeric timestamp survives;
+    # anything else is no pending edit.
+    raw_edit = st.get("alarm_edit_pending")
+    pending_edit = None
+    if isinstance(raw_edit, dict):
+        esid = raw_edit.get("schedule_id")
+        ecid = raw_edit.get("chat_id")
+        esince = raw_edit.get("since")
+        if (isinstance(esid, str) and esid and _is_int(ecid)
+                and (esince is None or _is_num(esince))):
+            pending_edit = {"schedule_id": esid, "chat_id": ecid,
+                            "since": float(esince) if esince is not None else None}
+        else:
+            issues.append("alarm_edit_pending")
+    elif raw_edit is not None:
+        issues.append("alarm_edit_pending")
+    st["alarm_edit_pending"] = pending_edit
     raw_usage = st.get("usage")
     usage = _blank_usage()
     if isinstance(raw_usage, dict):
@@ -3540,6 +3561,30 @@ def _handle_internal_callback(st, m, natives):
         log_event("telegram_delivery_set", id=sid,
                   value=sc["telegram_delivery"])
         return True
+    if data.startswith("sa_edit:"):
+        # Change a skill alarm from its /alarms detail view. The tap is
+        # recorded here (which alarm, in which chat) and delivered to the
+        # agent, which asks «تغییراتت را بنویس»; the owner's next
+        # plain-text message in that chat is then tagged as the change
+        # (see _apply). Only the owner's tap in the private chat counts;
+        # a stale tap (schedule gone) or a non-owner tap is consumed
+        # silently. Like rot:change, this returns "deliver" — the tap is
+        # recorded AND the message must still reach Muse.
+        parts = data.split(":")
+        if len(parts) != 2:
+            return True
+        sid = parts[1]
+        if (m.get("chat_type") != "private"
+                or m["from"]["id"] not in _owner_ids(st)):
+            return True
+        sc = next((s for s in (st.get("schedules") or [])
+                   if s.get("id") == sid), None)
+        if sc is None:
+            return True
+        st["alarm_edit_pending"] = {"schedule_id": sid, "chat_id": cid,
+                                    "since": time.time()}
+        log_event("alarm_edit_asked", id=sid)
+        return "deliver"
     return False
 
 
@@ -3554,6 +3599,12 @@ _CONTROL_TASK_REJECT = ("حذف", "پاک", "بن", "بلاک", "مسدود", "�
 # pick "group control" (~10 minutes). After that the wait expires and the
 # owner's next private message is delivered normally, not swallowed.
 GROUP_TASKS_AWAIT_SECONDS = 600
+
+# How long the bot waits for the owner to write the change after they tap
+# «تغییر» on a skill alarm's detail view (~10 minutes). After that the
+# wait expires and the owner's next private message is delivered normally,
+# not tagged as the change.
+ALARM_EDIT_AWAIT_SECONDS = 600
 
 
 def _classify_control_task(line):
@@ -3738,6 +3789,32 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
             # execution in the same turn; the native confirmation stays.
             if (native and m["from_owner"] and m["chat_type"] == "private"
                     and not cmd_name and m.get("text")):
+                # Skill-alarm change: the owner tapped «تغییر» on a skill
+                # alarm's detail view and now writes the change. The next
+                # plain-text message in that chat is tagged as the change
+                # (owner_command "alarm_edit" with the schedule id and the
+                # text); the agent parses it, removes the old alarm and
+                # adds a new one. The wait expires after
+                # ALARM_EDIT_AWAIT_SECONDS; a stale wait or a deleted
+                # alarm makes this an ordinary message.
+                edit_consumed = False
+                pending = st.get("alarm_edit_pending")
+                if isinstance(pending, dict) and pending.get("chat_id") == m["chat_id"]:
+                    sid = pending.get("schedule_id")
+                    since = pending.get("since")
+                    sc = next((s for s in (st.get("schedules") or [])
+                               if s.get("id") == sid), None)
+                    if (sc is None
+                            or (isinstance(since, (int, float))
+                                and now - since > ALARM_EDIT_AWAIT_SECONDS)):
+                        st["alarm_edit_pending"] = None
+                        log_event("alarm_edit_expired", id=sid)
+                    else:
+                        st["alarm_edit_pending"] = None
+                        m["owner_command"] = "alarm_edit"
+                        m["alarm_edit"] = {"schedule_id": sid, "text": m["text"]}
+                        log_event("alarm_edit_answer", id=sid)
+                        edit_consumed = True
                 # Expire stale waits first: a message that arrives long
                 # after the role question is an ordinary message, not a
                 # task list. Only a numeric awaiting_since can expire; a
@@ -3753,9 +3830,10 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                             st.setdefault("group_role", {})[k] = cleared
                             log_event("group_control_tasks_expired",
                                       chat_id=int(k))
-                awaiting = [(k, v) for k, v in (st.get("group_role") or {}).items()
-                            if isinstance(v, dict) and v.get("awaiting_tasks")
-                            and v.get("role") == "control"]
+                awaiting = [] if edit_consumed else [
+                    (k, v) for k, v in (st.get("group_role") or {}).items()
+                    if isinstance(v, dict) and v.get("awaiting_tasks")
+                    and v.get("role") == "control"]
                 if awaiting:
                     awaiting.sort(key=lambda kv: kv[1].get("awaiting_since") or 0)
                     tcid, entry = awaiting[-1]
@@ -4192,7 +4270,8 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             # skill-alarm detail view in place. The detail text never
             # mentions the choice (it lives on the toggle button), so
             # only the markup needs editing — the button label flips
-            # and the delete button stays. Then confirm in one line.
+            # and the delete and change buttons stay. Then confirm in
+            # one line.
             sid = m["schedule_id"]
             value = m["value"]
             st2 = load_state()
@@ -4205,6 +4284,7 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             markup = {"inline_keyboard": [
                 [{"text": toggle_label, "callback_data": f"tgf:{sid}"}],
                 [{"text": "❌ حذف", "callback_data": f"sa_del:{sid}"}],
+                [{"text": "✏️ تغییر", "callback_data": f"sa_edit:{sid}"}],
             ]}
             if m.get("message_id"):
                 try:
@@ -6218,9 +6298,36 @@ def cmd_schedule(a):
             st["schedules"] = [sc for sc in st["schedules"] if sc["id"] != a.id]
             if len(st["schedules"]) == before:
                 raise CliError(f"schedule {a.id!r} not found", 2)
+            if (st.get("alarm_edit_pending") or {}).get("schedule_id") == a.id:
+                st["alarm_edit_pending"] = None
             save_state(st)
         log_event("schedule_removed", id=a.id)
         out({"ok": True, "removed": a.id, "remaining": len(st["schedules"])})
+        return
+    if a.action == "set-edit-pending":
+        # Re-arm the wait for the owner's change (used by the agent when
+        # it could not parse the change and asks once more for the
+        # missing piece — the alarm itself is not deleted until the
+        # change is understood).
+        if not a.id:
+            raise CliError("give --id of the schedule to edit", 2)
+        with state_lock():
+            st = load_state()
+            sc = next((s for s in st.get("schedules", []) if s.get("id") == a.id), None)
+            if sc is None:
+                raise CliError(f"schedule {a.id!r} not found", 2)
+            if a.chat_id is not None:
+                cid = require_allowed(a.chat_id)
+            else:
+                priv = _owner_notify_chats(st)
+                if not priv:
+                    raise CliError("no paired chat found; pair a chat first or pass --chat-id", 4)
+                cid = priv[0]
+            st["alarm_edit_pending"] = {"schedule_id": a.id, "chat_id": cid,
+                                        "since": time.time()}
+            save_state(st)
+        log_event("alarm_edit_asked", id=a.id)
+        out({"ok": True, "id": a.id, "chat_id": cid})
         return
     if a.action == "set-telegram":
         if not a.id or a.value not in ("yes", "no"):
@@ -6607,7 +6714,8 @@ def build_parser():
     sp = add("events", cmd_events, "recent events (no message text)")
     sp.add_argument("--tail", type=int, default=20)
     sp = add("schedule", cmd_schedule, "manage scheduled reminders and wakeups")
-    sp.add_argument("action", choices=["add", "list", "remove", "set-telegram"])
+    sp.add_argument("action", choices=["add", "list", "remove", "set-telegram",
+                                       "set-edit-pending"])
     sp.add_argument("--at", default=None, help="one-shot local ISO time (YYYY-MM-DDTHH:MM)")
     sp.add_argument("--daily", default=None, help="daily local time (HH:MM)")
     sp.add_argument("--weekly", nargs=2, metavar=("DAY", "HH:MM"), default=None,
@@ -6615,7 +6723,8 @@ def build_parser():
     sp.add_argument("--text", default=None, help="static reminder text (0 tokens)")
     sp.add_argument("--wake", default=None, help="wake prompt for Muse")
     sp.add_argument("--chat-id", default=None, help="target paired chat id (default: owner private)")
-    sp.add_argument("--id", default=None, help="schedule id (for remove, set-telegram)")
+    sp.add_argument("--id", default=None,
+                    help="schedule id (for remove, set-telegram, set-edit-pending)")
     sp.add_argument("--value", default=None, help="yes|no (for set-telegram)")
     confirm(sp)
     add("setcommands", cmd_setcommands, "push the bot command menu to Telegram")

@@ -322,9 +322,9 @@ class TestTelegramDeliveryFlag(W):
 
 class TestSkillAlarmDetailToggle(W):
     """The /alarms detail view for skill alarms: a toggle button flips
-    telegram_delivery with zero tokens, and a delete button removes it.
-    There is no change button for skill alarms (no `schedule edit`
-    command) — the time is changed by asking Muse in chat."""
+    telegram_delivery with zero tokens, a delete button removes it, and
+    a change button asks the owner for the new time (see
+    TestSkillAlarmEdit)."""
 
     def _add_future_wake(self, text="Remind me to call mom"):
         self.pair()
@@ -342,7 +342,8 @@ class TestSkillAlarmDetailToggle(W):
     def _detail_keyboard(self, sid, value):
         label = "📩 تلگرام هم" if value else "📵 فقط اپ"
         return [[{"text": label, "callback_data": f"tgf:{sid}"}],
-                [{"text": "❌ حذف", "callback_data": f"sa_del:{sid}"}]]
+                [{"text": "❌ حذف", "callback_data": f"sa_del:{sid}"}],
+                [{"text": "✏️ تغییر", "callback_data": f"sa_edit:{sid}"}]]
 
     def test_skill_alarm_tap_is_delivered_with_the_schedule_id(self):
         from test_c1_callbacks_menu import cb_update
@@ -356,21 +357,24 @@ class TestSkillAlarmDetailToggle(W):
         self.assertTrue(m["from_owner"])
         self.assertEqual(m["callback"]["data"], f"sa:{sid}")
 
-    def test_detail_view_send_has_toggle_and_delete_buttons(self):
+    def test_detail_view_send_has_toggle_delete_and_change_buttons(self):
         sid = self._add_future_wake()
         # The agent sends the detail with the toggle (current choice:
-        # unset -> app-only) on row 1 and delete on row 2.
+        # unset -> app-only) on row 1, delete on row 2, change on row 3.
         code, *_ = self.run_cli(
             "send", "--chat-id", "111", "--text", "detail",
             "--button", f"📵 فقط اپ|cb:tgf:{sid}",
             "--button", f"❌ حذف|cb:sa_del:{sid}",
+            "--button", f"✏️ تغییر|cb:sa_edit:{sid}",
             "--confirm")
         self.assertEqual(code, 0)
         kb = self.fake.sent[-1]["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(kb), 2)
+        self.assertEqual(len(kb), 3)
         self.assertEqual(kb[0][0]["callback_data"], f"tgf:{sid}")
         self.assertEqual(kb[0][0]["text"], "📵 فقط اپ")
         self.assertEqual(kb[1][0]["callback_data"], f"sa_del:{sid}")
+        self.assertEqual(kb[2][0]["callback_data"], f"sa_edit:{sid}")
+        self.assertEqual(kb[2][0]["text"], "✏️ تغییر")
 
     def test_toggle_flips_unset_to_true_and_updates_the_button(self):
         from test_c1_callbacks_menu import cb_update
@@ -447,6 +451,183 @@ class TestSkillAlarmDetailToggle(W):
         self.assertEqual(res["messages"][0]["callback"]["data"], f"sa_del:{sid}")
 
 
+class TestSkillAlarmEdit(W):
+    """The «تغییر» button on a skill alarm's detail view: the tap is
+    delivered to the agent (which asks «تغییراتت را بنویس»), the watchman
+    records the pending edit, and the owner's next message is tagged as
+    the change. Applying the change removes the old alarm and adds a new
+    one; the Telegram question is asked again for the new alarm (its flag
+    starts unset, i.e. app-only)."""
+
+    def _add_future_wake(self, text="Remind me to call mom"):
+        self.pair()
+        self.run_cli("config", "set", "timezone", "UTC")
+        code, res, _ = self.run_cli(
+            "schedule", "add", "--at", "2026-12-20T10:05", "--wake", text,
+            "--confirm")
+        self.assertEqual(code, 0)
+        return res["schedule"]["id"]
+
+    def _detail_keyboard(self, sid, value):
+        label = "📩 تلگرام هم" if value else "📵 فقط اپ"
+        return [[{"text": label, "callback_data": f"tgf:{sid}"}],
+                [{"text": "❌ حذف", "callback_data": f"sa_del:{sid}"}],
+                [{"text": "✏️ تغییر", "callback_data": f"sa_edit:{sid}"}]]
+
+    def _pending(self):
+        return tg.load_state().get("alarm_edit_pending")
+
+    def _tap_change(self, sid, sender=111, cb_id="cq-sa-edit"):
+        from test_c1_callbacks_menu import cb_update
+        kb = self._detail_keyboard(sid, False)
+        self.fake.updates.append(
+            cb_update(10, 111, f"sa_edit:{sid}", sender=sender,
+                      buttons=kb, cb_id=cb_id))
+        return self.watch()
+
+    def test_detail_view_send_has_change_button(self):
+        sid = self._add_future_wake()
+        code, *_ = self.run_cli(
+            "send", "--chat-id", "111", "--text", "detail",
+            "--button", f"📵 فقط اپ|cb:tgf:{sid}",
+            "--button", f"❌ حذف|cb:sa_del:{sid}",
+            "--button", f"✏️ تغییر|cb:sa_edit:{sid}",
+            "--confirm")
+        self.assertEqual(code, 0)
+        kb = self.fake.sent[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(kb), 3)
+        self.assertEqual(kb[2][0]["callback_data"], f"sa_edit:{sid}")
+        self.assertEqual(kb[2][0]["text"], "✏️ تغییر")
+
+    def test_change_tap_is_delivered_and_records_the_pending_edit(self):
+        sid = self._add_future_wake()
+        code, res, _ = self._tap_change(sid)
+        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        m = res["messages"][0]
+        self.assertTrue(m["from_owner"])
+        self.assertEqual(m["callback"]["data"], f"sa_edit:{sid}")
+        pending = self._pending()
+        self.assertEqual(pending["schedule_id"], sid)
+        self.assertEqual(pending["chat_id"], 111)
+        self.assertIsInstance(pending["since"], float)
+
+    def test_next_message_is_tagged_as_the_change(self):
+        sid = self._add_future_wake()
+        self._tap_change(sid)
+        self.fake.updates.append(msg(11, 111, "ساعت ۹ صبح"))
+        code, res, _ = self.watch()
+        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        m = res["messages"][0]
+        self.assertEqual(m["text"], "ساعت ۹ صبح")
+        self.assertEqual(m["owner_command"], "alarm_edit")
+        self.assertEqual(m["alarm_edit"],
+                         {"schedule_id": sid, "text": "ساعت ۹ صبح"})
+        # The wait is consumed: the following message is ordinary.
+        self.assertIsNone(self._pending())
+        self.fake.updates.append(msg(12, 111, "سلام"))
+        _, res, _ = self.watch()
+        self.assertNotIn("alarm_edit", res["messages"][0])
+
+    def test_applying_the_change_replaces_the_alarm(self):
+        sid = self._add_future_wake()
+        self._tap_change(sid)
+        self.fake.updates.append(msg(11, 111, "ساعت ۹ صبح"))
+        code, res, _ = self.watch()
+        self.assertEqual(res["messages"][0]["owner_command"], "alarm_edit")
+        # The agent applies the change: remove the old alarm, add a new
+        # one with the new time, then ask the Telegram question again.
+        code, res, _ = self.run_cli("schedule", "remove", "--id", sid)
+        self.assertEqual(code, 0)
+        code, res, _ = self.run_cli(
+            "schedule", "add", "--at", "2026-12-21T09:00", "--wake",
+            "Remind me to call mom", "--confirm")
+        self.assertEqual(code, 0)
+        new = res["schedule"]
+        self.assertNotEqual(new["id"], sid)
+        self.assertEqual(new["next_run_local"], "2026-12-21T09:00")
+        self.assertEqual(new["kind"], "once")
+        # The new alarm starts with no Telegram flag: app-only by
+        # default until the owner taps «بله» on the question.
+        self.assertIsNone(new.get("telegram_delivery"))
+        _, res, _ = self.run_cli("schedule", "list")
+        self.assertEqual([s["id"] for s in res["schedules"]], [new["id"]])
+
+    def test_unparseable_change_keeps_the_alarm(self):
+        sid = self._add_future_wake()
+        self._tap_change(sid)
+        self.fake.updates.append(msg(11, 111, "عوضش کن"))
+        code, res, _ = self.watch()
+        self.assertEqual(res["messages"][0]["owner_command"], "alarm_edit")
+        # The agent asks once for the missing piece; the alarm itself
+        # is NOT deleted until the change is understood.
+        self.assertEqual([s["id"] for s in tg.load_state()["schedules"]], [sid])
+
+    def test_change_tap_by_non_owner_is_ignored(self):
+        sid = self._add_future_wake()
+        code, res, _ = self._tap_change(sid, sender=999, cb_id="cq-sa-edit-x")
+        self.assertEqual(res["event"], "idle")
+        self.assertIsNone(self._pending())
+
+    def test_change_tap_for_unknown_schedule_is_ignored(self):
+        sid = self._add_future_wake()
+        from test_c1_callbacks_menu import cb_update
+        kb = self._detail_keyboard("deadbeef", False)
+        self.fake.updates.append(
+            cb_update(10, 111, "sa_edit:deadbeef", buttons=kb,
+                      cb_id="cq-sa-edit-gone"))
+        code, res, _ = self.watch()
+        self.assertEqual(res["event"], "idle")
+        self.assertIsNone(self._pending())
+        self.assertEqual([s["id"] for s in tg.load_state()["schedules"]], [sid])
+
+    def test_pending_edit_expires_after_ten_minutes(self):
+        sid = self._add_future_wake()
+        self.put_state(alarm_edit_pending={
+            "schedule_id": sid, "chat_id": 111,
+            "since": tg.time.time() - 700})
+        self.fake.updates.append(msg(11, 111, "ساعت ۹ صبح"))
+        code, res, _ = self.watch()
+        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        m = res["messages"][0]
+        self.assertNotIn("alarm_edit", m)
+        self.assertNotEqual(m.get("owner_command"), "alarm_edit")
+        self.assertIsNone(self._pending())
+
+    def test_set_edit_pending_cli_rearms_the_wait(self):
+        sid = self._add_future_wake()
+        code, res, _ = self.run_cli("schedule", "set-edit-pending", "--id", sid)
+        self.assertEqual(code, 0)
+        self.assertEqual(res["id"], sid)
+        self.assertEqual(res["chat_id"], 111)
+        pending = self._pending()
+        self.assertEqual(pending["schedule_id"], sid)
+        code, _, err = self.run_cli("schedule", "set-edit-pending", "--id", "deadbeef")
+        self.assertEqual(code, 2)
+        self.assertIn("not found", err["error"])
+
+    def test_remove_clears_a_pending_edit(self):
+        sid = self._add_future_wake()
+        self._tap_change(sid)
+        self.assertIsNotNone(self._pending())
+        code, res, _ = self.run_cli("schedule", "remove", "--id", sid)
+        self.assertEqual(code, 0)
+        self.assertIsNone(self._pending())
+
+    def test_toggle_flip_keeps_the_change_button(self):
+        from test_c1_callbacks_menu import cb_update
+        sid = self._add_future_wake()
+        kb = self._detail_keyboard(sid, False)
+        self.fake.updates.append(
+            cb_update(10, 111, f"tgf:{sid}", sender=111, message_id=50,
+                      buttons=kb, cb_id="cq-tgf-edit"))
+        self.assertEqual(self.watch()[1]["event"], "idle")
+        edits = [b for m, b, _ in self.fake.calls if m == "editMessageReplyMarkup"]
+        flipped = [e for e in edits if e["message_id"] == 50][0]
+        self.assertEqual(len(flipped["reply_markup"]["inline_keyboard"]), 3)
+        self.assertEqual(flipped["reply_markup"]["inline_keyboard"][2][0]["callback_data"],
+                         f"sa_edit:{sid}")
+
+
 class TestSkillAlarmDetailDocs(unittest.TestCase):
     def test_skill_states_the_detail_toggle(self):
         here = os.path.dirname(os.path.abspath(__file__))
@@ -459,6 +640,20 @@ class TestSkillAlarmDetailDocs(unittest.TestCase):
         self.assertIn("tgf:<schedule-id>", skill)
         self.assertIn("📩 تلگرام هم", skill)
         self.assertIn("📵 فقط اپ", skill)
+
+    def test_skill_states_the_detail_change_flow(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, "..", "connectors", "telegram", "SKILL.md")
+        with open(path, encoding="utf-8") as fh:
+            skill = fh.read()
+        self.assertIn("Changing a skill alarm", skill)
+        self.assertIn("sa_edit:<schedule-id>", skill)
+        self.assertIn("تغییراتت را بنویس", skill)
+        self.assertIn("owner_command: alarm_edit", skill)
+        self.assertIn("schedule set-edit-pending", skill)
+        self.assertIn("schedule remove --id <schedule-id>", skill)
+        # The old "no change button" claim is gone.
+        self.assertNotIn("There is no «تغییر» button for skill alarms", skill)
 
 
 class TestTelegramDeliveryDocs(unittest.TestCase):

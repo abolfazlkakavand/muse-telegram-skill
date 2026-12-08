@@ -22,6 +22,7 @@ CALLBACK_SHAPES = [
     ("skill alarm detail", "sa:abcdef12"),
     ("skill alarm delete", "sa_del:abcdef12"),
     ("telegram delivery toggle", "tgf:abcdef12"),
+    ("skill alarm change", "sa_edit:abcdef12"),
     ("cancel", "cancel"),
     ("rotation change", "rot:change:01234567"),
     ("rotation snooze", "rot:snooze:01234567"),
