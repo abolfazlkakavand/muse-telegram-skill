@@ -690,6 +690,11 @@ async function createSession(url, opts = {}) {
     remote: null, // local Chrome; a remote session carries { cdpUrl, browserCdp }
     keepaliveTimer: null, // remote sessions only (see startRemoteKeepalive)
     closed: false, // set by closeSession; guards the onClose teardown (row 3)
+    // Pinch zoom: the page scale at the start of the current pinch
+    // (the correction's baseline) and the scale last known good.
+    // A new page loads at scale 1 (see frameNavigated).
+    lastPageScale: 1,
+    pinch: null,
     // Adaptive frame rate: drops counted in the current window, and
     // when the last drop and the last rate change happened.
     frameDrops: 0,
@@ -762,6 +767,9 @@ async function createRemoteSession(url, cdpUrl) {
     remote: { cdpUrl, browserCdp: null },
     keepaliveTimer: null,
     closed: false, // set by closeSession; guards the onClose teardown (row 3)
+    // Pinch zoom (see the local session literal).
+    lastPageScale: 1,
+    pinch: null,
     // Adaptive frame rate (see the local session literal).
     frameDrops: 0,
     frameDropWindowStart: 0,
@@ -997,6 +1005,10 @@ async function finishTab(session, targetId, cdp, url) {
     const frame = (params && params.frame) || {};
     if (frame.parentId) return; // subframes (ads, embeds) are not navigation
     if (tab.id !== session.activeTabId) return;
+    // A new page loads at scale 1: the pinch baseline (and any
+    // remembered scale) is stale from here on.
+    session.lastPageScale = 1;
+    session.pinch = null;
     void (async () => {
       // A navigation while paused (redirect, form result) must show
       // the new page: resume the stream, and send one screenshot, so
@@ -1420,6 +1432,58 @@ async function refreshHistory(tab) {
     tab.canGoBack = nearestRealEntry(entries, idx, -1) >= 0;
     tab.canGoForward = nearestRealEntry(entries, idx, +1) >= 0;
   } catch { /* history is best-effort */ }
+}
+
+// The page's current zoom, from the page itself. Best-effort:
+// any failure returns null and the caller decides what to do
+// without it.
+async function readPageScale(tab) {
+  try {
+    const res = await tab.cdp.send("Runtime.evaluate", {
+      expression: "window.visualViewport ? window.visualViewport.scale : 1",
+      returnByValue: true,
+    });
+    const v = res.result && res.result.value;
+    return Number.isFinite(v) && v > 0 ? v : null;
+  } catch { return null; }
+}
+
+// After a pinch, correct the scale Chrome actually reached to the
+// scale the fingers asked for. A single touchMove lands ~13% short
+// of the finger ratio (live probe 2026-12-08: f(r) = 0.8696 * r),
+// and the dead zone swallows small pinches entirely — so the
+// client's corrected move is close but not exact. If the error is
+// over 5%, set the exact scale with Emulation.setPageScaleFactor
+// (verified exact on real Chrome: 1.5 -> 1.5). Best-effort: a
+// missing baseline (the read never came back) means no correction
+// rather than a guess at the wrong scale.
+async function correctPinchScale(session, tab, pinch, ratio) {
+  const baseline = await Promise.race([
+    pinch.baseline,
+    sleep(500).then(() => null),
+  ]);
+  const from = baseline !== null && baseline !== undefined
+    ? baseline : pinch.fallback;
+  if (!Number.isFinite(from) || from <= 0) return;
+  const expected = from * ratio;
+  if (!Number.isFinite(expected) || expected <= 0) return;
+  // The move takes a moment to land: read after a beat, then
+  // correct only if the error is real.
+  await sleep(150);
+  if (session.closed) return;
+  const actual = await readPageScale(tab);
+  if (actual === null) return;
+  const clamped = Math.max(1, expected);
+  if (Math.abs(actual - clamped) / clamped > 0.05) {
+    try {
+      await tab.cdp.send("Emulation.setPageScaleFactor", {
+        pageScaleFactor: clamped,
+      });
+      session.lastPageScale = clamped;
+    } catch { /* correction is best-effort */ }
+  } else {
+    session.lastPageScale = actual;
+  }
 }
 
 // After a tap, open the phone keyboard only when the tap focused a
@@ -2193,28 +2257,52 @@ wss.on("connection", async (ws, req) => {
         // a touch screen, so forward the touches themselves. At most
         // 5 simultaneous points; each point needs a finite integer id
         // and finite coordinates, clamped to the 1280x900 viewport.
+        // touchEnd/touchCancel carry NO points (the CDP contract is
+        // touchPoints: [] — a point there is a protocol violation,
+        // and an empty end also ends every finger at once). Points
+        // a client sends with an end/cancel are ignored, not
+        // rejected, so an older cached WebApp keeps working.
         const kind = msg.kind;
         if (kind !== "touchStart" && kind !== "touchMove"
             && kind !== "touchEnd" && kind !== "touchCancel") return;
         const points = Array.isArray(msg.points) ? msg.points : null;
-        if (!points || points.length === 0 || points.length > 5) return;
         let touchPoints = [];
-        for (const p of points) {
-          if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)
-              || !Number.isInteger(p.id)) return;
-          touchPoints.push({
-            x: Math.max(0, Math.min(1280, p.x)),
-            y: Math.max(0, Math.min(900, p.y)),
-            id: p.id,
-          });
+        if (kind === "touchStart" || kind === "touchMove") {
+          if (!points || points.length === 0 || points.length > 5) return;
+          for (const p of points) {
+            if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)
+                || !Number.isInteger(p.id)) return;
+            touchPoints.push({
+              x: Math.max(0, Math.min(1280, p.x)),
+              y: Math.max(0, Math.min(900, p.y)),
+              id: p.id,
+            });
+          }
+        } else {
+          if (points && points.length > 5) return;
+          touchPoints = [];
         }
-        // Pinch zoom is 1:1 (row 48): the points go to Chrome exactly
-        // as the client sent them — no damping, no per-event cap.
-        // The zoom factor Chrome computes from the finger-distance
-        // ratio then follows the user's own speed, however fast or
-        // slow the pinch is. (The 12% damping cap from row 39 was
-        // removed: it lagged the zoom behind the fingers and then
-        // jumped to catch up.)
+        // Pinch zoom is 1:1: the points go to Chrome exactly as the
+        // client sent them — no damping, no per-event cap. The zoom
+        // factor Chrome computes from the finger-distance ratio then
+        // follows the user's own speed, however fast or slow the
+        // pinch is. (The 12% damping cap from row 39 was removed: it
+        // lagged the zoom behind the fingers and then jumped to
+        // catch up.) The client sends no touchMove during a pinch
+        // at all — one corrected move on release — because Chrome's
+        // pinch scale accumulates per move event (live probe
+        // 2026-12-08: 200->300 in 1 move = 1.30, in 10 moves =
+        // 3.01). The relay corrects any residual after the release.
+        //
+        // The baseline scale for the correction is read HERE, before
+        // the start dispatch: the start is awaited, and the
+        // pipelined move that follows would overtake a read fired
+        // after it — the baseline would come back as the
+        // post-move scale and the correction would zoom twice.
+        let pinchBaseline = null;
+        if (kind === "touchStart" && touchPoints.length === 2) {
+          pinchBaseline = readPageScale(tab);
+        }
         if (kind === "touchMove") {
           // Same pipelining as mouseMoved above: a fast move stream
           // must not queue behind a slow CDP round trip. Lifecycle
@@ -2228,11 +2316,34 @@ wss.on("connection", async (ws, req) => {
             type: kind, touchPoints,
           });
         }
+        if (kind === "touchStart" && touchPoints.length === 2) {
+          // A pinch starts: the baseline above is what the
+          // correction after the release measures against. The
+          // read is awaited (with a timeout) by the correction,
+          // not here.
+          session.pinch = {
+            baseline: pinchBaseline,
+            fallback: session.lastPageScale || 1,
+          };
+        }
         if (kind === "touchEnd") {
           // A tap may have focused a text field: ask the page after
           // the focus settles, and only then tell the phone to open
           // its keyboard (see maybeShowKeyboard).
           setTimeout(() => { maybeShowKeyboard(session); }, 150).unref();
+          // A pinch release carries the target ratio: correct the
+          // scale Chrome reached to the scale the fingers asked
+          // for (see correctPinchScale). The pinch record is taken
+          // here so a later touch cannot reuse it.
+          const pinch = session.pinch;
+          session.pinch = null;
+          const ratio = Number(msg.pinchRatio);
+          if (pinch && Number.isFinite(ratio) && ratio > 0) {
+            void correctPinchScale(session, tab, pinch, ratio);
+          }
+        }
+        if (kind === "touchCancel") {
+          session.pinch = null;
         }
       } else if (msg.type === "wheel") {
         const deltaX = Number(msg.deltaX) || 0;

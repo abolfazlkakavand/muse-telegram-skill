@@ -21,6 +21,26 @@ export async function startFakeChrome(opts = {}) {
   const calls = []; // {target, method, params, sessionId} in arrival order
   const navigations = []; // URLs passed to Page.navigate, in order
   const touchEvents = []; // Input.dispatchTouchEvent params, in order
+  // Touch-protocol violations: a touchEnd/touchCancel that carries
+  // points, or a touchStart/touchMove that carries none. Real Chrome
+  // rejects these (the CDP contract is touchPoints: [] for an end
+  // or a cancel); the fake errors them so a relay that forwards one
+  // fails loudly in tests instead of silently corrupting Chrome's
+  // touch state.
+  const touchProtocolViolations = [];
+  // Pinch zoom, as live-measured on real Chrome 158 (2026-12-08,
+  // Notte, direct CDP): a single touchMove with finger-distance
+  // ratio r scales the page by f(r) = 0.8696 * r for r > 1.1,
+  // f(r) = 1 in the dead zone r in [0.9, 1.1], and the scale never
+  // goes below 1 (a pinch-in from scale 1 does nothing). The pivot
+  // is exact. This simulation exists so the relay's pinch
+  // correction can be tested end to end.
+  const PINCH_SINGLE_MOVE_K = 0.8696;
+  function pinchScaleFor(r) {
+    if (r >= 0.9 && r <= 1.1) return 1;
+    if (r > 1.1) return PINCH_SINGLE_MOVE_K * r;
+    return 1; // pinch-in: from scale 1 nothing happens (floor at 1)
+  }
   let startScreencastCalls = 0;
   let stopScreencastCalls = 0;
   let failNextNavigate = false;
@@ -61,6 +81,7 @@ export async function startFakeChrome(opts = {}) {
     "Input.dispatchKeyEvent", "Input.insertText",
     "Emulation.setUserAgentOverride",
     "Emulation.setDeviceMetricsOverride",
+    "Emulation.setPageScaleFactor",
     "Fetch.enable", "Fetch.continueRequest", "Fetch.failRequest",
   ]);
 
@@ -150,6 +171,10 @@ export async function startFakeChrome(opts = {}) {
       } else {
         target.url = params.url;
         target.title = titleFor(params.url);
+        // A new page loads at scale 1, and any pinch in progress
+        // is gone with the old page.
+        target.pageScale = 1;
+        target.pinch = null;
         // A navigation drops the forward history and appends an entry.
         target.history = target.history.slice(0, target.historyIndex + 1);
         target.history.push(newHistoryEntry(params.url));
@@ -168,11 +193,16 @@ export async function startFakeChrome(opts = {}) {
         target.historyIndex = idx;
         target.url = target.history[idx].url;
         target.title = target.history[idx].title;
+        // A history navigation loads the page fresh, at scale 1.
+        target.pageScale = 1;
+        target.pinch = null;
       }
     } else if (method === "Runtime.evaluate") {
       const expr = (params && params.expression) || "";
       if (expr.includes("activeElement")) {
         result = { result: { value: activeElementIsTextField } };
+      } else if (expr.includes("visualViewport.scale")) {
+        result = { result: { value: target.pageScale } };
       } else {
         result = { result: { value: { url: target.url, title: target.title } } };
       }
@@ -185,8 +215,42 @@ export async function startFakeChrome(opts = {}) {
     } else if (method === "Page.stopScreencast") {
       stopScreencastCalls++;
       target.screencastOn = false;
+    } else if (method === "Emulation.setPageScaleFactor") {
+      const f = params && params.pageScaleFactor;
+      if (Number.isFinite(f) && f > 0) target.pageScale = f;
     } else if (method === "Input.dispatchTouchEvent") {
-      touchEvents.push({ type: params.type, touchPoints: params.touchPoints });
+      const tp = params.touchPoints;
+      const type = params.type;
+      if ((type === "touchEnd" || type === "touchCancel")
+          && tp && tp.length > 0) {
+        // The CDP contract is touchPoints: [] for an end/cancel.
+        error = { code: -32602,
+          message: "TouchEnd/TouchCancel must not contain touch points" };
+        touchProtocolViolations.push({ type, touchPoints: tp });
+      } else if ((type === "touchStart" || type === "touchMove")
+          && (!tp || tp.length === 0)) {
+        error = { code: -32602,
+          message: "TouchStart/TouchMove must contain at least one touch point" };
+        touchProtocolViolations.push({ type, touchPoints: tp || [] });
+      } else {
+        touchEvents.push({ type, touchPoints: tp });
+        // Simulate Chrome's pinch zoom (see pinchScaleFor above).
+        if (type === "touchStart" && tp.length === 2) {
+          target.pinch = {
+            startScale: target.pageScale,
+            startDist: Math.hypot(
+              tp[0].x - tp[1].x, tp[0].y - tp[1].y),
+          };
+        } else if (type === "touchMove" && tp.length === 2 && target.pinch
+            && target.pinch.startDist > 0) {
+          const d = Math.hypot(tp[0].x - tp[1].x, tp[0].y - tp[1].y);
+          const r = d / target.pinch.startDist;
+          target.pageScale = Math.max(1,
+            target.pinch.startScale * pinchScaleFor(r));
+        } else if (type === "touchEnd" || type === "touchCancel") {
+          target.pinch = null;
+        }
+      }
     } else if (method === "Page.captureScreenshot") {
       result = { data: "AAAA" };
     } else if (method === "Fetch.enable") {
@@ -243,7 +307,7 @@ export async function startFakeChrome(opts = {}) {
       targets.set(targetId, {
         id: targetId, url: "about:blank", title: "", ws: null,
         browserWs: null, sessionId: null, screencastOn: false,
-        fetchEnabled: false,
+        fetchEnabled: false, pageScale: 1, pinch: null,
         history: [newHistoryEntry("about:blank")], historyIndex: 0,
       });
       result = { targetId };
@@ -338,6 +402,7 @@ export async function startFakeChrome(opts = {}) {
         const id = crypto.randomUUID();
         targets.set(id, {
           id, url: "about:blank", title: "", ws: null, screencastOn: false,
+          pageScale: 1, pinch: null,
           // Real Chrome keeps the initial about:blank as a history
           // entry: a fresh tab's history is [about:blank], and the
           // first navigation appends after it — it is not replaced,
@@ -411,6 +476,7 @@ export async function startFakeChrome(opts = {}) {
     calls,
     navigations,
     touchEvents,
+    touchProtocolViolations,
     get startScreencastCalls() { return startScreencastCalls; },
     get stopScreencastCalls() { return stopScreencastCalls; },
     get jsonNewCalls() { return jsonNewCalls; },

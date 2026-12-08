@@ -27,6 +27,7 @@
   var token = params.get("t") || "";
 
   var frame = document.getElementById("frame");
+  var frameClip = document.getElementById("frame-clip");
   var hint = document.getElementById("hint");
   var stateEl = document.getElementById("state");
   var whoEl = document.getElementById("who");
@@ -109,18 +110,20 @@
       ? "↩️ برگردان به میوز" : "✋ برگردان به کنترل دستی";
   }
 
-  function viewPoint(ev) {
-    // Map a pointer position on the <img> to the 1280x900 browser viewport.
-    // The frame's own aspect is the truth about the viewport's aspect:
-    // a remote Chrome may report a different viewport than 1280x900
-    // (observed 1365x681 on Notte, so the frame is 720x359, not
-    // 720x506), and a hardcoded 1280:900 content box then maps every
-    // tap off-target. Derive the content box from the frame's natural
-    // size instead. The output coordinate space stays 1280x900 (the
-    // relay clamps there) — only the aspect comes from the frame. The
-    // relay also forces every tab to 1280x900 now, so the natural size
-    // is normally 720x506 and this is exact; before the first frame
-    // loads the natural size is 0, so fall back to 1280x900.
+  // The displayed image's box inside the <img> element, in client
+  // (screen) coordinates, plus the viewport px per screen px per
+  // axis. The frame's own aspect is the truth about the viewport's
+  // aspect: a remote Chrome may report a different viewport than
+  // 1280x900 (observed 1365x681 on Notte, so the frame is 720x359,
+  // not 720x506), and a hardcoded 1280:900 content box then maps
+  // every tap off-target. Derive the content box from the frame's
+  // natural size instead. The output coordinate space stays
+  // 1280x900 (the relay clamps there) — only the aspect comes from
+  // the frame. The relay also forces every tab to 1280x900 now, so
+  // the natural size is normally 720x506 and this is exact; before
+  // the first frame loads the natural size is 0, so fall back to
+  // 1280x900.
+  function contentBox() {
     var r = frame.getBoundingClientRect();
     var vw = frame.naturalWidth || 1280;
     var vh = frame.naturalHeight || 900;
@@ -133,14 +136,52 @@
     var oy = r.top + (r.height - h) / 2;
     // Viewport px per screen px, per axis (equal when the frame aspect
     // is 1280:900, as it is once the viewport override applies).
-    var scaleX = 1280 / (vw * s);
-    var scaleY = 900 / (vh * s);
     return {
-      x: Math.round((ev.clientX - ox) * scaleX),
-      y: Math.round((ev.clientY - oy) * scaleY),
-      // The touch lift is vertical, so it uses the Y scale.
-      scale: scaleY,
+      ox: ox, oy: oy, w: w, h: h,
+      scaleX: 1280 / (vw * s),
+      scaleY: 900 / (vh * s),
     };
+  }
+
+  function viewPoint(ev) {
+    // Map a pointer position on the <img> to the 1280x900 browser viewport.
+    var b = contentBox();
+    return {
+      x: Math.round((ev.clientX - b.ox) * b.scaleX),
+      y: Math.round((ev.clientY - b.oy) * b.scaleY),
+      // The touch lift is vertical, so it uses the Y scale.
+      scale: b.scaleY,
+    };
+  }
+
+  // The pinch preview is a CSS transform on the clip wrapper, not on
+  // the <img>: scaling the img also scales its black letterbox bars,
+  // so the preview would show the bars growing. The wrapper is laid
+  // out exactly over the displayed image (the content box), clipped
+  // with overflow:hidden, so the preview zooms only the image and the
+  // bars stay black — the same as Chrome's real zoom, which never
+  // touches the bars (they are the frame's letterbox, not page).
+  // The frame's natural size (and the window) can change the box, so
+  // lay it out on load, on resize, and on every preview update.
+  function layoutFrameClip() {
+    if (!frameClip) return;
+    var r = frame.getBoundingClientRect();
+    var b = contentBox();
+    frameClip.style.left = (b.ox - r.left) + "px";
+    frameClip.style.top = (b.oy - r.top) + "px";
+    frameClip.style.width = b.w + "px";
+    frameClip.style.height = b.h + "px";
+  }
+  frame.addEventListener("load", layoutFrameClip);
+  window.addEventListener("resize", layoutFrameClip);
+
+  // A pointer on the black letterbox bars (outside the displayed
+  // image) is not a tap on the page: ignore it instead of clamping
+  // it to the nearest edge, which tapped the edge of the page.
+  function insideImage(ev) {
+    var b = contentBox();
+    return ev.clientX >= b.ox && ev.clientX <= b.ox + b.w
+      && ev.clientY >= b.oy && ev.clientY <= b.oy + b.h;
   }
 
   // A finger tap lands a little below where the eye aims: the contact
@@ -148,12 +189,19 @@
   // the WebView reports the patch centre. Lift touch points up in
   // screen space before mapping, so a tap lands where the finger
   // points. Mouse pointers are precise and get no lift.
-  var TOUCH_LIFT_SCREEN_PX = 10;
+  // Live measurement (2026-12-08, real Gmail on Notte Chrome 158):
+  // the old 10px lift overshot — aiming at the top quarter of a
+  // 52px box missed, and the tap landed 27-41px above the aim. 2
+  // screen px is enough to land inside the box; the cap keeps a
+  // tall frame (Y scale up to ~2.5) from lifting more than 8 page px.
+  var TOUCH_LIFT_SCREEN_PX = 2;
+  var TOUCH_LIFT_MAX_PAGE_PX = 8;
 
   function touchPoint(ev) {
     var p = viewPoint(ev);
     p.y = Math.max(0,
-      p.y - Math.round(TOUCH_LIFT_SCREEN_PX * p.scale));
+      p.y - Math.min(Math.round(TOUCH_LIFT_SCREEN_PX * p.scale),
+        TOUCH_LIFT_MAX_PAGE_PX));
     return p;
   }
 
@@ -210,12 +258,17 @@
   function restartPointers() {
     // No finger down: nothing to re-start.
     if (activePointers.size === 0) return;
-    var points = touchPoints();
-    activePointers.forEach(function (p, id) {
-      send({ type: "touch", kind: "touchCancel",
-        points: [{ id: id, x: p.x, y: p.y }] });
-    });
-    send({ type: "touch", kind: "touchStart", points: points });
+    if (pinch) clearPinchPreview();
+    // touchCancel carries no points (CDP contract): one empty
+    // cancel ends every touch Chrome has, then the still-down
+    // fingers start again at their current positions.
+    send({ type: "touch", kind: "touchCancel", points: [] });
+    send({ type: "touch", kind: "touchStart", points: touchPoints() });
+    // A pinch that survives the drop keeps working: re-anchor it
+    // at the fingers' current positions (the ratio is measured
+    // from here, not from the original start — the best we can do
+    // after the live touch was cancelled).
+    if (activePointers.size >= 2) startPinch();
   }
 
   function connect() {
@@ -334,27 +387,159 @@
   // Touch pointers become CDP touch events (a mouse drag does not
   // scroll a page on a phone, and pinch-zoom needs real touches);
   // mouse pointers keep the mouse path. touchStart/touchMove carry
-  // every point currently down; touchEnd/touchCancel carry only the
-  // point that left the screen.
+  // every point currently down; touchEnd/touchCancel carry NO
+  // points — the CDP contract is touchPoints: [] for an end or a
+  // cancel (a point there is a protocol violation, and an empty
+  // end also ends every finger at once, which is what a pinch
+  // lift needs: the remaining finger is then started again).
   var activePointers = new Map();
 
-  // Pinch zoom is 1:1 (row 48): every touch event carries the
-  // exact positions of all fingers down, exactly as the pointer
-  // events reported them — no prediction, no extrapolation, no
-  // smoothing. A still finger is sent where it is, a moving finger
-  // where it moved to; Chrome computes the zoom from the true
-  // finger-distance ratio. (The row-39 prediction that extrapolated
-  // the stale finger was removed: it overshot and made the distance
-  // jump.) The second finger's position in each move is at most one
-  // throttle step (~33ms) old — that staleness is accepted, because
-  // a live probe on real Chrome showed the pinch scale accumulates
-  // per move event, so a faster stream would overshoot more.
+  // The current points, exactly as the pointer events reported
+  // them — a still finger is sent where it is, a moving finger
+  // where it moved to; no prediction, no extrapolation, no
+  // smoothing. (The row-39 prediction that extrapolated the stale
+  // finger was removed: it overshot and made the distance jump.)
   function touchPoints() {
     var points = [];
     activePointers.forEach(function (p, id) {
       points.push({ id: id, x: p.x, y: p.y });
     });
     return points;
+  }
+
+  // Tap slop: a finger that trembles a few px on the glass is still
+  // a tap, not a drag — its moves are not sent, so a tap never
+  // turns into a tiny scroll. 8 screen px (CSS px on the phone) is
+  // the usual tap slop. The anchor is the pointerdown position
+  // (p.ox/p.oy); p.sx/p.sy is the finger's current screen position.
+  var TAP_SLOP_SCREEN_PX = 8;
+
+  // Pinch zoom, live-measured on real Chrome 158 (2026-12-08, Notte,
+  // direct CDP): a single touchMove with finger-distance ratio r
+  // scales the page by f(r) = PINCH_SINGLE_MOVE_K * r (0.8696 — the
+  // move always lands ~13% short of the finger ratio), f(r) = 1 in
+  // the dead zone r in [0.9, 1.1], and the scale never goes below 1.
+  // The pivot is exact: the content under the fingers' midpoint
+  // stays put. So the client sends one move with the inverse ratio
+  // r = R / 0.8696 to reach the user's ratio R, and the relay reads
+  // visualViewport.scale and corrects any residual over 5% with
+  // Emulation.setPageScaleFactor (verified exact: 1.5 -> 1.5).
+  // During a pinch NO touchMove is sent to Chrome at all — the zoom
+  // is shown by the local preview and applied in one move on
+  // release. Chrome's pinch scale accumulates per move event (live
+  // probe: 200->300 in 1 move = 1.30, in 10 moves = 3.01), so
+  // sending every move overshoots however the stream is throttled.
+  var PINCH_SINGLE_MOVE_K = 0.8696;
+  var PINCH_CORRECT_MAX_RATIO = 6; // cap the corrected ratio so the sent points stay sane
+
+  // Pinch state, set when the second finger goes down: the start
+  // distance (screen px) and the two fingers' start points
+  // (viewport px, for the release move).
+  var pinch = null;
+
+  function startPinch() {
+    var list = [];
+    activePointers.forEach(function (p, id) {
+      list.push({ id: id, p: p });
+    });
+    if (list.length < 2) return;
+    var a = list[0], b = list[1];
+    var d = Math.hypot(a.p.sx - b.p.sx, a.p.sy - b.p.sy);
+    if (d <= 0) return;
+    pinch = {
+      d0: d,
+      a: { id: a.id, x: a.p.x, y: a.p.y },
+      b: { id: b.id, x: b.p.x, y: b.p.y },
+    };
+  }
+
+  // The local preview: the exact zoom the fingers are asking for,
+  // as a CSS transform on the clip wrapper (scale = current finger
+  // ratio, origin = current midpoint), clipped to the displayed
+  // image so the black bars never scale. Cleared on release.
+  function updatePinchPreview() {
+    if (!pinch || !frameClip || activePointers.size < 2) return;
+    var list = [];
+    activePointers.forEach(function (p) { list.push(p); });
+    var a = list[0], b = list[1];
+    var d = Math.hypot(a.sx - b.sx, a.sy - b.sy);
+    var ratio = pinch.d0 > 0 ? d / pinch.d0 : 1;
+    var midX = (a.sx + b.sx) / 2;
+    var midY = (a.sy + b.sy) / 2;
+    layoutFrameClip();
+    var box = contentBox();
+    frameClip.style.transformOrigin =
+      (midX - box.ox) + "px " + (midY - box.oy) + "px";
+    frameClip.style.transform = "scale(" + ratio + ")";
+  }
+
+  function clearPinchPreview() {
+    if (frameClip) {
+      frameClip.style.transform = "";
+      frameClip.style.transformOrigin = "";
+    }
+    pinch = null;
+  }
+
+  // End a pinch: apply the zoom in ONE move on release. Sequence:
+  // end the live touch (no moves were sent, so Chrome's scale is
+  // still the start scale), start a fresh gesture at the fingers'
+  // start positions, one move to the corrected final positions, end
+  // it (with the target ratio, so the relay can correct any
+  // residual), then re-start the finger that is still down so it
+  // can scroll. `liftedId` is the finger that just left the glass,
+  // `lifted` its record, at its release position.
+  function endPinch(liftedId, lifted) {
+    var p = pinch;
+    pinch = null;
+    clearPinchPreview();
+    if (!p || p.d0 <= 0) {
+      send({ type: "touch", kind: "touchEnd", points: [] });
+      return;
+    }
+    var remaining = null;
+    activePointers.forEach(function (q, id) {
+      if (!remaining) remaining = { id: id, q: q };
+    });
+    if (!remaining) {
+      // Both fingers lifted at once: nothing to re-start.
+      send({ type: "touch", kind: "touchEnd", points: [] });
+      return;
+    }
+    var b = remaining.q;
+    var d = Math.hypot(lifted.sx - b.sx, lifted.sy - b.sy);
+    var ratio = d / p.d0;
+    // A pinch that barely moved is not a zoom: end the touch and
+    // leave the scale alone (the dead zone would swallow it anyway).
+    if (Math.abs(ratio - 1) < 0.02) {
+      send({ type: "touch", kind: "touchEnd", points: [] });
+      send({ type: "touch", kind: "touchStart",
+        points: [{ id: remaining.id, x: b.x, y: b.y }] });
+      return;
+    }
+    var rSent = ratio / PINCH_SINGLE_MOVE_K;
+    if (rSent > PINCH_CORRECT_MAX_RATIO) rSent = PINCH_CORRECT_MAX_RATIO;
+    if (rSent < 0.1) rSent = 0.1;
+    var distSent = p.d0 * rSent;
+    var midX = (lifted.sx + b.sx) / 2;
+    var midY = (lifted.sy + b.sy) / 2;
+    var ux = (b.sx - lifted.sx) / (d || 1);
+    var uy = (b.sy - lifted.sy) / (d || 1);
+    var aV = touchPoint({ clientX: midX - ux * distSent / 2,
+      clientY: midY - uy * distSent / 2 });
+    var bV = touchPoint({ clientX: midX + ux * distSent / 2,
+      clientY: midY + uy * distSent / 2 });
+    send({ type: "touch", kind: "touchEnd", points: [] });
+    send({ type: "touch", kind: "touchStart",
+      points: [p.a, p.b] });
+    send({ type: "touch", kind: "touchMove", points: [
+      { id: liftedId, x: aV.x, y: aV.y },
+      { id: remaining.id, x: bV.x, y: bV.y }] });
+    send({ type: "touch", kind: "touchEnd", points: [],
+      pinchRatio: ratio });
+    // The finger still down keeps working as a single touch.
+    send({ type: "touch", kind: "touchStart",
+      points: [{ id: remaining.id, x: b.x, y: b.y }] });
   }
 
   // A pointer whose up was lost (capture lost, socket dropped, page
@@ -368,12 +553,23 @@
 
   function cancelPointer(id, p) {
     activePointers.delete(id);
-    send({ type: "touch", kind: "touchCancel",
-      points: [{ id: id, x: p.x, y: p.y }] });
+    // A pinch is over once a finger is gone: clear the preview.
+    if (pinch && activePointers.size < 2) clearPinchPreview();
+    // touchCancel carries no points (CDP contract): one empty
+    // cancel ends every touch Chrome has — so a finger still down
+    // must be started again, or its next move would be dropped
+    // as "no touch started".
+    send({ type: "touch", kind: "touchCancel", points: [] });
+    if (activePointers.size > 0) {
+      send({ type: "touch", kind: "touchStart", points: touchPoints() });
+    }
   }
 
   function cancelAllPointers() {
-    activePointers.forEach(function (p, id) { cancelPointer(id, p); });
+    if (pinch) clearPinchPreview();
+    if (activePointers.size === 0) return;
+    activePointers.clear();
+    send({ type: "touch", kind: "touchCancel", points: [] });
   }
 
   function purgeStalePointers() {
@@ -388,34 +584,60 @@
     closeMenu();
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
+      if (!insideImage(ev)) return;
       purgeStalePointers();
       // at is the last-seen time, for the stale-pointer guard;
-      // the viewport x/y above is what Chrome gets.
+      // the viewport x/y above is what Chrome gets. sx/sy is the
+      // finger's current screen position, ox/oy the pointerdown
+      // position (the tap-slop anchor), moved whether the finger
+      // has moved past the slop yet.
       p.at = Date.now();
+      p.sx = ev.clientX;
+      p.sy = ev.clientY;
+      p.ox = ev.clientX;
+      p.oy = ev.clientY;
+      p.moved = false;
       activePointers.set(ev.pointerId, p);
       try { view.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      if (activePointers.size >= 2) {
+        // The second finger turns the gesture into a pinch: both
+        // fingers count as moved, so their moves are not held back
+        // as tap tremor.
+        activePointers.forEach(function (q) { q.moved = true; });
+        startPinch();
+        layoutFrameClip();
+      }
       send({ type: "touch", kind: "touchStart", points: touchPoints() });
     } else {
+      if (!insideImage(ev)) return;
       send({ type: "mouse", kind: "mousePressed", x: p.x, y: p.y, button: "left" });
     }
   });
   view.addEventListener("pointerup", function (ev) {
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
-      if (!activePointers.has(ev.pointerId)) return;
+      var q = activePointers.get(ev.pointerId);
+      if (!q) return;
+      var wasPinch = pinch && activePointers.size >= 2;
       activePointers.delete(ev.pointerId);
-      send({ type: "touch", kind: "touchEnd",
-        points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
+      if (wasPinch) {
+        // The lifted finger's last position is its release point.
+        q.sx = ev.clientX;
+        q.sy = ev.clientY;
+        endPinch(ev.pointerId, q);
+      } else {
+        // touchEnd carries no points (CDP contract).
+        send({ type: "touch", kind: "touchEnd", points: [] });
+      }
     } else {
       send({ type: "mouse", kind: "mouseReleased", x: p.x, y: p.y, button: "left" });
     }
   });
   view.addEventListener("pointercancel", function (ev) {
     if (ev.pointerType === "touch" && activePointers.has(ev.pointerId)) {
-      var p = touchPoint(ev);
-      activePointers.delete(ev.pointerId);
-      send({ type: "touch", kind: "touchCancel",
-        points: [{ id: ev.pointerId, x: p.x, y: p.y }] });
+      // An interrupted gesture does not apply the pinch zoom — it
+      // just ends the touch (and re-starts a finger still down).
+      cancelPointer(ev.pointerId, activePointers.get(ev.pointerId));
     }
   });
   view.addEventListener("lostpointercapture", function (ev) {
@@ -429,25 +651,48 @@
   var lastMove = 0;
   view.addEventListener("pointermove", function (ev) {
     var t = Date.now();
-    // The move throttle stays 33ms for every move, pinch or not.
-    // A faster stream during a pinch was tried and REVERTED (row 48):
-    // a live probe on real Chrome showed the pinch scale
-    // accumulates per move event — the same 200->300 spread gives
-    // scale 1.30 in 1 move but 2.89 in 10 moves — so a 60/sec
-    // stream would overshoot more, not less. 33ms is the pre-39
-    // rate: the fewest events the pointer stream gives, hence the
-    // least accumulation. Exact 1:1 would need the relay to read
-    // back visualViewport.scale and compensate (a follow-up, not
-    // this batch); the relay's job here is to send true points.
-    if (t - lastMove < 33) return;
-    lastMove = t;
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
-      if (!activePointers.has(ev.pointerId)) return;
+      var q = activePointers.get(ev.pointerId);
+      if (!q) return;
+      // Store the new position FIRST, then decide whether to send:
+      // a move dropped by the throttle must not leave the other
+      // finger's coordinates a throttle step stale — the pinch
+      // distance is computed from the stored positions, and a
+      // stale finger makes the distance (and the zoom) jump.
       p.at = Date.now();
+      p.sx = ev.clientX;
+      p.sy = ev.clientY;
+      p.ox = q.ox;
+      p.oy = q.oy;
+      p.moved = q.moved;
       activePointers.set(ev.pointerId, p);
+      // Tap slop: a finger that has not moved past the slop is
+      // still a tap — do not send a move for it. Once it passes
+      // the slop it is a drag, and its moves are sent.
+      if (!p.moved) {
+        if (Math.hypot(ev.clientX - p.ox, ev.clientY - p.oy)
+            < TAP_SLOP_SCREEN_PX) return;
+        p.moved = true;
+      }
+      // During a pinch no touchMove goes to Chrome (the zoom is
+      // applied in one move on release) — update the preview
+      // instead. The preview is not throttled: it is a local CSS
+      // transform, so it follows the fingers at pointer rate.
+      if (pinch && activePointers.size >= 2) {
+        updatePinchPreview();
+        return;
+      }
+      // The move throttle stays 33ms for a single finger: a faster
+      // stream was tried and REVERTED (row 48) — a live probe on
+      // real Chrome showed the pinch scale accumulates per move
+      // event, so a 60/sec stream would overshoot more, not less.
+      if (t - lastMove < 33) return;
+      lastMove = t;
       send({ type: "touch", kind: "touchMove", points: touchPoints() });
     } else {
+      if (t - lastMove < 33) return;
+      lastMove = t;
       send({ type: "mouse", kind: "mouseMoved", x: p.x, y: p.y, button: "none" });
     }
   });
@@ -460,14 +705,63 @@
   // Typing: the hidden input feeds the phone keyboard. `input` carries the
   // typed text (mobile keyboards often report key "Unidentified"); keydown
   // carries Enter/Backspace/arrows.
-  kbd.addEventListener("input", function () {
-    var text = kbd.value;
+  //
+  // The input is a mirror of what was already sent (kbdPrev): only
+  // the diff goes to the page, so a composition (Gboard / a Persian
+  // keyboard building a word) is not sent half-built and then
+  // re-sent, which duplicated characters ('96' after '@'). While a
+  // composition is open nothing is sent; on compositionend the
+  // committed text goes as one diff. Backspace is sent by keydown
+  // only when the mirror is empty — when it holds text the input
+  // event's diff sends the deletion, and sending it twice would
+  // delete two characters. The mirror is cleared on blur (and when
+  // it grows past 64 chars), so a later open never diffs against
+  // stale text.
+  var kbdPrev = "";
+  var kbdComposing = false;
+
+  function flushKbd() {
+    var cur = kbd.value;
+    var i = 0;
+    var n = Math.min(kbdPrev.length, cur.length);
+    while (i < n && kbdPrev.charCodeAt(i) === cur.charCodeAt(i)) i++;
+    var del = 0;
+    for (var k = i; k < kbdPrev.length; k++) del++;
+    for (var j = 0; j < del; j++) {
+      send({ type: "key", key: "Backspace", code: "Backspace" });
+    }
+    if (cur.slice(i)) send({ type: "text", text: cur.slice(i) });
+    kbdPrev = cur;
+    if (kbd.value.length > 64) { kbd.value = ""; kbdPrev = ""; }
+  }
+
+  kbd.addEventListener("input", function (ev) {
+    if (kbdComposing || (ev && ev.isComposing)) return;
+    flushKbd();
+  });
+  kbd.addEventListener("compositionstart", function () {
+    kbdComposing = true;
+  });
+  kbd.addEventListener("compositionend", function () {
+    kbdComposing = false;
+    flushKbd();
+  });
+  kbd.addEventListener("blur", function () {
+    // The keyboard is gone: the mirror is stale (the page field may
+    // have changed), so clear it instead of diffing against it on
+    // the next open.
     kbd.value = "";
-    if (text) send({ type: "text", text: text });
+    kbdPrev = "";
+    kbdComposing = false;
   });
   kbd.addEventListener("keydown", function (ev) {
     if (ev.key === "Enter" || ev.key === "Backspace" || ev.key === "Escape"
         || ev.key === "Tab" || ev.key.indexOf("Arrow") === 0) {
+      // Backspace with text in the mirror is sent by the input
+      // event's diff (see above); sending it here too would delete
+      // two characters. With an empty mirror there is no input
+      // event, so the key goes here.
+      if (ev.key === "Backspace" && kbd.value.length > 0) return;
       ev.preventDefault();
       send({ type: "key", key: ev.key, code: ev.code || ev.key });
       // Enter submits a single-line field (search box): dismiss the
@@ -568,6 +862,12 @@
   // URL, so typing a link replaces it instead of appending to it.
   addr.addEventListener("focus", function () {
     try { addr.select(); } catch (e) { /* ignore */ }
+  });
+
+  // A long URL scrolled the address bar: put it back at the start
+  // on blur, so the beginning (the host) is what shows, not the tail.
+  addr.addEventListener("blur", function () {
+    try { addr.scrollLeft = 0; } catch (e) { /* ignore */ }
   });
 
   btnMuse.addEventListener("click", function () {

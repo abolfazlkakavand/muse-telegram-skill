@@ -292,3 +292,175 @@ test("screenshot action uses quality 60 like the screencast", async () => {
   for (const s of shots) assert.equal(s.params.quality, 60);
   ws.close();
 });
+
+// The zoom proof, end to end through the relay: the client sends
+// no move during the pinch, then ONE corrected move on release.
+// A 200->300 pinch (user ratio 1.5) is sent at 200 * 1.5 / 0.8696
+// = 345, and the fake Chrome's measured curve (f(r) = 0.8696 * r)
+// lands the page at scale ~1.5 — so the relay needs no correction.
+test("pinch: one corrected move lands scale 1.5, no correction sent", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  const two = (d) => ([
+    { id: 1, x: 640 - d / 2, y: 450 },
+    { id: 2, x: 640 + d / 2, y: 450 },
+  ]);
+  // The client's release sequence for a 200->300 pinch.
+  const violationsBefore = fake.touchProtocolViolations.length;
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  await waitFor(() => fake.touchEvents.some((e) => e.type === "touchStart"));
+  send({ type: "touch", kind: "touchEnd", points: [] });
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  send({ type: "touch", kind: "touchMove", points: two(345) });
+  send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.5 });
+  // The correction (if any) runs ~150ms after the release.
+  await new Promise((r) => setTimeout(r, 800));
+  const scale = fake.targets.get(tabId).pageScale;
+  assert.ok(Math.abs(scale - 1.5) <= 0.01,
+    `page scale is ${scale}, want ~1.5`);
+  const corrections = fake.calls.filter((c) =>
+    c.method === "Emulation.setPageScaleFactor" && c.target === tabId);
+  assert.equal(corrections.length, 0,
+    "a move that lands the target needs no correction");
+  assert.equal(fake.touchProtocolViolations.length, violationsBefore);
+  ws.close();
+});
+
+// A pinch inside the dead zone (ratio 1.08: Chrome's single move
+// does nothing, f = 1) must still land: the relay reads the real
+// scale, sees the 8% error, and sets the exact scale.
+test("pinch: the relay corrects a dead-zone pinch to the exact scale", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  const two = (d) => ([
+    { id: 1, x: 640 - d / 2, y: 450 },
+    { id: 2, x: 640 + d / 2, y: 450 },
+  ]);
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  await waitFor(() => fake.touchEvents.some((e) => e.type === "touchStart"));
+  send({ type: "touch", kind: "touchEnd", points: [] });
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  send({ type: "touch", kind: "touchMove", points: two(216) });
+  send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.08 });
+  await new Promise((r) => setTimeout(r, 800));
+  const corrections = fake.calls.filter((c) =>
+    c.method === "Emulation.setPageScaleFactor" && c.target === tabId);
+  assert.ok(corrections.length >= 1, "no correction was sent");
+  assert.ok(Math.abs(
+    corrections[corrections.length - 1].params.pageScaleFactor - 1.08) < 0.01,
+    `correction factor is ${corrections[corrections.length - 1].params.pageScaleFactor}, want ~1.08`);
+  assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.08) <= 0.01,
+    `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.08`);
+  ws.close();
+});
+
+// Pinch lift, end to end: two fingers down, one lifts, the other
+// drags 150px — the remaining finger was re-started, so its move
+// reaches Chrome as a live touch and the page scrolls. Every event
+// arrives in order, and no touch-protocol violation is recorded.
+test("pinch lift: the remaining finger keeps scrolling", async () => {
+  const created = await createSession("https://example.com");
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  const two = (d) => ([
+    { id: 1, x: 640 - d / 2, y: 450 },
+    { id: 2, x: 640 + d / 2, y: 450 },
+  ]);
+  const before = fake.touchEvents.length;
+  const violationsBefore = fake.touchProtocolViolations.length;
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  await waitFor(() => fake.touchEvents.length > before);
+  send({ type: "touch", kind: "touchEnd", points: [] });
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  send({ type: "touch", kind: "touchMove", points: two(300) });
+  send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.5 });
+  // The remaining finger is re-started, then drags up 150px.
+  send({ type: "touch", kind: "touchStart",
+    points: [{ id: 1, x: 640, y: 450 }] });
+  send({ type: "touch", kind: "touchMove",
+    points: [{ id: 1, x: 640, y: 300 }] });
+  await waitFor(() => fake.touchEvents.length >= before + 7, 5000);
+  const got = fake.touchEvents.slice(before);
+  assert.deepEqual(got.map((e) => e.type), [
+    "touchStart", "touchEnd", "touchStart", "touchMove", "touchEnd",
+    "touchStart", "touchMove",
+  ]);
+  // The ends carry no points (CDP contract).
+  assert.deepEqual(got[1].touchPoints, []);
+  assert.deepEqual(got[4].touchPoints, []);
+  // The re-started finger's move is the scroll.
+  assert.deepEqual(got[6].touchPoints, [{ x: 640, y: 300, id: 1 }]);
+  assert.equal(fake.touchProtocolViolations.length, violationsBefore);
+  ws.close();
+});
+
+// The swipe timestamp hypothesis was NOT supported by the live
+// probe (uniform 33ms and burst swipes scrolled identically, 225px
+// in all 3 repeats, no fling), so no timestamp is sent. Instead
+// this end-to-end test proves a swipe reaches Chrome whole and in
+// order through the relay.
+test("a swipe reaches Chrome end to end, in order", async () => {
+  const created = await createSession("https://example.com");
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  const before = fake.touchEvents.length;
+  const violationsBefore = fake.touchProtocolViolations.length;
+  send({ type: "touch", kind: "touchStart",
+    points: [{ id: 1, x: 640, y: 700 }] });
+  await waitFor(() => fake.touchEvents.length > before);
+  for (let i = 1; i <= 6; i++) {
+    send({ type: "touch", kind: "touchMove",
+      points: [{ id: 1, x: 640, y: 700 - i * 40 }] });
+  }
+  send({ type: "touch", kind: "touchEnd", points: [] });
+  await waitFor(() => fake.touchEvents.length >= before + 8, 5000);
+  const got = fake.touchEvents.slice(before);
+  assert.deepEqual(got.map((e) => e.type), [
+    "touchStart", "touchMove", "touchMove", "touchMove",
+    "touchMove", "touchMove", "touchMove", "touchEnd",
+  ]);
+  assert.deepEqual(
+    got.slice(1, 7).map((e) => e.touchPoints[0].y),
+    [660, 620, 580, 540, 500, 460]);
+  assert.deepEqual(got[7].touchPoints, []);
+  assert.equal(fake.touchProtocolViolations.length, violationsBefore);
+  ws.close();
+});
+
+// The relay strips points from touchEnd/touchCancel before they
+// reach Chrome (CDP contract): an older cached WebApp that still
+// sends a point with an end keeps working, and Chrome never sees
+// a protocol violation.
+test("the relay strips points from touchEnd and touchCancel", async () => {
+  const created = await createSession("https://example.com");
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  const before = fake.touchEvents.length;
+  const violationsBefore = fake.touchProtocolViolations.length;
+  send({ type: "touch", kind: "touchStart",
+    points: [{ id: 1, x: 640, y: 450 }] });
+  await waitFor(() => fake.touchEvents.length > before);
+  send({ type: "touch", kind: "touchEnd",
+    points: [{ id: 1, x: 640, y: 450 }] });
+  send({ type: "touch", kind: "touchCancel",
+    points: [{ id: 1, x: 640, y: 450 }] });
+  await waitFor(() => fake.touchEvents.length >= before + 3, 5000);
+  const got = fake.touchEvents.slice(before);
+  assert.deepEqual(got.map((e) => e.type),
+    ["touchStart", "touchEnd", "touchCancel"]);
+  assert.deepEqual(got[1].touchPoints, []);
+  assert.deepEqual(got[2].touchPoints, []);
+  assert.equal(fake.touchProtocolViolations.length, violationsBefore);
+  ws.close();
+});
