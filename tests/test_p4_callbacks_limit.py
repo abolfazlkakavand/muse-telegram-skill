@@ -17,6 +17,8 @@ CALLBACK_SHAPES = [
     ("alarm tap", f"alarm:{LONG_CRON_ID}"),
     ("alarm delete", f"alarm_del:{LONG_CRON_ID}"),
     ("alarm change", f"alarm_edit:{LONG_CRON_ID}"),
+    ("telegram delivery yes", "tg:abcdef12:yes"),
+    ("telegram delivery no", "tg:abcdef12:no"),
     ("cancel", "cancel"),
     ("rotation change", "rot:change:01234567"),
     ("rotation snooze", "rot:snooze:01234567"),
