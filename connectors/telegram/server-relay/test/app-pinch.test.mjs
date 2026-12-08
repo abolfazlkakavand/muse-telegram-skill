@@ -1,7 +1,8 @@
-// Client-side pinch tests for public/app.js: the prediction that
-// fills in the stale finger, the instant local preview, and the
-// reconnect behaviour (row 44): input queued while the socket is
-// down, and a gesture that survives a drop instead of dying.
+// Client-side pinch tests for public/app.js: the 1:1 pinch (row 48 —
+// no prediction, no local preview, exact finger positions, faster
+// move stream during a pinch), and the reconnect behaviour (row 44):
+// input queued while the socket is down, and a gesture that
+// survives a drop instead of dying.
 // app.js runs in a browser, so this file loads it in a vm context
 // with a minimal DOM stub and a controllable clock (Date.now).
 import { test } from "node:test";
@@ -129,35 +130,40 @@ function sentTouches(ws) {
   return ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "touch");
 }
 
-// Two fingers down, then spread: the frame scales around the
-// fingers at once (no round trip), and lifting a finger clears it.
-test("pinch preview scales the frame and clears on lift", () => {
-  const { clock, elements } = loadApp();
+// Row 48: there is no local preview any more — a pinch never
+// scales the frame (no CSS transform, no EMA). Only Chrome's real
+// zoom shows, and the sent points carry the true finger positions.
+test("pinch never scales the frame and sends true positions", () => {
+  const { clock, elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   view.dispatch("pointerdown", touchEvent(2, 300, 200));
-  assert.equal(frame.style.transform, "scale(1.000)");
+  assert.ok(!frame.style.transform,
+    `frame must never be CSS-scaled, got ${frame.style.transform}`);
+  assert.ok(!frame.style.transformOrigin,
+    `frame transformOrigin must never be set, got ${frame.style.transformOrigin}`);
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(2, 320, 200));
-  // Distance 200 -> 220 screen px: scale 1.1, smoothed
-  // 1 * 0.4 + 1.1 * 0.6 = 1.06.
-  assert.equal(frame.style.transform, "scale(1.060)");
+  assert.ok(!frame.style.transform, "no transform while pinching");
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 110, 200));
-  // Distance 210 screen px: scale 1.05, smoothed
-  // 1.06 * 0.4 + 1.05 * 0.6 = 1.054.
-  assert.equal(frame.style.transform, "scale(1.054)");
+  assert.ok(!frame.style.transform, "no transform while pinching");
+  const moves = sentTouches(ws).filter((m) => m.kind === "touchMove");
+  assert.equal(moves.length, 2);
+  // The last move carries the exact mapped positions of both
+  // fingers — distance 210 screen px, no prediction, no smoothing.
+  const byId = new Map(moves[1].points.map((p) => [p.id, p]));
+  assert.deepEqual(byId.get(1), { id: 1, x: viewX(110), y: viewY(200) });
+  assert.deepEqual(byId.get(2), { id: 2, x: viewX(320), y: viewY(200) });
   view.dispatch("pointerup", touchEvent(2, 320, 200));
-  assert.equal(frame.style.transform, "");
-  assert.equal(frame.style.transformOrigin, "");
+  assert.ok(!frame.style.transform, "no transform after the pinch ends");
 });
 
-// The stale finger is predicted forward: finger B moved at t+40,
-// finger A moves at t+80 — B's sent position must be ahead of its
-// last real sample (capped at 12 viewport px), while the moving
-// finger A is sent exactly where it is.
-test("pinch prediction fills in the stale finger", () => {
+// Row 48: no prediction — the stale finger is sent at exactly its
+// last real position. Finger B moved at t+40, finger A moves at
+// t+80: B must be sent at viewX(320), not ahead of it.
+test("pinch sends exact finger positions, no prediction", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
@@ -175,13 +181,35 @@ test("pinch prediction fills in the stale finger", () => {
   assert.ok(Math.abs(a.x - viewX(110)) <= 1,
     `moving finger A sent at ${a.x}, want ~${viewX(110)}`);
   assert.equal(a.y, viewY(200));
-  // B's last real sample is x=viewX(320); the prediction moves it
-  // forward along its velocity, capped at 12 viewport px.
-  assert.ok(b.x > viewX(320),
-    `stale finger B sent at ${b.x}, want ahead of ${viewX(320)}`);
-  assert.ok(b.x <= viewX(320) + 12,
-    `stale finger B sent at ${b.x}, prediction must cap at +12`);
+  assert.equal(b.x, viewX(320),
+    `stale finger B sent at ${b.x}, want exactly ${viewX(320)} (no prediction)`);
   assert.equal(b.y, viewY(200));
+});
+
+// Row 48: the move stream does NOT speed up during a pinch. A live
+// probe on real Chrome showed the pinch scale accumulates per move
+// event — the same 200->300 spread gives scale 1.30 in 1 move but
+// 2.89 in 10 moves — so a 60/sec stream would overshoot more, not
+// less. The throttle stays 33ms for every move, pinch or not.
+test("pinch moves stay at 30/sec, no faster stream during a pinch", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  const moveCount = () =>
+    sentTouches(ws).filter((m) => m.kind === "touchMove").length;
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  view.dispatch("pointerdown", touchEvent(2, 300, 200));
+  view.dispatch("pointermove", touchEvent(2, 320, 200)); // t+0: sent
+  clock.now += 20;
+  view.dispatch("pointermove", touchEvent(2, 340, 200)); // t+20: dropped (20 < 33)
+  clock.now += 20;
+  view.dispatch("pointermove", touchEvent(2, 360, 200)); // t+40: sent (40 >= 33)
+  assert.equal(moveCount(), 2,
+    "pinch moves 20ms apart must be throttled to 30/sec");
+  // And the sent moves still carry both fingers' true positions.
+  const moves = sentTouches(ws).filter((m) => m.kind === "touchMove");
+  const byId = new Map(moves[1].points.map((p) => [p.id, p]));
+  assert.deepEqual(byId.get(1), { id: 1, x: viewX(100), y: viewY(200) });
+  assert.deepEqual(byId.get(2), { id: 2, x: viewX(360), y: viewY(200) });
 });
 
 // One finger is not a pinch: no preview, no prediction, exact points.
@@ -192,7 +220,7 @@ test("single finger: no preview and exact points", () => {
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 100, 300));
-  assert.equal(frame.style.transform, "");
+  assert.ok(!frame.style.transform, "the frame must never be CSS-scaled");
   const moves = sentTouches(ws).filter((m) => m.kind === "touchMove");
   assert.equal(moves.length, 1);
   assert.deepEqual(moves[0].points, [{ id: 1, x: viewX(100), y: viewY(300) }]);
