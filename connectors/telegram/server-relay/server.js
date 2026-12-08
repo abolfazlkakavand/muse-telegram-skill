@@ -54,10 +54,13 @@
 //   TELEGRAM_OWNER_ID  optional: Telegram user id the initData must
 //                    belong to (empty = any genuine Telegram account)
 //   NOTTE_KEEPALIVE_MS default 60000: remote (Notte) sessions only —
-//                    while a viewer is connected, a trivial
+//                    from session creation until close, a trivial
 //                    Runtime.evaluate is sent every interval so
-//                    Notte's idle timer does not close the session
-//                    while the user is only reading
+//                    Notte's idle timer does not close the session:
+//                    before the first viewer connects (the owner
+//                    may take minutes to open the WebApp) and while
+//                    the user is only reading. Bounded by the
+//                    session's own max duration, so no extra cost.
 //   ALLOW_LOCAL_CDP_URL  test-only: "1" lets a remote session use a
 //                    loopback ws:// CDP URL (the fake remote Chrome
 //                    in the tests). Never set in production: a
@@ -647,16 +650,20 @@ async function createRemoteSession(url, cdpUrl) {
   }
 }
 
-// Remote (Notte) sessions die on Notte's idle timer even while the
-// user is only reading — the relay's idle screencast pause means no
-// CDP traffic at all in that state. While a viewer is connected,
-// send one trivial evaluate per interval so the session stays alive.
-// Local sessions need none of this: local Chrome has no idle timer.
-// The timer is cleared in closeSession.
+// Remote (Notte) sessions die on Notte's idle timer: the relay's
+// idle screencast pause means no CDP traffic at all while the user
+// is only reading — and between session creation and the first
+// viewer connecting there is no traffic at all, so a live Notte
+// session used to die before the owner even opened the WebApp
+// (black page). Send one trivial evaluate per interval from
+// creation until the session closes, viewer or not, so the session
+// stays alive. Bounded by the session's own max duration (Notte
+// closes it then regardless), so no extra cost: the Notte proxy fee
+// is flat per session. Local sessions need none of this: local
+// Chrome has no idle timer. The timer is cleared in closeSession.
 function startRemoteKeepalive(session) {
   if (session.keepaliveTimer) return;
   session.keepaliveTimer = setInterval(() => {
-    if (session.viewers.size === 0) return;
     const tab = activeTab(session);
     if (!tab) return;
     tab.cdp.send("Runtime.evaluate", {

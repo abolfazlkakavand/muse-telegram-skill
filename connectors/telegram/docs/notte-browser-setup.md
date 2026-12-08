@@ -68,14 +68,17 @@ session. Never leave it open by mistake — sessions cost credits.
 - A new Notte account starts with a **$10 one-time free credit**.
   After it runs out, sessions cost credits (pay-as-you-go). Check the
   balance any time with `notte.py usage`.
-- A session lasts at most **24 hours** (`--max-duration`, up to 1440
-  minutes). A live browsing session is started with a long duration
-  (e.g. 120 minutes); a screenshots session uses the 15-minute
-  default unless the owner will browse longer.
+- A session lasts at most **15 minutes on this account**
+  (`--max-duration 15` — Notte's docs say up to 24 hours / 1440
+  minutes, but this account rejects longer values with HTTP 422,
+  verified live 2026-12-08, so never ask for 120). A screenshots
+  session uses the 15-minute default.
 - A session **closes by itself after its idle timeout**
-  (`--idle-timeout`, up to 30 minutes) with no API activity. A live
-  session uses a 30-minute idle timeout so reading a page does not
-  kill it; a screenshots session uses the 3-minute default.
+  (`--idle-timeout`) with no API activity. A live session uses
+  `--idle-timeout 15`, and the relay's keepalive pings the remote
+  tab from session creation, so a live session stays alive until the
+  owner opens the WebApp (and while they read); a screenshots session
+  uses the 3-minute default.
 - The session start returns a `cdp_url` (the live browser connection)
   and a `viewer_url` (the watch link). `cdp_url` is a credential:
   never print it, never send it to the phone — only the relay needs
@@ -96,5 +99,5 @@ python3 ~/workspace/custom-connectors/custom.notte/bin/notte.py usage
   `notte_configured` must be `true`.
 - If a Notte command fails with an authentication error, the API key
   is wrong — re-store it through the secure capture flow, never in chat.
-- A session that is gone (closed by its idle timeout, or the 24-hour
+- A session that is gone (closed by its idle timeout, or the 15-minute
   limit) cannot be reopened: start a fresh one with `/browser`.

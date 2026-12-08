@@ -24,7 +24,7 @@ class TestInstallText(W):
     def test_mode_2_names_server_and_domain(self):
         skill = read("connectors", "telegram", "SKILL.md")
         self.assertIn(
-            "۲. مرورگر روی سرور خودت (اگه سرور داری) نیاز به سرور و دامنه: "
+            "۲. مرورگر سرور (اگه سرور داری) نیاز به سرور و دامنه: "
             "زنده‌ست و خودت مستقیم کنترلش می‌کنی؛ من هم می‌تونم کمک کنم.",
             skill)
         self.assertIn(
@@ -36,9 +36,9 @@ class TestInstallText(W):
 class TestWebAppButton(W):
     def test_web_app_button_builds(self):
         kb = tg._buttons(
-            ["🌐 مرورگر روی سرور خودت|web_app:https://browser.example.com/app/?s=abc&t=tok"])
+            ["🌐 مرورگر سرور|web_app:https://browser.example.com/app/?s=abc&t=tok"])
         btn = kb["inline_keyboard"][0][0]
-        self.assertEqual(btn["text"], "🌐 مرورگر روی سرور خودت")
+        self.assertEqual(btn["text"], "🌐 مرورگر سرور")
         self.assertEqual(btn["web_app"],
                          {"url": "https://browser.example.com/app/?s=abc&t=tok"})
         self.assertNotIn("callback_data", btn)

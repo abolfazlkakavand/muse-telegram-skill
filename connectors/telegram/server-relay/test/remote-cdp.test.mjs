@@ -343,23 +343,39 @@ test("remote session close detaches the target but never stops the remote browse
   }
 });
 
-// While a viewer is connected, the relay pings the remote tab so
-// Notte's idle timer does not close the session under a reader; with
-// no viewer — or on a local session — it stays silent.
-test("keepalive pings a remote tab only while a viewer is connected", async () => {
+// The keepalive pings a remote tab from session creation, viewer or
+// not: Notte's idle timer would otherwise kill the session in the
+// gap before the owner opens the WebApp (black page), and again
+// after a viewer leaves. It stops only when the session closes.
+// A local session never gets the keepalive, viewer or not.
+test("keepalive pings a remote tab from creation, viewer or not", async () => {
   const created = await createRemoteSession(BASE_C, "https://example.com");
   const tabId = (await getSession(BASE_C, created.session_id)).active_tab_id;
-  // No viewer yet: three keepalive ticks pass with no ping.
-  await new Promise((r) => setTimeout(r, 700));
-  assert.equal(keepaliveEvals(tabId), 0);
-  // A viewer connects: the trivial evaluates start flowing.
+  // No viewer yet: the pings still flow from creation.
+  await waitFor(() => keepaliveEvals(tabId) > 0);
+  // A viewer connects: the pings keep flowing.
   const { ws, messages } = connectViewer(
     BASE_C, created.session_id, created.token);
   await waitFor(() => messages.find((m) => m.type === "state"));
-  await waitFor(() => keepaliveEvals(tabId) > 0);
-  // The viewer leaves: the pings stop.
+  const withViewer = keepaliveEvals(tabId);
+  await waitFor(() => keepaliveEvals(tabId) > withViewer);
+  // The viewer leaves: the pings keep flowing (no viewer gate).
   ws.close();
   await new Promise((r) => setTimeout(r, 300));
+  const afterLeave = keepaliveEvals(tabId);
+  await waitFor(() => keepaliveEvals(tabId) > afterLeave);
+  // Closing the session stops the pings.
+  const res = await fetch(
+    `${BASE_C}/sessions/${created.session_id}/close`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${SECRET}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+  assert.equal(res.status, 200);
+  await new Promise((r) => setTimeout(r, 600));
   const afterClose = keepaliveEvals(tabId);
   await new Promise((r) => setTimeout(r, 600));
   assert.equal(keepaliveEvals(tabId), afterClose);

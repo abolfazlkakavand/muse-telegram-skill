@@ -3886,10 +3886,17 @@ def _native_openmebrowser(m):
              reply_markup=markup)
         log_event("openmebrowser_sent", session_id=nb.get("session_id"))
         return
+    if kind == "notte" and active.get("notte_mode") == "live":
+        # The relay session IS the Notte session (same session_id/token);
+        # only the label changes — the server flow below would name it
+        # «مرورگر سرور», which is the wrong browser.
+        _native_openmebrowser_server(cid, st, label="مرورگر Notte",
+                                     emoji="☁️")
+        return
     _native_openmebrowser_server(cid, st)
 
 
-def _native_openmebrowser_server(cid, st):
+def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="🌐"):
     """The relay WebApp button for the open live session (own server or
     Notte-live): the button carries a fresh token — a stale one (tokens
     live 2h) is refreshed first. The session runs on its own relay
@@ -3899,13 +3906,13 @@ def _native_openmebrowser_server(cid, st):
     try:
         relay_cfg = _resolve_relay(st, relay_name)
     except CliError:
-        _say(cid, "مرورگر روی سرور وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
+        _say(cid, f"{label} وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
         return
     relay_url = relay_cfg["relay_url"]
     sid = sb.get("session_id")
     token = sb.get("token")
     if not sid or not token:
-        _say(cid, "مرورگر روی سرور خودت باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
+        _say(cid, f"{label} باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
         return
     token_at = sb.get("token_at") or sb.get("opened_at")
     if not _is_num(token_at) or time.time() - float(token_at) > TOKEN_FRESH_SECONDS:
@@ -3930,16 +3937,16 @@ def _native_openmebrowser_server(cid, st):
             save_state(st)
     app_url = f"{relay_url.rstrip('/')}/app/?s={sid}&t={token}"
     try:
-        markup = _buttons([f"🌐 مرورگر روی سرور خودت|web_app:{app_url}"])
+        markup = _buttons([f"{emoji} {label}|web_app:{app_url}"])
     except CliError:
         # A WebApp button needs an https URL; a loopback relay over plain
         # http (local testing) cannot have one. The link still opens the
         # same browser view in the phone's browser — and this never kills
         # the watchman.
-        _say(cid, "مرورگر روی سرور خودت بازه — برای ورود مستقیم این لینک رو بزن:\n" + app_url)
+        _say(cid, f"{label} بازه — برای ورود مستقیم این لینک رو بزن:\n" + app_url)
         log_event("openmebrowser_sent", session_id=sid)
         return
-    _say(cid, "مرورگر روی سرور خودت بازه — برای ورود مستقیم بزن روش 👇", reply_markup=markup)
+    _say(cid, f"{label} بازه — برای ورود مستقیم بزن روش 👇", reply_markup=markup)
     log_event("openmebrowser_sent", session_id=sid)
 
 
@@ -3973,15 +3980,17 @@ def _native_closemebrowser(m):
                   session_id=nb.get("session_id"))
         _say(cid, "مرورگر Notte بسته شد ✅ جلسهٔ Notte خودش بعد چند دقیقه بی‌کاری بسته می‌شه؛ اگه می‌خوای همین الان متوقف بشه به میوز بگو.")
         return
+    notte_live = kind == "notte" and active.get("notte_mode") == "live"
+    label = "مرورگر Notte" if notte_live else "مرورگر سرور"
     sb = st.get("server_browser") or _blank_server_browser()
     try:
         _resolve_relay(st, sb.get("relay_name"))
     except CliError:
-        _say(cid, "مرورگر روی سرور وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
+        _say(cid, f"{label} وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
         return
     sid = sb.get("session_id")
     if not sid:
-        _say(cid, "مرورگر روی سرور خودت باز نیست — چیزی برای بستن نیست.")
+        _say(cid, f"{label} باز نیست — چیزی برای بستن نیست.")
         return
     try:
         _relay_request(st, "POST", f"/sessions/{sid}/close",
@@ -3994,7 +4003,13 @@ def _native_closemebrowser(m):
         log_event("closemebrowser_already_closed", session_id=sid)
     _clear_server_browser_session()
     log_event("closemebrowser_closed", session_id=sid)
-    _say(cid, "مرورگر روی سرور خودت بسته شد ✅")
+    if notte_live:
+        # The relay session is closed, but the Notte session itself is
+        # not stopped here (the native handler cannot run the helper) —
+        # say so honestly, like the screenshots-mode close does.
+        _say(cid, "مرورگر Notte بسته شد ✅ جلسهٔ Notte خودش بعد چند دقیقه بی‌کاری بسته می‌شه؛ اگه می‌خوای همین الان متوقف بشه به میوز بگو.")
+        return
+    _say(cid, "مرورگر سرور بسته شد ✅")
 
 
 def _effects(fresh, natives, dropped, paired, ack_mode):
