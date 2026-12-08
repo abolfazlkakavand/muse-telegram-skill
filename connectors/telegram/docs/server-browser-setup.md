@@ -179,7 +179,7 @@ In the Muse chat (private, never in a group):
    (the command never prints it back).
 3. `server-browser call --method GET --path /health` — check: `{"ok":true,"chrome":true,...}`
 
-Then say «مرورگر روی سرور خودت رو باز کن» to the bot and test it live.
+Then say «مرورگر سرور رو باز کن» to the bot and test it live.
 
 **More than one server:** you can add as many relays as you want.
 Each relay is its own server with its own secret — install the relay on
@@ -210,7 +210,7 @@ look — never paste the relay secret in chat.
 
 ## 9. Live test (do all four)
 
-1. **Muse drives it:** «مرورگر روی سرور خودت رو باز کن و فلان سایت رو سرچ کن» —
+1. **Muse drives it:** «مرورگر سرور رو باز کن و فلان سایت رو سرچ کن» —
    the page changes in the WebApp without you touching it.
 2. **Takeover:** tap/type in the WebApp — control flips to you and
    Muse's commands pause (it tells you so); tap «برگردان به میوز» and

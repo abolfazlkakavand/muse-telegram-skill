@@ -2,7 +2,7 @@
 migration of the legacy single relay), the active browser that
 /openmebrowser and /closemebrowser route by, the Notte browser (country
 resolver, screenshots session, viewer button), and the rename of
-«مرورگر زنده» to «مرورگر روی سرور خودت»."""
+«مرورگر زنده» to «مرورگر سرور»."""
 import io
 import json
 import os
@@ -476,6 +476,97 @@ class TestNativeRouting(W):
         self.assertTrue(any("چیزی برای بستن نیست" in t
                             for t in self._sent_texts()))
 
+    def _sent_button_text(self):
+        for sent in self.fake.sent:
+            markup = sent.get("reply_markup") or {}
+            for row in markup.get("inline_keyboard") or []:
+                for btn in row:
+                    if "web_app" in btn:
+                        return btn.get("text")
+        return None
+
+    def test_server_open_sends_the_server_button(self):
+        self._configure_relay()
+        self._open_relay_session()
+        self.run_cli("active-browser", "set", "--kind", "server")
+        code, res = self._tap("/openmebrowser")
+        self.assertEqual(code, 0)
+        self.assertEqual(self._sent_button_text(), "🌐 مرورگر سرور")
+        self.assertEqual(
+            self._sent_button_url(),
+            f"https://127.0.0.1:{self.port}/app/?s=s-1&t=tok")
+        self.assertTrue(any("مرورگر سرور بازه" in t
+                            for t in self._sent_texts()))
+
+    def test_server_close_says_the_server_browser_is_closed(self):
+        self._configure_relay(scheme="http")
+        self._open_relay_session()
+        self.run_cli("active-browser", "set", "--kind", "server")
+        code, res = self._tap("/closemebrowser")
+        self.assertEqual(code, 0)
+        self.assertIsNone(tg.load_state()["server_browser"]["session_id"])
+        self.assertTrue(any("مرورگر سرور بسته شد ✅" in t
+                            for t in self._sent_texts()))
+
+    def test_notte_live_open_sends_the_notte_button_not_the_server_one(self):
+        # Row 37: the relay session IS the Notte session — same
+        # session_id/token — but the button must name Notte, not the
+        # own-server browser.
+        self._configure_relay()
+        self._open_relay_session()
+        self.run_cli("notte-browser", "set", "--session-id", "n-1",
+                     "--country", "us",
+                     "--viewer-url", "https://viewer.example.com/s/abc",
+                     "--chat-id", "111")
+        self.run_cli("active-browser", "set", "--kind", "notte",
+                     "--notte-mode", "live")
+        code, res = self._tap("/openmebrowser")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")
+        self.assertEqual(self._sent_button_text(), "☁️ مرورگر Notte")
+        self.assertEqual(
+            self._sent_button_url(),
+            f"https://127.0.0.1:{self.port}/app/?s=s-1&t=tok")
+        self.assertTrue(any("مرورگر Notte بازه" in t
+                            for t in self._sent_texts()))
+        self.assertFalse(any("مرورگر سرور" in t
+                             for t in self._sent_texts()))
+
+    def test_notte_live_open_without_a_session_says_notte_is_not_open(self):
+        self._configure_relay()
+        self.run_cli("active-browser", "set", "--kind", "notte",
+                     "--notte-mode", "live")
+        code, res = self._tap("/openmebrowser")
+        self.assertEqual(code, 0)
+        self.assertIsNone(self._sent_button_url())
+        self.assertTrue(any("مرورگر Notte باز نیست" in t
+                            for t in self._sent_texts()))
+
+    def test_notte_live_close_names_notte_and_points_to_muse(self):
+        # Row 37 (close): the relay session is closed exactly like a
+        # server session — only the message changes, naming Notte and
+        # saying honestly that the Notte session itself is not stopped
+        # here (row 2 stays out of scope).
+        self._configure_relay(scheme="http")
+        self._open_relay_session()
+        self.run_cli("notte-browser", "set", "--session-id", "n-1",
+                     "--country", "us",
+                     "--viewer-url", "https://viewer.example.com/s/abc",
+                     "--chat-id", "111")
+        self.run_cli("active-browser", "set", "--kind", "notte",
+                     "--notte-mode", "live")
+        code, res = self._tap("/closemebrowser")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "idle")
+        self.assertIsNone(tg.load_state()["server_browser"]["session_id"])
+        self.assertTrue(any("مرورگر Notte بسته شد" in t
+                            for t in self._sent_texts()))
+        self.assertTrue(any("به میوز بگو" in t
+                            for t in self._sent_texts()))
+        self.assertFalse(any("مرورگر سرور بسته شد" in t
+                             for t in self._sent_texts()))
+
+
     def test_server_kind_uses_the_sessions_relay(self):
         # Two relays: the session lives on the second one, so the button
         # must carry the second relay's URL, not the default's.
@@ -506,20 +597,46 @@ class TestNativeRouting(W):
             second.server_close()
 
 
+class TestNotteLiveDurations(W):
+    """Row 38: the Notte-live durations in the skill and the guide must
+    be the ones Notte actually accepts (15/15, verified live) — never
+    the 120/30 the old text asked for."""
+
+    def test_skill_uses_the_verified_live_durations(self):
+        skill = read("connectors", "telegram", "SKILL.md")
+        self.assertIn("--max-duration 15 --idle-timeout 15", skill)
+        self.assertNotIn("--max-duration 120", skill)
+        self.assertNotIn("--idle-timeout 30", skill)
+        self.assertIn("جلسه فقط ۱۵ دقیقه‌ست", skill)
+
+    def test_notte_guide_uses_the_verified_live_durations(self):
+        guide = read("connectors", "telegram", "docs",
+                     "notte-browser-setup.md")
+        self.assertIn("--max-duration 15", guide)
+        self.assertIn("--idle-timeout 15", guide)
+        self.assertNotIn("120 minutes", guide)
+        self.assertNotIn("30-minute idle timeout", guide)
+
+
 class TestRename(W):
     def test_old_live_browser_name_is_gone_from_user_facing_text(self):
         skill = read("connectors", "telegram", "SKILL.md")
         self.assertNotIn("مرورگر زنده", skill)
-        self.assertIn("مرورگر روی سرور خودت", skill)
+        self.assertIn("مرورگر سرور", skill)
+        # The old name survives only as the recognised alias in the
+        # live-mode "When" line — never as a button or label.
+        self.assertNotIn("🌐 مرورگر روی سرور خودت", skill)
         code = read("connectors", "telegram", "bin", "telegram.py")
         self.assertNotIn("مرورگر زنده", code)
+        self.assertNotIn("مرورگر روی سرور خودت", code)
         guide = read("connectors", "telegram", "docs",
                      "server-browser-setup.md")
         self.assertNotIn("مرورگر زنده", guide)
+        self.assertNotIn("مرورگر روی سرور خودت", guide)
 
     def test_browser_picker_has_three_buttons_for_configured_providers(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("📸 مرورگر میوز", "🌐 مرورگر روی سرور خودت",
+        for needle in ("📸 مرورگر میوز", "🌐 مرورگر سرور",
                        "☁️ مرورگر Notte", "brwmode:shot", "brwmode:live",
                        "brwmode:notte", "brwmode:relay:",
                        "کشور مورد نظر برای مرورگر را انتخاب کنید",

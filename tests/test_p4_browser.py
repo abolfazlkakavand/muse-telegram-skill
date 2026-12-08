@@ -206,7 +206,7 @@ class TestBrowserDocs(unittest.TestCase):
                 "do NOT ask for a password and do NOT accept one typed in chat",
                 "Copy the latest shot to `~/workspace/browser-shots/`",
                 "۱. مرورگر میوز (پیش‌فرض) رایگان",
-                "۲. مرورگر روی سرور خودت (اگه سرور داری) نیاز به سرور"):
+                "۲. مرورگر سرور (اگه سرور داری) نیاز به سرور"):
             self.assertIn(needle, self.skill, needle)
 
 
