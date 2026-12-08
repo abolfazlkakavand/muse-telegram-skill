@@ -1,4 +1,11 @@
 """Phase 4 /alarms: separate /alarms command and one-row button pairs."""
+import os
+import re
+import unittest
+from datetime import datetime
+from unittest import mock
+from zoneinfo import ZoneInfo
+
 from test_telegram import tg, msg
 from test_watch import W
 
@@ -135,6 +142,65 @@ class TestAlarmsFlow(W):
         self.assertEqual((code2, res2["event"], res2["count"]), (0, "messages", 1))
         self.assertEqual(res2["messages"][0]["callback"]["data"],
                          "alarm_del:gemini")
+
+
+class TestWakeDeliversToTelegram(W):
+    """Skill-created wake reminders must reach Telegram, not only the main chat.
+
+    The watchman appends the exact Telegram-send step to the wake event's
+    instruction (the code-constructed `next`), so the agent cannot forget it;
+    SKILL.md step 3 states the same rule. The two self-scheduled wakes keep
+    their own delivery rules (steps 4/5) and get no appended step.
+    """
+
+    def _add_daily_wake(self, text, base):
+        with mock.patch.object(tg.time, "time", return_value=base):
+            code, _, _ = self.run_cli(
+                "schedule", "add", "--daily", "10:05", "--wake", text, "--confirm")
+        self.assertEqual(code, 0)
+
+    def test_wake_instruction_includes_telegram_send_step(self):
+        self.pair()
+        self.run_cli("config", "set", "timezone", "UTC")
+        base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        self._add_daily_wake("Remind me to call mom", base)
+        with mock.patch.object(tg.time, "time", return_value=base + 310):
+            code, res, _ = self.watch(1)
+        self.assertEqual((code, res["event"]), (0, "scheduled"))
+        self.assertEqual(res["text"], "Remind me to call mom")
+        self.assertEqual(res["chat_id"], 111)
+        # The code-appended send step names the exact chat and command.
+        self.assertIn("send --chat-id 111", res["next"])
+        self.assertIn('--text "<reminder>"', res["next"])
+        self.assertIn("--confirm", res["next"])
+
+    def test_self_wakes_get_no_telegram_send_step(self):
+        self.pair()
+        self.run_cli("config", "set", "timezone", "UTC")
+        base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        self._add_daily_wake("check weekly usage reset", base)
+        self._add_daily_wake("group task run -100 0", base)
+        with mock.patch.object(tg.time, "time", return_value=base + 310):
+            _, res1, _ = self.watch(1)
+            _, res2, _ = self.watch(1)
+        for res in (res1, res2):
+            self.assertEqual(res["event"], "scheduled")
+            self.assertNotIn("send --chat-id", res["next"])
+        self.assertEqual({res1["text"], res2["text"]},
+                         {"check weekly usage reset", "group task run -100 0"})
+
+
+class TestWakeTelegramRuleDocs(unittest.TestCase):
+    def test_skill_states_wake_reminders_must_reach_telegram(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, "..", "connectors", "telegram", "SKILL.md")
+        with open(path, encoding="utf-8") as fh:
+            skill = fh.read()
+        rule = re.search(r"(?m)^3\. Carry out the scheduled task.*$", skill).group(0)
+        self.assertIn("send --chat-id", rule)
+        self.assertIn("must reach Telegram", rule)
+        # The /alarms section is honest about Muse-app crons.
+        self.assertIn("the skill cannot rewrite crons it did not create", skill)
 
 
 if __name__ == "__main__":
