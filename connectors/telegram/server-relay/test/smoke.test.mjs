@@ -57,7 +57,10 @@ test("health reports ok and chrome unavailable without Chrome", async () => {
   const body = await res.json();
   assert.equal(body.ok, true);
   assert.equal(body.chrome, false);
-  assert.equal(body.sessions, 0);
+  // Row 18: /health is unauthenticated, so it reports no session
+  // count — only liveness.
+  assert.equal(body.sessions, undefined);
+  assert.equal(typeof body.uptime_seconds, "number");
 });
 
 test("API without auth is rejected", async () => {
@@ -82,7 +85,11 @@ test("session creation fails cleanly when Chrome is unavailable", async () => {
       Authorization: `Bearer ${SECRET}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ url: "https://example.com" }),
+    // A literal public IP: it passes the SSRF guard with no DNS
+    // involved (this relay has no fake DNS — the sandbox DNS maps
+    // every hostname to the blocked 198.18/15 range), so the
+    // request reaches the Chrome check and fails there.
+    body: JSON.stringify({ url: "http://93.184.216.34/" }),
   });
   assert.equal(res.status, 503);
   const body = await res.json();
@@ -112,6 +119,10 @@ test("security headers are present on API and WebApp responses", async () => {
     const csp = res.headers.get("content-security-policy") || "";
     assert.match(csp, /frame-ancestors 'none'/);
     assert.match(csp, /script-src 'self' https:\/\/telegram\.org/);
+    // Row 29: the WebApp only connects back to its own origin — no
+    // external wss:/https: in connect-src.
+    assert.match(csp, /connect-src 'self';/);
+    assert.doesNotMatch(csp, /connect-src 'self' wss:/);
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
     assert.equal(res.headers.get("x-frame-options"), "DENY");
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");

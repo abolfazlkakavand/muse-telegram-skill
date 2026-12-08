@@ -17,6 +17,7 @@ function titleFor(url) {
 
 export async function startFakeChrome(opts = {}) {
   const targets = new Map();
+  const browserSockets = new Set(); // browser-level CDP sockets
   const calls = []; // {target, method, params, sessionId} in arrival order
   const navigations = []; // URLs passed to Page.navigate, in order
   const touchEvents = []; // Input.dispatchTouchEvent params, in order
@@ -371,8 +372,10 @@ export async function startFakeChrome(opts = {}) {
     if (url.pathname === "/devtools/browser") {
       // Browser-level CDP (remote/Notte mode): one socket per browser.
       wss.handleUpgrade(req, socket, head, (ws) => {
+        browserSockets.add(ws);
         ws.on("message", (raw) => handleBrowserMessage(ws, raw));
         ws.on("close", () => {
+          browserSockets.delete(ws);
           // A dropped browser socket detaches its sessions.
           for (const [sid, tid] of [...sessionTargets.entries()]) {
             const t = targets.get(tid);
@@ -424,6 +427,19 @@ export async function startFakeChrome(opts = {}) {
     emitFrame,
     emitFrameToAll,
     emitNavigation,
+    // Row 3: simulate the browser going away mid-session. terminate()
+    // is abrupt (like a killed Chrome), not a graceful close.
+    dropBrowserSockets() {
+      for (const ws of [...browserSockets]) {
+        try { ws.terminate(); } catch { /* ignore */ }
+      }
+    },
+    dropTargetSocket(targetId) {
+      const target = targets.get(targetId);
+      if (target && target.ws) {
+        try { target.ws.terminate(); } catch { /* ignore */ }
+      }
+    },
     async close() {
       for (const target of targets.values()) {
         try { target.ws && target.ws.close(); } catch { /* ignore */ }

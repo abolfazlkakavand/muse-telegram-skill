@@ -1,10 +1,20 @@
 // SSRF guard: the browser runs on the owner's server, so it must never
 // be sent to the server's own network — loopback, private (RFC1918),
 // link-local (including the cloud metadata address 169.254.169.254),
-// or the relay's own host. A public URL is checked before navigation
-// (with DNS resolution, so a hostname pointing at a private address
-// is caught too), and the final URL is checked again after navigation
-// in case a public page redirected into the private range.
+// CGNAT (100.64/10, which carries the Alibaba metadata address
+// 100.100.100.200), benchmarking (198.18/15), multicast (224/4),
+// reserved (240/4, including the 255.255.255.255 broadcast address),
+// IANA special (192.0.0/24), or the relay's own host. A public URL is
+// checked before navigation (with DNS resolution, so a hostname
+// pointing at a private address is caught too), and the final URL is
+// checked again after navigation in case a public page redirected
+// into the private range.
+//
+// DNS resolution goes through a Resolver (pure DNS) rather than
+// dns.lookup (system getaddrinfo): the guard and the connection must
+// be able to share one answer — see pinnedLookupFor (row 9) — and
+// tests can point the resolver at a fake DNS server. Default: the
+// system DNS servers; SSRF_DNS_SERVERS=host:port,... overrides them.
 //
 // Pure functions plus one async check, kept in their own module so they
 // can be unit-tested without starting the relay.
@@ -13,12 +23,18 @@ import dns from "node:dns/promises";
 import net from "node:net";
 
 const BLOCKED_V4 = [
-  [[0, 0, 0, 0], 8],      // 0.0.0.0/8 "this network"
-  [[10, 0, 0, 0], 8],     // 10/8
-  [[127, 0, 0, 0], 8],    // 127/8 loopback
-  [[169, 254, 0, 0], 16], // 169.254/16 link-local (incl. metadata)
-  [[172, 16, 0, 0], 12],  // 172.16/12
-  [[192, 168, 0, 0], 16], // 192.168/16
+  [[0, 0, 0, 0], 8],       // 0.0.0.0/8 "this network"
+  [[10, 0, 0, 0], 8],      // 10/8
+  [[100, 64, 0, 0], 10],   // 100.64/10 CGNAT (incl. Alibaba 100.100.100.200)
+  [[127, 0, 0, 0], 8],     // 127/8 loopback
+  [[169, 254, 0, 0], 16],  // 169.254/16 link-local (incl. metadata)
+  [[172, 16, 0, 0], 12],   // 172.16/12
+  [[192, 0, 0, 0], 24],    // 192.0.0/24 IANA special-purpose
+  [[192, 168, 0, 0], 16],  // 192.168/16
+  [[198, 18, 0, 0], 15],   // 198.18/15 benchmarking
+  [[224, 0, 0, 0], 4],     // 224/4 multicast
+  [[240, 0, 0, 0], 4],     // 240/4 reserved (incl. 255.255.255.255)
+  [[255, 255, 255, 255], 32], // 255.255.255.255 broadcast (explicit)
 ];
 
 function v4Blocked(octets) {
@@ -37,28 +53,133 @@ function v4Blocked(octets) {
   return false;
 }
 
+// Parse an IPv6 literal into eight 16-bit groups, or null if it is
+// not a valid literal. Handles "::" compression and a dotted-quad
+// tail (::ffff:127.0.0.1). String-prefix checks cannot see the
+// loopback in its full form (0:0:0:0:0:0:0:1), so the guard works on
+// groups, not on the raw string.
+function parseIpv6(ip) {
+  let s = String(ip).toLowerCase();
+  const quad = s.match(/:((?:\d{1,3}\.){3}\d{1,3})$/);
+  if (quad) {
+    const octets = quad[1].split(".").map(Number);
+    if (octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) return null;
+    s = s.slice(0, quad.index) + ":"
+      + ((octets[0] << 8) | octets[1]).toString(16) + ":"
+      + ((octets[2] << 8) | octets[3]).toString(16);
+  }
+  const parts = s.split("::");
+  if (parts.length > 2) return null;
+  const head = parts[0] ? parts[0].split(":") : [];
+  const tail = parts.length === 2 ? (parts[1] ? parts[1].split(":") : []) : [];
+  if (parts.length === 1 && head.length !== 8) return null;
+  // "::" must compress at least one group of zeros.
+  if (parts.length === 2 && head.length + tail.length > 7) return null;
+  const groups = [];
+  for (const g of head) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    groups.push(parseInt(g, 16));
+  }
+  for (let i = 0; i < 8 - head.length - tail.length; i++) groups.push(0);
+  for (const g of tail) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    groups.push(parseInt(g, 16));
+  }
+  if (groups.length !== 8) return null;
+  return groups;
+}
+
+function v6Blocked(groups) {
+  if (groups.every((g) => g === 0)) return true; // :: unspecified
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true; // ::1 loopback
+  if (groups[0] >= 0xfe80 && groups[0] <= 0xfebf) return true; // fe80::/10 link-local
+  if (groups[0] >= 0xfc00 && groups[0] <= 0xfdff) return true; // fc00::/7 unique-local
+  // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d):
+  // judge the embedded IPv4 address.
+  if (groups.slice(0, 5).every((g) => g === 0)
+      && (groups[5] === 0xffff || groups[5] === 0)) {
+    return v4Blocked([(groups[6] >> 8) & 0xff, groups[6] & 0xff,
+      (groups[7] >> 8) & 0xff, groups[7] & 0xff]);
+  }
+  return false;
+}
+
 export function isBlockedIp(ip) {
   const version = net.isIP(ip);
   if (version === 4) {
     return v4Blocked(ip.split(".").map(Number));
   }
   if (version === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === "::1" || lower === "::") return true;
-    if (lower.startsWith("fe8") || lower.startsWith("fe9")
-        || lower.startsWith("fea") || lower.startsWith("feb")) return true; // fe80::/10
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // fc00::/7
-    if (lower.startsWith("::ffff:")) {
-      // IPv4-mapped IPv6: judge the embedded IPv4 address.
-      return isBlockedIp(lower.slice("::ffff:".length));
-    }
+    const groups = parseIpv6(ip);
+    // A literal net.isIP accepts but this parser cannot read is
+    // treated as blocked: fail closed, never fail open.
+    if (!groups) return true;
+    return v6Blocked(groups);
   }
   return false;
 }
 
+// Resolve a hostname to all of its addresses (v4 + v6). A name with
+// no record of either family resolves to [] (the caller turns that
+// into "cannot resolve host"); any other DNS error propagates.
+// dnsServers (["127.0.0.1:5353"]) overrides the system servers for
+// one call; otherwise SSRF_DNS_SERVERS (comma-separated) applies.
+export async function resolveHost(host, { dnsServers } = {}) {
+  const resolver = new dns.Resolver();
+  const servers = dnsServers
+    || (process.env.SSRF_DNS_SERVERS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (servers.length > 0) resolver.setServers(servers);
+  const settle = async (promise) => {
+    try {
+      return await promise;
+    } catch (err) {
+      if (err && (err.code === "ENODATA" || err.code === "ENOTFOUND")) return [];
+      throw err;
+    }
+  };
+  const [v4, v6] = await Promise.all([
+    settle(resolver.resolve4(host)),
+    settle(resolver.resolve6(host)),
+  ]);
+  return [
+    ...v4.map((address) => ({ address, family: 4 })),
+    ...v6.map((address) => ({ address, family: 6 })),
+  ];
+}
+
+// A dns.lookup-compatible function that answers with the addresses
+// the guard already checked, for one hostname — so the connection
+// that follows the check cannot be re-routed by a second DNS
+// resolution (TOCTOU, row 9). Any other hostname falls through to
+// the system resolver. The caller passes the addresses
+// assertSafeCdpUrl / assertSafeNavigationUrl accepted.
+export function pinnedLookupFor(host, addresses) {
+  const wanted = String(host).toLowerCase();
+  const pinned = addresses.map((a) => String(a));
+  return (hostname, options, callback) => {
+    if (typeof options === "function") { callback = options; options = {}; }
+    if (String(hostname).toLowerCase() !== wanted) {
+      return dns.lookup(hostname, options, callback);
+    }
+    const family = (options && options.family) || 0;
+    const matching = pinned.filter((a) => family === 0 || net.isIP(a) === family);
+    if (matching.length === 0) {
+      const err = new Error(`pinned lookup: no address for family ${family}`);
+      err.code = "ENOTFOUND";
+      return callback(err);
+    }
+    if (options && options.all) {
+      return callback(null, matching.map((address) => ({
+        address, family: net.isIP(address),
+      })));
+    }
+    return callback(null, matching[0], net.isIP(matching[0]));
+  };
+}
+
 // Throws when the URL must not be opened in the browser. blockedHosts
 // are hostnames to refuse (e.g. the relay's own public host).
-export async function assertSafeNavigationUrl(urlString, { blockedHosts = [] } = {}) {
+export async function assertSafeNavigationUrl(urlString, { blockedHosts = [], dnsServers } = {}) {
   if (typeof urlString !== "string" || urlString.length === 0
       || urlString.length > 2048) {
     throw new Error("bad url");
@@ -72,7 +193,12 @@ export async function assertSafeNavigationUrl(urlString, { blockedHosts = [] } =
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     throw new Error("only http(s) allowed");
   }
-  const host = u.hostname.toLowerCase();
+  // WHATWG URLs keep the brackets on an IPv6 literal hostname
+  // ("[::1]"); strip them before the IP check, or a loopback
+  // literal slips past as an unresolvable name.
+  const rawHost = u.hostname.toLowerCase();
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]")
+    ? rawHost.slice(1, -1) : rawHost;
   if (host === "localhost" || host.endsWith(".localhost")) {
     throw new Error("blocked host");
   }
@@ -85,7 +211,7 @@ export async function assertSafeNavigationUrl(urlString, { blockedHosts = [] } =
   }
   let addrs;
   try {
-    addrs = await dns.lookup(host, { all: true });
+    addrs = await resolveHost(host, { dnsServers });
   } catch {
     throw new Error("cannot resolve host");
   }

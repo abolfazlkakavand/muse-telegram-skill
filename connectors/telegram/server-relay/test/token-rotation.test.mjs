@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { startFakeChrome } from "./fake-chrome.mjs";
+import { startFakeDns, PUBLIC_TEST_DNS } from "./fake-dns.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RELAY_DIR = path.join(__dirname, "..");
@@ -21,6 +22,7 @@ const PORT_B = 18732; // expiry tests: 600ms TTL, 200ms heartbeat
 const SECRET = "test-secret-1234567890";
 
 let fake = null;
+let dns = null;
 let relayA = null;
 let relayB = null;
 
@@ -87,6 +89,13 @@ function connectViewer(base, sessionId, token) {
 }
 
 before(async () => {
+  // The sandbox DNS maps every public hostname to 198.18/15 (its
+  // egress NAT range), which the SSRF guard now correctly blocks
+  // (row 13) — so the relays resolve through the fake DNS, which
+  // answers example.com / google.com with public addresses. The
+  // spawned relays inherit it through process.env (see fake-dns.mjs).
+  dns = await startFakeDns(PUBLIC_TEST_DNS);
+  process.env.SSRF_DNS_SERVERS = dns.address;
   fake = await startFakeChrome();
   relayA = spawnRelay(PORT_A, {});
   relayB = spawnRelay(PORT_B, {
@@ -100,6 +109,8 @@ before(async () => {
 after(async () => {
   if (relayA) relayA.kill("SIGTERM");
   if (relayB) relayB.kill("SIGTERM");
+  if (dns) await dns.close();
+  delete process.env.SSRF_DNS_SERVERS;
   if (fake) await fake.close();
 });
 

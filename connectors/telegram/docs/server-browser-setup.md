@@ -255,6 +255,12 @@ the WebApp. This step adds a second check: the relay also verifies
 Telegram's own signature (`initData`), so even if a session link ever
 leaks, only your Telegram account can open the socket.
 
+A session token is valid for 2 hours from creation. Even a WebApp
+you are actively using is cut at 2 hours (the socket closes with
+4401 "token expired") — open a fresh browser from the bot for a new
+link. This is deliberate: the token lifetime is a security property,
+so activity does not extend it.
+
 Telegram's official Mini App algorithm signs `initData` with the key
 `HMAC-SHA256(key = "WebAppData", msg = bot token)`. The relay must
 NEVER hold the bot token itself — only that HMAC value (as hex),
@@ -321,5 +327,9 @@ sudo journalctl -u muse-browser-relay -n 50  # recent logs
   restart muse-browser-relay`.
 - The Chrome profile (logins) lives in `chrome-profile/` next to
   `server.js`; it survives relay restarts.
-- A relay restart loses open sessions (in-memory); Chrome keeps
-  running and the relay re-attaches to it.
+- A relay restart loses open sessions (in-memory) and stops Chrome
+  with them: Chrome is a child of the relay process, so stopping the
+  service stops Chrome too, and the relay closes Chrome when it
+  shuts down. Open a fresh browser from the bot afterwards. (If a
+  Chrome somehow outlives the relay, the relay re-attaches to the
+  one already listening on the DevTools port when it starts.)

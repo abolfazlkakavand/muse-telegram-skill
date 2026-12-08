@@ -1,9 +1,22 @@
 // Unit tests for lib/ssrf.js: blocked ranges and navigation checks.
 // IP-literal and localhost cases need no network; the one public-host
 // case resolves example.com (a stable public name).
-import { test } from "node:test";
+import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { isBlockedIp, assertSafeNavigationUrl } from "../lib/ssrf.js";
+import { startFakeDns, PUBLIC_TEST_DNS } from "./fake-dns.mjs";
+
+// The sandbox DNS maps every public hostname to 198.18/15 (its
+// egress NAT range), which the guard now correctly blocks, so the
+// public-URL test resolves through the fake DNS instead of the
+// system one. See ./fake-dns.mjs.
+let dns = null;
+before(async () => {
+  dns = await startFakeDns(PUBLIC_TEST_DNS);
+});
+after(async () => {
+  if (dns) await dns.close();
+});
 
 test("isBlockedIp blocks loopback, private, link-local and metadata", () => {
   for (const ip of [
@@ -51,6 +64,83 @@ test("assertSafeNavigationUrl refuses the relay's own host", async () => {
 });
 
 test("assertSafeNavigationUrl allows a public URL", async () => {
-  const u = await assertSafeNavigationUrl("https://example.com/");
+  const u = await assertSafeNavigationUrl("https://example.com/", {
+    dnsServers: [dns.address],
+  });
   assert.equal(u.hostname, "example.com");
+});
+
+// Row 13: the blocklist gaps. Each blocked range is probed at its
+// edges (first/last address in the range, and the address just
+// outside it), plus the concrete metadata addresses.
+test("row 13: CGNAT 100.64/10 blocks the Alibaba metadata address", async () => {
+  await assert.rejects(
+    assertSafeNavigationUrl("http://100.100.100.200/"),
+    /blocked address/);
+  await assert.rejects(
+    assertSafeNavigationUrl("http://100.64.0.1/"), /blocked address/);
+  await assert.rejects(
+    assertSafeNavigationUrl("http://100.127.255.255/"), /blocked address/);
+  // Just outside CGNAT: allowed.
+  assert.equal((await assertSafeNavigationUrl("http://100.63.255.255/")).hostname,
+    "100.63.255.255");
+  assert.equal((await assertSafeNavigationUrl("http://100.128.0.1/")).hostname,
+    "100.128.0.1");
+});
+
+test("row 13: multicast, reserved and broadcast ranges are blocked", async () => {
+  for (const ip of ["224.0.0.1", "239.255.255.255", "240.0.0.1",
+    "249.255.255.255", "255.255.255.255"]) {
+    await assert.rejects(
+      assertSafeNavigationUrl(`http://${ip}/`), /blocked address/);
+  }
+  // Just outside: 223.x and 191.x are public.
+  assert.equal((await assertSafeNavigationUrl("http://223.255.255.255/")).hostname,
+    "223.255.255.255");
+});
+
+test("row 13: benchmarking 198.18/15 and IANA special 192.0.0/24 are blocked", async () => {
+  await assert.rejects(
+    assertSafeNavigationUrl("http://198.18.0.1/"), /blocked address/);
+  await assert.rejects(
+    assertSafeNavigationUrl("http://198.19.255.255/"), /blocked address/);
+  await assert.rejects(
+    assertSafeNavigationUrl("http://192.0.0.1/"), /blocked address/);
+  await assert.rejects(
+    assertSafeNavigationUrl("http://192.0.0.170/"), /blocked address/);
+  // Just outside: 198.17.x and 198.20.x, and 192.0.1.x are public.
+  assert.equal((await assertSafeNavigationUrl("http://198.17.0.1/")).hostname,
+    "198.17.0.1");
+  assert.equal((await assertSafeNavigationUrl("http://198.20.0.1/")).hostname,
+    "198.20.0.1");
+  assert.equal((await assertSafeNavigationUrl("http://192.0.1.1/")).hostname,
+    "192.0.1.1");
+});
+
+test("row 13: IPv6 loopback and unspecified are blocked in every spelling", async () => {
+  for (const ip of ["::1", "0:0:0:0:0:0:0:1",
+    "0000:0000:0000:0000:0000:0000:0000:0001", "::", "0::0"]) {
+    await assert.rejects(
+      assertSafeNavigationUrl(`http://[${ip}]/`), /blocked address/);
+  }
+  // A public IPv6 literal stays allowed.
+  assert.equal(
+    (await assertSafeNavigationUrl("http://[2606:4700:4700::1111]/")).hostname,
+    "[2606:4700:4700::1111]");
+});
+
+test("row 13: bracketed IPv6 forms are judged by the blocklist, not rejected by accident", async () => {
+  // Bracketed mapped loopback: blocked by the blocklist, with the
+  // "blocked address" reason (not "cannot resolve host").
+  await assert.rejects(
+    assertSafeNavigationUrl("http://[::ffff:127.0.0.1]/"), /blocked address/);
+  await assert.rejects(
+    assertSafeNavigationUrl("http://[::ffff:10.0.0.1]/"), /blocked address/);
+  await assert.rejects(
+    assertSafeNavigationUrl("http://[::ffff:100.100.100.200]/"), /blocked address/);
+  // Bracketed mapped public address: allowed (WHATWG normalises
+  // the dotted-quad tail to hex groups in the hostname).
+  assert.equal(
+    (await assertSafeNavigationUrl("http://[::ffff:8.8.8.8]/")).hostname,
+    "[::ffff:808:808]");
 });

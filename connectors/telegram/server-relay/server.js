@@ -73,7 +73,6 @@
 import http from "node:http";
 import https from "node:https";
 import fs from "node:fs";
-import dns from "node:dns/promises";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,7 +81,7 @@ import crypto from "node:crypto";
 import WebSocket, { WebSocketServer } from "ws";
 import { createAuthLimiter, isTokenExpired } from "./lib/auth.js";
 import { verifyInitData } from "./lib/initdata.js";
-import { assertSafeNavigationUrl, isBlockedIp } from "./lib/ssrf.js";
+import { assertSafeNavigationUrl, isBlockedIp, resolveHost, pinnedLookupFor } from "./lib/ssrf.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -322,10 +321,18 @@ async function chromeVersion() {
 
 async function ensureChrome() {
   if (await chromeVersion()) return true;
+  // --no-sandbox is only needed when Chrome runs as root: Chrome
+  // refuses to start as root with the sandbox on. The relay service
+  // runs as a normal user (ubuntu), so the sandbox stays on there
+  // (row 8). CHROME_NO_SANDBOX=1 forces it on, =0 forces it off
+  // (tests) — same test-only pattern as ALLOW_LOCAL_CDP_URL=1.
+  const noSandbox = process.env.CHROME_NO_SANDBOX !== undefined
+    ? process.env.CHROME_NO_SANDBOX === "1"
+    : (typeof process.getuid === "function" && process.getuid() === 0);
   const args = [
     "--headless=new",
     `--remote-debugging-port=${CHROME_PORT}`,
-    "--no-sandbox",
+    ...(noSandbox ? ["--no-sandbox"] : []),
     "--disable-dev-shm-usage",
     `--user-data-dir=${CHROME_PROFILE}`,
     "--window-size=1280,900",
@@ -341,7 +348,19 @@ async function ensureChrome() {
     return false;
   }
   chromeProc.on("error", (err) => { spawnError = err; chromeProc = null; });
-  chromeProc.on("exit", () => { chromeProc = null; });
+  chromeProc.on("exit", () => {
+    chromeProc = null;
+    // Row 3, belt-and-braces: if Chrome died, every local session
+    // is dead too — the per-tab onClose above normally catches this
+    // first, but a socket that never fires its close still leaves a
+    // zombie behind. Closing here covers that case.
+    for (const session of [...sessions.values()]) {
+      if (!session.remote && !session.closed) {
+        log(`local Chrome exited, closing session ${session.id}`);
+        void closeSession(session);
+      }
+    }
+  });
   for (let i = 0; i < 40; i++) {
     if (await chromeVersion()) return true;
     if (spawnError) {
@@ -366,9 +385,16 @@ class Cdp {
   // the sessionId, and incoming messages tagged with it are routed
   // to this child. A child never owns a socket — close() on it is a
   // no-op; the parent's socket is closed by the parent only.
-  constructor(wsUrl, sessionId = null) {
+  // opts.lookup: a dns.lookup-compatible function pinning the
+  // connection to the addresses the SSRF guard already checked
+  // (row 9) — the WebSocket must not re-resolve the hostname.
+  // onClose: called once when the underlying socket closes (row 3);
+  // the session owner sets it to tear the session down.
+  constructor(wsUrl, sessionId = null, opts = {}) {
     this.wsUrl = wsUrl;
     this.sessionId = sessionId;
+    this.lookup = opts.lookup || null;
+    this.onClose = null;
     this.ws = null;
     this.parent = null;
     this.children = new Map(); // sessionId -> child Cdp
@@ -379,7 +405,10 @@ class Cdp {
 
   connect() {
     return new Promise((resolve, reject) => {
-      this.ws = new WebSocket(this.wsUrl, { maxPayload: 16 * 1024 * 1024 });
+      this.ws = new WebSocket(this.wsUrl, {
+        maxPayload: 16 * 1024 * 1024,
+        ...(this.lookup ? { lookup: this.lookup } : {}),
+      });
       const timer = setTimeout(() => reject(new Error("cdp connect timeout")), 10000);
       this.ws.on("open", () => { clearTimeout(timer); resolve(); });
       this.ws.on("error", (err) => { clearTimeout(timer); reject(err); });
@@ -406,6 +435,13 @@ class Cdp {
         };
         fail(this);
         for (const child of this.children.values()) fail(child);
+        // Row 3: the browser (or Chrome) went away — the session
+        // owner tears the session down (notify the viewer, stop the
+        // keepalive, clean up). Called once; the owner clears it
+        // when it closes the socket itself.
+        const cb = this.onClose;
+        this.onClose = null;
+        if (cb) { try { cb(); } catch { /* teardown must not throw */ } }
       });
     });
   }
@@ -498,10 +534,27 @@ async function cdpHttp(method, path, body) {
 // sessions) — so the URL is held to the same bar as a navigation
 // target, plus a scheme rule: it must be wss:// to a public host.
 // A cdp_url pointing at localhost or a private address would connect
+// A resolved address is loopback when it is 127/8 or ::1 (incl. the
+// ::ffff:127.x mapped form). Used only for the ALLOW_LOCAL_CDP_URL
+// test exception in assertSafeCdpUrl below.
+function isLoopbackIp(addr) {
+  if (net.isIP(addr) === 4) return addr.split(".")[0] === "127";
+  if (net.isIP(addr) === 6) {
+    const lower = addr.toLowerCase();
+    return lower === "::1" || lower.startsWith("::ffff:127.");
+  }
+  return false;
+}
+
 // the relay to an internal DevTools endpoint, and plain ws:// would
 // carry the session in the clear. ALLOW_LOCAL_CDP_URL=1 lifts the
 // check for tests only (the fake remote Chrome runs on loopback over
 // plain ws://) — never set it in production.
+//
+// Returns { url, addrs }: the checked endpoint, plus the addresses
+// the check accepted, so the connection can be pinned to them
+// (row 9) — the caller passes them to pinnedLookupFor, and the
+// WebSocket cannot be re-routed by a second DNS resolution.
 async function assertSafeCdpUrl(urlString) {
   if (typeof urlString !== "string" || !urlString
       || urlString.length > 2048) {
@@ -516,26 +569,39 @@ async function assertSafeCdpUrl(urlString) {
   if (u.protocol === "ws:" && !allowLocal) {
     throw new Error("cdp_url must be wss://");
   }
-  const host = u.hostname.toLowerCase();
-  if (allowLocal && isLoopbackAddr(host)) return u;
+  const rawHost = u.hostname.toLowerCase();
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]")
+    ? rawHost.slice(1, -1) : rawHost;
+  if (allowLocal && isLoopbackAddr(host)) return { url: u, addrs: [host] };
   if (host === "localhost" || host.endsWith(".localhost")) {
     throw new Error("blocked host");
   }
   if (net.isIP(host)) {
     if (isBlockedIp(host)) throw new Error("blocked address");
-    return u;
+    return { url: u, addrs: [host] };
   }
   let addrs;
   try {
-    addrs = await dns.lookup(host, { all: true });
+    addrs = await resolveHost(host);
   } catch {
     throw new Error("cannot resolve host");
   }
   if (!addrs || addrs.length === 0) throw new Error("cannot resolve host");
+  // Every resolved address must be safe — except that, with the
+  // test-only local exception, a loopback address is usable (the
+  // fake remote Chrome runs on loopback). A non-loopback blocked
+  // address still rejects the whole URL.
+  const usable = [];
   for (const a of addrs) {
-    if (isBlockedIp(a.address)) throw new Error("blocked address");
+    if (isBlockedIp(a.address)) {
+      if (allowLocal && isLoopbackIp(a.address)) usable.push(a.address);
+      else throw new Error("blocked address");
+    } else {
+      usable.push(a.address);
+    }
   }
-  return u;
+  if (usable.length === 0) throw new Error("blocked address");
+  return { url: u, addrs: usable };
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +689,7 @@ async function createSession(url, opts = {}) {
     title: "",
     remote: null, // local Chrome; a remote session carries { cdpUrl, browserCdp }
     keepaliveTimer: null, // remote sessions only (see startRemoteKeepalive)
+    closed: false, // set by closeSession; guards the onClose teardown (row 3)
     // Adaptive frame rate: drops counted in the current window, and
     // when the last drop and the last rate change happened.
     frameDrops: 0,
@@ -658,8 +725,12 @@ async function createSession(url, opts = {}) {
 async function createRemoteSession(url, cdpUrl) {
   // Validate the remote endpoint before touching anything else: a
   // bad cdp_url fails fast with 400 and never reaches the browser.
+  // The check also returns the addresses it accepted, so the
+  // connection below is pinned to them (row 9) and a second DNS
+  // resolution cannot re-route it.
+  let checked;
   try {
-    await assertSafeCdpUrl(cdpUrl);
+    checked = await assertSafeCdpUrl(cdpUrl);
   } catch (err) {
     err.status = 400;
     throw err;
@@ -690,6 +761,7 @@ async function createRemoteSession(url, cdpUrl) {
     title: "",
     remote: { cdpUrl, browserCdp: null },
     keepaliveTimer: null,
+    closed: false, // set by closeSession; guards the onClose teardown (row 3)
     // Adaptive frame rate (see the local session literal).
     frameDrops: 0,
     frameDropWindowStart: 0,
@@ -698,9 +770,20 @@ async function createRemoteSession(url, cdpUrl) {
   };
   sessions.set(id, session);
   try {
-    const browserCdp = new Cdp(cdpUrl);
+    const browserCdp = new Cdp(cdpUrl, null, {
+      lookup: pinnedLookupFor(checked.url.hostname, checked.addrs),
+    });
     await browserCdp.connect();
     session.remote.browserCdp = browserCdp;
+    // Row 3: if the remote browser's socket drops, the session is
+    // dead — tear it down (notify the viewer, stop the keepalive,
+    // clean up) instead of leaving a zombie the keepalive spins on.
+    browserCdp.onClose = () => {
+      if (!session.closed) {
+        log(`remote browser disconnected, closing session ${id}`);
+        void closeSession(session);
+      }
+    };
     const tab = await addRemoteTab(session, url);
     if (!(await guardFinalUrl(tab))) {
       await closeSession(session);
@@ -762,6 +845,16 @@ async function addTab(session, url) {
   }
   const cdp = new Cdp(target.webSocketDebuggerUrl);
   await cdp.connect();
+  // Row 3: if Chrome dies, this socket drops — tear the session
+  // down instead of leaving a zombie. closeTab clears it before
+  // closing a tab on purpose, so closing one tab never kills the
+  // session.
+  cdp.onClose = () => {
+    if (!session.closed) {
+      log(`local Chrome disconnected, closing session ${session.id}`);
+      void closeSession(session);
+    }
+  };
   return finishTab(session, target.id, cdp, url);
 }
 
@@ -1033,6 +1126,9 @@ async function closeTab(session, tabId) {
   if (session.remote) {
     await closeRemoteTab(session, tab);
   } else {
+    // Disarm the row-3 teardown first: this close is on purpose
+    // (the user closed one tab), so it must not kill the session.
+    tab.cdp.onClose = null;
     try { tab.cdp.close(); } catch { /* ignore */ }
     try { await cdpHttp("GET", `/json/close/${tab.id}`); } catch { /* ignore */ }
   }
@@ -1354,6 +1450,10 @@ async function maybeShowKeyboard(session) {
 }
 
 async function closeSession(session) {
+  // Idempotent: the row-3 onClose teardown and an explicit close can
+  // race each other, and both must end in the same single teardown.
+  if (session.closed) return;
+  session.closed = true;
   // Tell every viewer first, so an open WebApp shows "closed"
   // instead of reconnecting forever to a dead session.
   const note = JSON.stringify({ type: "browser-closed" });
@@ -1434,7 +1534,7 @@ const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; cha
 const CSP = [
   "default-src 'none'",
   "script-src 'self' https://telegram.org",
-  "connect-src 'self' wss: https:",
+  "connect-src 'self'",
   "img-src 'self' data:",
   "style-src 'self' 'unsafe-inline'",
   "font-src 'none'",
@@ -1538,8 +1638,11 @@ async function handleApi(req, res) {
 
   if (req.method === "GET" && url.pathname === "/health") {
     const chrome = !!(await chromeVersion());
+    // Row 18: /health is unauthenticated, so it reports no session
+    // count — only liveness (ok/chrome/uptime). The skill never
+    // calls /health; it uses the authenticated session endpoints.
     sendJson(res, 200, {
-      ok: true, chrome, sessions: sessions.size,
+      ok: true, chrome,
       uptime_seconds: Math.floor(process.uptime()),
     });
     return;
@@ -2294,5 +2397,23 @@ server.listen(RELAY_PORT, RELAY_HOST, () => {
     + (TLS_CERT ? " (direct TLS)" : " (plain http — put nginx with TLS in front)"));
 });
 
-process.on("SIGTERM", () => { server.close(); process.exit(0); });
-process.on("SIGINT", () => { server.close(); process.exit(0); });
+// Row 24: a restart used to drop sessions without telling anyone —
+// the process exited while viewers still showed a live browser.
+// Shut down gracefully instead: stop accepting, close every session
+// (viewers get "browser-closed"), stop Chrome, then exit. The close
+// is raced against a short timeout so a stuck CDP call cannot hang
+// the shutdown; a second signal exits at once.
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`relay shutting down (${signal})`);
+  try { server.close(); } catch { /* ignore */ }
+  const closing = [...sessions.values()].map((s) =>
+    closeSession(s).catch(() => {}));
+  await Promise.race([Promise.all(closing), sleep(2000)]);
+  if (chromeProc) { try { chromeProc.kill("SIGTERM"); } catch { /* ignore */ } }
+  process.exit(0);
+}
+process.on("SIGTERM", () => { void gracefulShutdown("SIGTERM"); });
+process.on("SIGINT", () => { void gracefulShutdown("SIGINT"); });

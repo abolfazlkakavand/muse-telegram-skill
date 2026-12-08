@@ -12,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { startFakeChrome } from "./fake-chrome.mjs";
+import { startFakeDns, PUBLIC_TEST_DNS } from "./fake-dns.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RELAY_DIR = path.join(__dirname, "..");
@@ -28,6 +29,7 @@ const INIT_SECRET_HEX = crypto.createHmac("sha256", "WebAppData")
 const INIT_OWNER_ID = "5894848952";
 
 let fake = null;
+let dns = null;
 let relayA = null;
 let relayB = null;
 let relayC = null;
@@ -134,6 +136,13 @@ function countCalls(method, targetId) {
 }
 
 before(async () => {
+  // The sandbox DNS maps every public hostname to 198.18/15 (its
+  // egress NAT range), which the SSRF guard now correctly blocks
+  // (row 13) — so the relays resolve through the fake DNS, which
+  // answers example.com / google.com with public addresses. The
+  // spawned relays inherit it through process.env (see fake-dns.mjs).
+  dns = await startFakeDns(PUBLIC_TEST_DNS);
+  process.env.SSRF_DNS_SERVERS = dns.address;
   fake = await startFakeChrome();
   relayA = spawnRelay(PORT_A, { SCREENCAST_STALL_MS: "60000" });
   relayB = spawnRelay(PORT_B, { SCREENCAST_STALL_MS: "500" },
@@ -151,6 +160,8 @@ after(async () => {
   if (relayA) relayA.kill("SIGTERM");
   if (relayB) relayB.kill("SIGTERM");
   if (relayC) relayC.kill("SIGTERM");
+  if (dns) await dns.close();
+  delete process.env.SSRF_DNS_SERVERS;
   if (fake) await fake.close();
 });
 
