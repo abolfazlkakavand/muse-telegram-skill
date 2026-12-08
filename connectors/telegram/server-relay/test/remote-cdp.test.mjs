@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { startFakeChrome } from "./fake-chrome.mjs";
+import { startFakeDns, PUBLIC_TEST_DNS } from "./fake-dns.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RELAY_DIR = path.join(__dirname, "..");
@@ -22,6 +23,7 @@ const PORT_D = 18752; // cdp_url validation tests: no local exception
 const SECRET = "test-secret-1234567890";
 
 let fake = null;
+let dns = null;
 let relayC = null;
 let relayD = null;
 
@@ -121,6 +123,13 @@ function keepaliveEvals(targetId) {
 }
 
 before(async () => {
+  // The sandbox DNS maps every public hostname to 198.18/15 (its
+  // egress NAT range), which the SSRF guard now correctly blocks
+  // (row 13) — so the relays resolve through the fake DNS, which
+  // answers example.com / google.com with public addresses. The
+  // spawned relays inherit it through process.env (see fake-dns.mjs).
+  dns = await startFakeDns(PUBLIC_TEST_DNS);
+  process.env.SSRF_DNS_SERVERS = dns.address;
   fake = await startFakeChrome();
   relayC = spawnRelay(PORT_C, {
     ALLOW_LOCAL_CDP_URL: "1",
@@ -134,6 +143,8 @@ before(async () => {
 after(async () => {
   if (relayC) relayC.kill("SIGTERM");
   if (relayD) relayD.kill("SIGTERM");
+  if (dns) await dns.close();
+  delete process.env.SSRF_DNS_SERVERS;
   if (fake) await fake.close();
 });
 
