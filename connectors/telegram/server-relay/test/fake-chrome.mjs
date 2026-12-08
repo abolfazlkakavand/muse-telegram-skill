@@ -25,6 +25,10 @@ export async function startFakeChrome(opts = {}) {
   let failNextNavigate = false;
   let failNavigateCount = 0;
   let activeElementIsTextField = false;
+  // Test-only: delay every target-level CDP reply by this long, to
+  // simulate a slow (remote) Chrome. The relay must pipeline fast
+  // move events instead of serialising them behind each reply.
+  const cdpReplyDelayMs = Number(opts.cdpReplyDelayMs || 0);
   let jsonNewCalls = 0; // PUT /json/new (local tab creation)
   // Browser-level (remote/Notte mode) counters: the Target domain.
   let createTargetCalls = 0;
@@ -198,7 +202,11 @@ export async function startFakeChrome(opts = {}) {
       // Chrome — the relay routes the reply back by it, so a reply
       // without it would never resolve the sender's promise.
       if (msg.sessionId) reply.sessionId = msg.sessionId;
-      sendToTarget(target, reply);
+      if (cdpReplyDelayMs > 0) {
+        setTimeout(() => sendToTarget(target, reply), cdpReplyDelayMs);
+      } else {
+        sendToTarget(target, reply);
+      }
     }
   }
 

@@ -103,6 +103,29 @@ const SCREENCAST_STALL_MS = Number(process.env.SCREENCAST_STALL_MS || 5000);
 // out a hiccup, small enough that the page does not lag the finger
 // on a slow connection.
 const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 131072);
+// Pinch-zoom damping: the phone sends touch points up to 30/sec and
+// only the moving finger is fresh — the other is up to 33ms stale —
+// so the pinch distance Chrome sees jitters and the zoom jumps. The
+// relay clamps how much the two-finger distance may change in ONE
+// touchMove: at most 12% of the current distance (min 8px), so a fast
+// pinch still zooms quickly but a stale-sample wobble cannot yank
+// the zoom in and out. See dampPinch, in the touch handler.
+const PINCH_MAX_STEP_FRAC = 0.12;
+const PINCH_MAX_STEP_MIN_PX = 8;
+// Adaptive frame rate: when a viewer cannot drain the stream, the
+// relay used to only drop whole frames for it — bursts of nothing,
+// then a burst of stale frames. Instead, after enough drops in a
+// short window the screencast itself is halved (everyNthFrame 2), so
+// Chrome generates fewer frames and the frames that do arrive stay
+// evenly spaced; once the viewer drains cleanly for a while it steps
+// back to full rate. The step up is fast, the step down is slow, so
+// it cannot flap. Quality stays 60 and frames stay 720 wide —
+// nothing the owner asked to keep is touched.
+const ADAPT_DROP_THRESHOLD = 8;
+const ADAPT_DROP_WINDOW_MS = 1000;
+const ADAPT_CLEAN_MS = 3000;
+const ADAPT_MIN_CHANGE_MS = 1000;
+const ADAPT_HIGH_SKIP = 2;
 // How long the viewer may do nothing before the frame stream pauses:
 // a live page (video, spinner, test progress) repaints continuously,
 // and every frame is a download to the phone — measured live
@@ -567,6 +590,12 @@ async function createSession(url, opts = {}) {
     title: "",
     remote: null, // local Chrome; a remote session carries { cdpUrl, browserCdp }
     keepaliveTimer: null, // remote sessions only (see startRemoteKeepalive)
+    // Adaptive frame rate: drops counted in the current window, and
+    // when the last drop and the last rate change happened.
+    frameDrops: 0,
+    frameDropWindowStart: 0,
+    lastFrameDropAt: 0,
+    lastRateChangeAt: 0,
   };
   sessions.set(id, session);
   let tab;
@@ -628,6 +657,11 @@ async function createRemoteSession(url, cdpUrl) {
     title: "",
     remote: { cdpUrl, browserCdp: null },
     keepaliveTimer: null,
+    // Adaptive frame rate (see the local session literal).
+    frameDrops: 0,
+    frameDropWindowStart: 0,
+    lastFrameDropAt: 0,
+    lastRateChangeAt: 0,
   };
   sessions.set(id, session);
   try {
@@ -763,6 +797,8 @@ async function finishTab(session, targetId, cdp, url) {
     title: "",
     screencastOn: false,
     screencastRestarted: false,
+    frameSkip: 1, // everyNthFrame in force for this tab (adaptive rate)
+    pinchDist: null, // damped two-finger distance of the last touchMove
     lastFrameAt: 0,
     canGoBack: false,
     canGoForward: false,
@@ -777,6 +813,7 @@ async function finishTab(session, targetId, cdp, url) {
       await cdp.send("Page.screencastFrameAck", { sessionId: params.sessionId });
     } catch { /* frame ack is best-effort */ }
     const frame = JSON.stringify({ type: "frame", data: params.data });
+    let dropped = 0;
     for (const viewer of session.viewers) {
       if (viewer.readyState !== WebSocket.OPEN) continue;
       // A slow viewer (phone on 4G) cannot drain frames as fast as
@@ -784,8 +821,30 @@ async function finishTab(session, targetId, cdp, url) {
       // behind it and the page visibly lags the finger. If this
       // viewer's socket already holds more than a few frames, drop
       // this one — a newer frame follows right behind it.
-      if (viewer.bufferedAmount > FRAME_BACKLOG_BYTES) continue;
+      if (viewer.bufferedAmount > FRAME_BACKLOG_BYTES) { dropped++; continue; }
       viewer.send(frame);
+    }
+    // Adaptive frame rate: dropping alone only throws away frames
+    // Chrome already encoded — the bytes were spent upstream. After
+    // enough drops in a short window, halve the rate Chrome
+    // generates (everyNthFrame 2), so fewer bytes flow at all and
+    // the frames that do arrive stay evenly spaced instead of
+    // bursting. A clean stretch steps it back to full rate.
+    if (dropped > 0) {
+      const now = Date.now();
+      if (now - (session.frameDropWindowStart || 0) > ADAPT_DROP_WINDOW_MS) {
+        session.frameDrops = 0;
+        session.frameDropWindowStart = now;
+      }
+      session.frameDrops += dropped;
+      session.lastFrameDropAt = now;
+      if (session.frameDrops >= ADAPT_DROP_THRESHOLD) {
+        session.frameDrops = 0;
+        void setFrameSkip(session, tab, ADAPT_HIGH_SKIP);
+      }
+    } else if ((tab.frameSkip || 1) > 1 && session.lastFrameDropAt
+        && Date.now() - session.lastFrameDropAt > ADAPT_CLEAN_MS) {
+      void setFrameSkip(session, tab, 1);
     }
   });
   // A link tapped on the page navigates Chrome directly — the relay
@@ -1012,12 +1071,71 @@ async function startScreencast(tab) {
   // same; only more of them flow. Frames are 720x506: the phone screen
   // is 720 wide, so 720 is exactly the display width — nothing visible
   // is lost — and each frame is ~70% smaller to download than 1280x900.
+  // everyNthFrame follows tab.frameSkip: the adaptive rate (see the
+  // screencast frame handler) halves it under backlog pressure and
+  // steps it back when the viewer drains cleanly; it starts at 1.
   await tab.cdp.send("Page.startScreencast", {
     format: "jpeg", quality: 60,
-    maxWidth: 720, maxHeight: 506, everyNthFrame: 1,
+    maxWidth: 720, maxHeight: 506, everyNthFrame: tab.frameSkip || 1,
   });
   tab.screencastOn = true;
   tab.screencastPaused = false; // a running stream is never paused (a new viewer connecting to a paused tab resumes it)
+}
+
+// Change the screencast rate for a tab (adaptive rate): restart the
+// stream with a new everyNthFrame. Never restarts a paused tab (the
+// idle pause owns that state) or a tab with no viewers, and never
+// more often than ADAPT_MIN_CHANGE_MS, so it cannot flap.
+async function setFrameSkip(session, tab, skip) {
+  if (!tab || !tab.screencastOn || tab.screencastPaused) return;
+  if (session.viewers.size === 0) return;
+  if (Date.now() - (session.lastRateChangeAt || 0) < ADAPT_MIN_CHANGE_MS) return;
+  if ((tab.frameSkip || 1) === skip) return;
+  tab.frameSkip = skip;
+  session.lastRateChangeAt = Date.now();
+  log(`frame rate ${skip === 1 ? "full" : "halved"} ${session.id}`);
+  try {
+    await stopScreencast(tab);
+    await startScreencast(tab);
+  } catch { /* a failed restart retries on the next input */ }
+}
+
+// Pinch-zoom damping: the two-finger distance of a set of points.
+function pinchDistance(points) {
+  let d = 0;
+  for (let i = 0; i < points.length; i++) {
+    for (let j = i + 1; j < points.length; j++) {
+      d = Math.max(d, Math.hypot(points[i].x - points[j].x,
+        points[i].y - points[j].y));
+    }
+  }
+  return d;
+}
+
+// Clamp how much the two-finger distance may change in ONE touchMove:
+// rescale the points around their centroid to the clamped distance.
+// The first move of a pinch sets the baseline and passes through
+// unchanged; a change inside the cap passes through unchanged too.
+// Points are re-clamped to the viewport after rescaling, so a
+// clamped pinch-in can never push a point off the screen.
+function dampPinch(points, tab) {
+  const dist = pinchDistance(points);
+  if (!tab.pinchDist) { tab.pinchDist = dist; return points; }
+  const prev = tab.pinchDist;
+  const cap = Math.max(PINCH_MAX_STEP_MIN_PX, PINCH_MAX_STEP_FRAC * prev);
+  if (Math.abs(dist - prev) <= cap) { tab.pinchDist = dist; return points; }
+  const clamped = prev + Math.sign(dist - prev) * cap;
+  tab.pinchDist = clamped;
+  if (dist === 0 || clamped === 0) return points;
+  let cx = 0, cy = 0;
+  for (const p of points) { cx += p.x; cy += p.y; }
+  cx /= points.length; cy /= points.length;
+  const k = clamped / dist;
+  return points.map((p) => ({
+    id: p.id,
+    x: Math.max(0, Math.min(1280, Math.round(cx + (p.x - cx) * k))),
+    y: Math.max(0, Math.min(900, Math.round(cy + (p.y - cy) * k))),
+  }));
 }
 
 async function stopScreencast(tab) {
@@ -1638,8 +1756,10 @@ async function handleApi(req, res) {
         return;
       }
       if (req.method === "POST" && action === "screenshot") {
+        // Same quality 60 as the screencast: the fallback screenshot
+        // used to be 70, a bigger download for the same frame.
         const shot = await tab.cdp.send("Page.captureScreenshot",
-          { format: "jpeg", quality: 70 });
+          { format: "jpeg", quality: 60 });
         sendJson(res, 200, { session_id: session.id, data: shot.data || "" });
         return;
       }
@@ -1924,11 +2044,22 @@ wss.on("connection", async (ws, req) => {
             && kind !== "mouseMoved") return;
         const b = button || "left";
         if (b !== "left" && b !== "middle" && b !== "right" && b !== "none") return;
-        await tab.cdp.send("Input.dispatchMouseEvent", {
+        const mouseParams = {
           type: kind, x: clampCoord(msg.x, 1280), y: clampCoord(msg.y, 900),
           button: b,
           clickCount: kind === "mousePressed" || kind === "mouseReleased" ? 1 : 0,
-        });
+        };
+        if (kind === "mouseMoved") {
+          // High-frequency moves must not queue behind a slow CDP
+          // round trip (remote Chrome especially): the send writes
+          // to the socket synchronously, in order, so not awaiting
+          // it cannot reorder the moves — it only stops one slow
+          // reply from serialising the whole gesture. Press and
+          // release stay awaited.
+          tab.cdp.send("Input.dispatchMouseEvent", mouseParams).catch(() => {});
+        } else {
+          await tab.cdp.send("Input.dispatchMouseEvent", mouseParams);
+        }
       } else if (msg.type === "touch") {
         // Touch from a phone: a mouse drag does not scroll a page on
         // a touch screen, so forward the touches themselves. At most
@@ -1939,7 +2070,7 @@ wss.on("connection", async (ws, req) => {
             && kind !== "touchEnd" && kind !== "touchCancel") return;
         const points = Array.isArray(msg.points) ? msg.points : null;
         if (!points || points.length === 0 || points.length > 5) return;
-        const touchPoints = [];
+        let touchPoints = [];
         for (const p of points) {
           if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)
               || !Number.isInteger(p.id)) return;
@@ -1949,9 +2080,37 @@ wss.on("connection", async (ws, req) => {
             id: p.id,
           });
         }
-        await tab.cdp.send("Input.dispatchTouchEvent", {
-          type: kind, touchPoints,
-        });
+        // A pinch starts and ends here: the first two-finger event
+        // sets the damped baseline, a lifted finger clears it — the
+        // next pinch re-baselines on its own touchStart.
+        if (kind === "touchStart" && touchPoints.length >= 2) {
+          tab.pinchDist = pinchDistance(touchPoints);
+        } else if (kind === "touchEnd" || kind === "touchCancel") {
+          tab.pinchDist = null;
+        }
+        if (kind === "touchMove" && touchPoints.length >= 2) {
+          // Pinch-zoom damping (row 39): the phone sends each move
+          // with all points down, but only the moving finger is
+          // fresh — the other is up to 33ms stale — so the distance
+          // Chrome sees jitters and the zoom jumps. dampPinch caps
+          // the per-event distance change; the client also predicts
+          // the stale point (see app.js). Single-finger moves pass
+          // through untouched, so scrolling is unaffected.
+          touchPoints = dampPinch(touchPoints, tab);
+        }
+        if (kind === "touchMove") {
+          // Same pipelining as mouseMoved above: a fast move stream
+          // must not queue behind a slow CDP round trip. Lifecycle
+          // events (start/end/cancel) stay awaited, so the touch
+          // state Chrome sees can never overtake them.
+          tab.cdp.send("Input.dispatchTouchEvent", {
+            type: kind, touchPoints,
+          }).catch(() => {});
+        } else {
+          await tab.cdp.send("Input.dispatchTouchEvent", {
+            type: kind, touchPoints,
+          });
+        }
         if (kind === "touchEnd") {
           // A tap may have focused a text field: ask the page after
           // the focus settles, and only then tell the phone to open
