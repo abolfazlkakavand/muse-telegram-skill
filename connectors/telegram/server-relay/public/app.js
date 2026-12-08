@@ -111,18 +111,35 @@
 
   function viewPoint(ev) {
     // Map a pointer position on the <img> to the 1280x900 browser viewport.
+    // The frame's own aspect is the truth about the viewport's aspect:
+    // a remote Chrome may report a different viewport than 1280x900
+    // (observed 1365x681 on Notte, so the frame is 720x359, not
+    // 720x506), and a hardcoded 1280:900 content box then maps every
+    // tap off-target. Derive the content box from the frame's natural
+    // size instead. The output coordinate space stays 1280x900 (the
+    // relay clamps there) — only the aspect comes from the frame. The
+    // relay also forces every tab to 1280x900 now, so the natural size
+    // is normally 720x506 and this is exact; before the first frame
+    // loads the natural size is 0, so fall back to 1280x900.
     var r = frame.getBoundingClientRect();
-    var scaleX = 1280 / r.width;
-    var scaleY = 900 / r.height;
-    var scale = Math.max(scaleX, scaleY);
-    var w = 1280 / scale;
-    var h = 900 / scale;
+    var vw = frame.naturalWidth || 1280;
+    var vh = frame.naturalHeight || 900;
+    // The frame is a uniform downscale of the viewport, displayed
+    // with object-fit: contain inside the element box.
+    var s = Math.min(r.width / vw, r.height / vh);
+    var w = vw * s;
+    var h = vh * s;
     var ox = r.left + (r.width - w) / 2;
     var oy = r.top + (r.height - h) / 2;
+    // Viewport px per screen px, per axis (equal when the frame aspect
+    // is 1280:900, as it is once the viewport override applies).
+    var scaleX = 1280 / (vw * s);
+    var scaleY = 900 / (vh * s);
     return {
-      x: Math.round((ev.clientX - ox) * scale),
-      y: Math.round((ev.clientY - oy) * scale),
-      scale: scale,
+      x: Math.round((ev.clientX - ox) * scaleX),
+      y: Math.round((ev.clientY - oy) * scaleY),
+      // The touch lift is vertical, so it uses the Y scale.
+      scale: scaleY,
     };
   }
 

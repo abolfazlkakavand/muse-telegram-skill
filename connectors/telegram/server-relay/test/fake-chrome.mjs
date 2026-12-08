@@ -59,6 +59,7 @@ export async function startFakeChrome(opts = {}) {
     "Input.dispatchMouseEvent", "Input.dispatchTouchEvent",
     "Input.dispatchKeyEvent", "Input.insertText",
     "Emulation.setUserAgentOverride",
+    "Emulation.setDeviceMetricsOverride",
     "Fetch.enable", "Fetch.continueRequest", "Fetch.failRequest",
   ]);
 

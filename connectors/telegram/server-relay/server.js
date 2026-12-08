@@ -551,6 +551,18 @@ async function applyStealth(cdp) {
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
     source: "Object.defineProperty(navigator, 'webdriver', { get: () => false });",
   });
+  // Two more properties a real desktop Chrome has and headless Chrome
+  // lacks: a window.chrome object and a languages list. Both are
+  // plain desktop-Chrome facts (consistent with the desktop UA above),
+  // so no page should break on them — and like the webdriver hide
+  // they only lower the odds of a bot flag, never promise no captcha:
+  // a shared proxy IP's reputation is decided by the IP, not by these.
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: "Object.defineProperty(window, 'chrome', { get: () => ({ runtime: {} }) });",
+  });
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: "Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });",
+  });
 }
 
 async function createSession(url, opts = {}) {
@@ -777,6 +789,21 @@ async function finishTab(session, targetId, cdp, url) {
     // Best-effort only: a stealth failure must never break the session.
     log(`stealth setup failed: ${err.message || err}`);
   }
+  // Every tab browses at exactly 1280x900: the local Chrome is launched
+  // with --window-size=1280,900, but a remote (Notte) Chrome opens at
+  // its own size (observed 1365x681) and the whole input path assumes
+  // 1280x900 — the frame aspect then differs from 1280:900 and taps
+  // land off-target. Forcing the metrics here makes every frame
+  // 720x506 and the touch mapping exact. Best-effort like stealth:
+  // a failure must never break session creation (the mapping degrades,
+  // the session still works).
+  try {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
+  } catch (err) {
+    log(`viewport override failed: ${err.message || err}`);
+  }
   // Intercept every in-page request too: the navigation guard only
   // covers top-level navigations, but a page's own fetch()/XHR to a
   // private address would otherwise go unchecked. Fetch.enable pauses
@@ -905,11 +932,13 @@ function syncSessionFromTab(session) {
   session.cdp = tab.cdp;
   session.url = tab.url;
   session.title = tab.title;
+  session.botCheck = !!tab.botCheck;
 }
 
 function tabList(session) {
   return session.tabs.map((t) => ({
     id: t.id, url: t.url, title: t.title,
+    botCheck: !!t.botCheck,
     active: t.id === session.activeTabId,
   }));
 }
@@ -919,6 +948,7 @@ function stateMessage(session) {
   return {
     type: "state", control: session.control,
     url: session.url, title: session.title,
+    botCheck: !!session.botCheck,
     tabs: tabList(session),
     canGoBack: !!(tab && tab.canGoBack),
     canGoForward: !!(tab && tab.canGoForward),
@@ -1235,6 +1265,32 @@ async function refreshPageInfo(page) {
       if (typeof v.title === "string") page.title = v.title;
     }
   } catch { /* page info is best-effort */ }
+  // Google's "unusual traffic" page: a shared proxy IP (Notte) gets
+  // flagged and Google answers searches with its /sorry/ page. The
+  // page itself is the signal — its URL path is /sorry/ (stable) and
+  // its heading says the traffic is unusual. This is IP reputation,
+  // not the cookie choice: rejecting cookies does not cause it, and
+  // no stealth setting removes it. The flag surfaces in the session
+  // state so the agent can tell the owner to start a fresh session
+  // in another country (a new proxy IP) instead of retrying here.
+  const wasBotCheck = !!page.botCheck;
+  page.botCheck = isBotCheckPage(page.url, page.title);
+  if (page.botCheck && !wasBotCheck) {
+    log(`bot-check page detected on tab ${page.id}`);
+  }
+}
+
+// Google's "unusual traffic" (bot-check) page: the /sorry/ path on a
+// Google host is the stable signal; the distinctive title text is a
+// second signal in both languages seen live. Anything else is not it.
+function isBotCheckPage(url, title) {
+  try {
+    const u = new URL(String(url || ""));
+    if (/google\./i.test(u.hostname)
+        && /^\/sorry(\/|$|\?)/i.test(u.pathname)) return true;
+  } catch { /* not a URL: fall through to the title check */ }
+  return /unusual traffic|ungew.hnlichen Datenverkehr/i
+    .test(String(title || ""));
 }
 
 // Refresh the active tab's URL/title and mirror them on the session.
@@ -1581,6 +1637,7 @@ async function handleApi(req, res) {
       const tab = activeTab(session);
       sendJson(res, 200, {
         session_id: session.id, url: session.url, title: session.title,
+        bot_check: !!session.botCheck,
         control: session.control, remote: !!session.remote,
         tabs: tabList(session),
         active_tab_id: session.activeTabId,

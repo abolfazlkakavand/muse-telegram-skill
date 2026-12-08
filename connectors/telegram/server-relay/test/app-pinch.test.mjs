@@ -54,6 +54,8 @@ function makeElement(id) {
     blur() {},
     select() {},
     setPointerCapture() {},
+    naturalWidth: 0, // no frame loaded yet: viewPoint falls back to 1280x900
+    naturalHeight: 0,
     getBoundingClientRect() {
       return { left: 0, top: 0, width: 720, height: 506 };
     },
@@ -267,4 +269,66 @@ test("lift during the outage flushes the end and does not re-start", () => {
   ws.onopen();
   assert.deepEqual(sentTouches(ws).map((m) => m.kind),
     ["touchStart", "touchMove", "touchEnd"]);
+});
+
+// Row 46: the frame's natural size drives the mapping, not a
+// hardcoded 1280x900. A Notte viewport of 1365x681 gives a 720x359
+// frame (letterboxed in the 720x506 box); a tap in the middle of the
+// displayed image must land in the middle of the 1280x900 viewport.
+test("a 720x359 frame maps the image centre to the viewport centre", () => {
+  const { elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  frame.naturalWidth = 720;
+  frame.naturalHeight = 359;
+  // The displayed image is 720x359, centred vertically in the
+  // 720x506 box: it spans y 73.5..432.5, so its centre is (360, 253).
+  view.dispatch("pointerdown", touchEvent(1, 360, 253));
+  const starts = sentTouches(ws).filter((m) => m.kind === "touchStart");
+  assert.equal(starts.length, 1);
+  // Centre of the viewport is (640, 450); the touch lift (10 screen
+  // px at the Y scale 900/359) takes 25 off the y.
+  assert.deepEqual(starts[0].points, [{ id: 1, x: 640, y: 425 }]);
+});
+
+// The same frame, with a precise mouse pointer (no lift): the centre
+// maps exactly, and the bottom-right corner of the displayed image
+// maps to the bottom-right of the viewport (within rounding).
+test("a 720x359 frame maps mouse points without the lift", () => {
+  const { elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  frame.naturalWidth = 720;
+  frame.naturalHeight = 359;
+  const mouseEvent = (pointerId, clientX, clientY) => ({
+    pointerId, pointerType: "mouse", clientX, clientY,
+    preventDefault() {},
+  });
+  view.dispatch("pointerdown", mouseEvent(1, 360, 253));
+  const pressed = ws.sent.map((s) => JSON.parse(s))
+    .find((m) => m.type === "mouse" && m.kind === "mousePressed");
+  assert.ok(pressed, "a mouse press must be sent");
+  assert.equal(pressed.x, 640);
+  assert.equal(pressed.y, 450);
+  view.dispatch("pointerdown", mouseEvent(2, 720, 432));
+  const pressed2 = ws.sent.map((s) => JSON.parse(s))
+    .filter((m) => m.type === "mouse" && m.kind === "mousePressed");
+  assert.equal(pressed2[1].x, 1280);
+  assert.ok(Math.abs(pressed2[1].y - 900) <= 1,
+    `bottom-right y is ${pressed2[1].y}, want ~900`);
+});
+
+// Before the first frame loads the natural size is 0: viewPoint
+// falls back to the 1280x900 mapping, exactly as before.
+test("with no frame loaded, viewPoint falls back to 1280x900", () => {
+  const { elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  assert.equal(frame.naturalWidth, 0);
+  assert.equal(frame.naturalHeight, 0);
+  view.dispatch("pointerdown", touchEvent(1, 360, 253));
+  const starts = sentTouches(ws).filter((m) => m.kind === "touchStart");
+  assert.equal(starts.length, 1);
+  assert.deepEqual(starts[0].points,
+    [{ id: 1, x: viewX(360), y: viewY(253) }]);
 });
