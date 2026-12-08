@@ -159,10 +159,40 @@ test("row 3: dropping a local tab's CDP socket ends the session and tells the vi
   const session = await (await getSessionRaw(BASE, created.session_id)).json();
   const tabId = session.tabs && session.tabs[0] && session.tabs[0].id;
   assert.ok(tabId, "the session has a tab");
-  // Local Chrome dies: the target's CDP socket drops.
+  // Local Chrome dies: the target's CDP socket drops AND the
+  // browser socket drops with it. (A dead Chrome drops every
+  // socket — one socket alone is a dead tab, not a dead Chrome,
+  // and must not kill the session; see the next test.)
   fake.dropTargetSocket(tabId);
+  fake.dropBrowserSockets();
   await waitFor(() => messages.find((m) => m.type === "browser-closed"));
   await waitFor(async () => (await getSessionRaw(BASE, created.session_id)).status === 404);
+  ws.close();
+});
+
+test("row 3: a single dead tab does NOT kill the session (the page closed its own tab)", async () => {
+  const created = await createSession(BASE, { url: "https://example.com" });
+  assert.equal(created.remote, false);
+  const { ws, messages } = connectViewer(
+    BASE, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const session = await (await getSessionRaw(BASE, created.session_id)).json();
+  const tabId = session.tabs && session.tabs[0] && session.tabs[0].id;
+  assert.ok(tabId, "the session has a tab");
+  // Only the tab's socket drops — Chrome itself is alive (the
+  // browser socket stays up), e.g. the page closed its own tab
+  // with window.close().
+  fake.dropTargetSocket(tabId);
+  // The session survives: the dead tab is dropped and a fresh
+  // Google tab takes its place; the viewer is never told the
+  // browser closed.
+  await waitFor(async () => {
+    const res = await getSessionRaw(BASE, created.session_id);
+    if (res.status !== 200) return false;
+    const s = await res.json();
+    return s.tabs && s.tabs.length === 1 && s.tabs[0].id !== tabId;
+  }, 8000);
+  assert.equal(messages.find((m) => m.type === "browser-closed"), undefined);
   ws.close();
 });
 

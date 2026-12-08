@@ -598,3 +598,135 @@ test("with no frame loaded, viewPoint falls back to 1280x900", () => {
   assert.deepEqual(starts[0].points,
     [{ id: 1, x: viewX(360), y: viewY(253) }]);
 });
+
+// The pinch-preview feedback loop (video 2026-12-09, frames 37-41):
+// while a preview transform is applied, getBoundingClientRect
+// returns the TRANSFORMED rect — and the old code re-laid-out the
+// wrapper from it on every pointermove and every frame load, so the
+// box and the origin compounded until the image flew off-screen
+// (black frame, floating white rect mid-pinch) and the release move
+// was mapped through the wrong box (giant zoom on release). The box
+// is cached once at the pinch start and never re-measured mid-pinch:
+// with several symmetric moves on the real-phone geometry
+// (411x221, frame 720x506) the wrapper geometry and the origin stay
+// exactly where the pinch started, the scale follows the fingers,
+// and the release restores the geometry and maps through the true box.
+test("pinch preview: wrapper box and origin stay fixed over many moves (phone 411x221)", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  const clip = elements["frame-clip"];
+  // A real browser's getBoundingClientRect for the <img> (which
+  // fills the clip wrapper) follows the wrapper's layout box AND
+  // its transform: scaling the wrapper about the origin scales the
+  // rect the same way. The static stub rect cannot show the loop,
+  // so model it here.
+  frame.naturalWidth = 720;
+  frame.naturalHeight = 506;
+  const VIEW_W = 411, VIEW_H = 221;
+  frame.getBoundingClientRect = () => {
+    const left = parseFloat(clip.style.left || "0") || 0;
+    const top = parseFloat(clip.style.top || "0") || 0;
+    const w = parseFloat(clip.style.width || String(VIEW_W)) || VIEW_W;
+    const h = parseFloat(clip.style.height || String(VIEW_H)) || VIEW_H;
+    const m = /scale\(([\d.]+)\)/.exec(clip.style.transform || "");
+    const s = m ? parseFloat(m[1]) : 1;
+    const o = parseOrigin(clip.style.transformOrigin || "0px 0px");
+    const ocx = left + o[0], ocy = top + o[1];
+    return {
+      left: ocx + (left - ocx) * s,
+      top: ocy + (top - ocy) * s,
+      width: w * s,
+      height: h * s,
+    };
+  };
+  const box = phoneBox(VIEW_W, VIEW_H);
+  const boxW = 720 * Math.min(VIEW_W / 720, VIEW_H / 506);
+  const boxH = 506 * Math.min(VIEW_W / 720, VIEW_H / 506);
+  const lift = Math.min(Math.round(2 * box.scaleY), 8);
+  const phoneX = (cx) => Math.round((cx - box.ox) * box.scaleX);
+  const phoneY = (cy) => Math.round((cy - box.oy) * box.scaleY) - lift;
+  // Fingers 200 apart about the midpoint (200, 110).
+  view.dispatch("pointerdown", touchEvent(1, 100, 110));
+  view.dispatch("pointerdown", touchEvent(2, 300, 110));
+  const startGeom = {
+    left: clip.style.left, top: clip.style.top,
+    width: clip.style.width, height: clip.style.height,
+  };
+  // The wrapper is laid out exactly over the displayed image.
+  assert.ok(Math.abs(parseFloat(startGeom.left) - box.ox) < 1,
+    `clip left is ${startGeom.left}, want ~${box.ox}px`);
+  assert.ok(Math.abs(parseFloat(startGeom.width) - boxW) < 1,
+    `clip width is ${startGeom.width}, want ~${boxW}px`);
+  assert.ok(Math.abs(parseFloat(startGeom.height) - boxH) < 1,
+    `clip height is ${startGeom.height}, want ~${boxH}px`);
+  // Symmetric spread, midpoint fixed at (200, 110): 220, 240, 280.
+  // The origin is only set by the first preview update, so record
+  // it after the first move and require it to stay put after that.
+  const steps = [
+    [[90, 110], [310, 110], 1.1],
+    [[80, 110], [320, 110], 1.2],
+    [[60, 110], [340, 110], 1.4],
+  ];
+  let startOrigin = null;
+  for (const [[x1, y1], [x2, y2], ratio] of steps) {
+    clock.now += 40;
+    view.dispatch("pointermove", touchEvent(1, x1, y1));
+    view.dispatch("pointermove", touchEvent(2, x2, y2));
+    assert.equal(clip.style.transform, `scale(${ratio})`,
+      `preview scale after the move is ${clip.style.transform}`);
+    if (startOrigin === null) {
+      startOrigin = clip.style.transformOrigin;
+      const o = parseOrigin(startOrigin);
+      assert.ok(Math.abs(o[0] - (200 - box.ox)) < 1,
+        `origin x is ${o[0]}, want ~${200 - box.ox}`);
+      assert.ok(Math.abs(o[1] - 110) < 1, `origin y is ${o[1]}, want ~110`);
+    }
+    // The wrapper geometry and the origin never move mid-pinch.
+    assert.equal(clip.style.left, startGeom.left,
+      `clip left drifted to ${clip.style.left}`);
+    assert.equal(clip.style.top, startGeom.top,
+      `clip top drifted to ${clip.style.top}`);
+    assert.equal(clip.style.width, startGeom.width,
+      `clip width drifted to ${clip.style.width}`);
+    assert.equal(clip.style.height, startGeom.height,
+      `clip height drifted to ${clip.style.height}`);
+    assert.equal(clip.style.transformOrigin, startOrigin,
+      `origin drifted to ${clip.style.transformOrigin}`);
+    // The image stays anchored under the fingers: its rect,
+    // scaled about the fixed origin, still covers the clip box.
+    const r = frame.getBoundingClientRect();
+    assert.ok(r.left <= box.ox + 1 && r.left + r.width >= box.ox + boxW - 1,
+      `frame rect ${JSON.stringify(r)} no longer covers the clip box`);
+  }
+  // No touchMove reached the relay during the whole pinch.
+  assert.equal(
+    sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0);
+  // Release: the preview clears AND the wrapper geometry is
+  // restored to exactly where the pinch started.
+  view.dispatch("pointerup", touchEvent(2, 340, 110));
+  assert.equal(clip.style.transform, "");
+  assert.equal(clip.style.transformOrigin, "");
+  assert.equal(clip.style.left, startGeom.left);
+  assert.equal(clip.style.top, startGeom.top);
+  assert.equal(clip.style.width, startGeom.width);
+  assert.equal(clip.style.height, startGeom.height);
+  // The release move is mapped through the TRUE box: user ratio
+  // 280/200 = 1.4, corrected to 1.4 / 0.8696 about the midpoint
+  // (200, 110) — the lifted finger (2) on the far side, the
+  // remaining finger (1) near.
+  const all = sentTouches(ws);
+  const move = all.find((m) => m.kind === "touchMove");
+  assert.ok(move, "a release move must be sent");
+  const distSent = 200 * (1.4 / PINCH_K);
+  const midX = 200, midY = 110;
+  const want = new Map([
+    [2, { id: 2, x: phoneX(midX + distSent / 2), y: phoneY(midY) }],
+    [1, { id: 1, x: phoneX(midX - distSent / 2), y: phoneY(midY) }],
+  ]);
+  for (const p of move.points) {
+    const w = want.get(p.id);
+    assert.ok(Math.abs(p.x - w.x) <= 2 && Math.abs(p.y - w.y) <= 2,
+      `release point ${p.id} is (${p.x}, ${p.y}), want ~(${w.x}, ${w.y})`);
+  }
+});

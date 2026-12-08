@@ -344,6 +344,14 @@ export async function startFakeChrome(opts = {}) {
       result = { targetInfos: [...targets.values()].map((t) => ({
         targetId: t.id, type: "page", title: t.title, url: t.url,
       })) };
+    } else if (method === "Target.setDiscoverTargets") {
+      // Target discovery: the relay turns this on so a page that
+      // opens a tab itself (target=_blank / window.open, e.g. an
+      // ad) is reported as Target.targetCreated instead of leaving
+      // the relay driving a backgrounded tab. The flag is per
+      // socket: each discovering socket gets the events.
+      ws.discoverTargets = !!(params && params.discover);
+      result = {};
     } else if (method) {
       unroutedTargetCalls++;
       error = { code: -32601, message: `'${method}' wasn't found` };
@@ -351,6 +359,55 @@ export async function startFakeChrome(opts = {}) {
     if (id !== undefined && ws.readyState === 1) {
       ws.send(JSON.stringify(error ? { id, error } : { id, result }));
     }
+  }
+
+  // A page opens a tab itself (target=_blank / window.open): Chrome
+  // creates the target with the opener set and reports it as
+  // Target.targetCreated on every discovering browser socket. The
+  // relay must attach it, start its screencast and make it active
+  // — otherwise input keeps going to the backgrounded opener tab.
+  // Returns the new target id.
+  function createPageTarget({ openerId = null, url = "about:blank" } = {}) {
+    const id = crypto.randomUUID();
+    targets.set(id, {
+      id, url, title: titleFor(url), ws: null, screencastOn: false,
+      pageScale: 1, pinch: null,
+      history: [newHistoryEntry("about:blank")], historyIndex: 0,
+    });
+    const targetInfo = {
+      targetId: id, type: "page", title: titleFor(url), url,
+      ...(openerId ? { openerId } : {}),
+    };
+    for (const ws of browserSockets) {
+      if (ws.discoverTargets && ws.readyState === 1) {
+        ws.send(JSON.stringify({
+          method: "Target.targetCreated", params: { targetInfo } }));
+      }
+    }
+    return id;
+  }
+
+  // A page closes a tab it opened (window.close, or the user
+  // closes it in the browser): Chrome reports Target.targetDestroyed
+  // and the target's own socket drops. The relay must drop the tab
+  // from its list and fall back to another tab — not kill the
+  // session (the row-3 teardown is for a dead Chrome, not a dead
+  // tab).
+  function destroyPageTarget(targetId) {
+    const target = targets.get(targetId);
+    if (!target) return false;
+    if (target.sessionId) sessionTargets.delete(target.sessionId);
+    targets.delete(targetId);
+    if (target.ws) {
+      try { target.ws.terminate(); } catch { /* already closed */ }
+    }
+    for (const ws of browserSockets) {
+      if (ws.discoverTargets && ws.readyState === 1) {
+        ws.send(JSON.stringify({
+          method: "Target.targetDestroyed", params: { targetId } }));
+      }
+    }
+    return true;
   }
 
   function emitFrame(targetId, dataLen) {
@@ -390,7 +447,23 @@ export async function startFakeChrome(opts = {}) {
     const url = new URL(req.url, "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/json/version") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ Browser: "FakeChrome/158.0" }));
+      res.end(JSON.stringify({
+        Browser: "FakeChrome/158.0",
+        webSocketDebuggerUrl:
+          `ws://127.0.0.1:${server.address().port}/devtools/browser`,
+      }));
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([...targets.values()].map((t) => ({
+        id: t.id,
+        type: "page",
+        url: t.url,
+        title: t.title,
+        webSocketDebuggerUrl:
+          `ws://127.0.0.1:${server.address().port}/devtools/page/${t.id}`,
+      }))));
       return;
     }
     if (req.method === "PUT" && url.pathname === "/json/new") {
@@ -493,6 +566,8 @@ export async function startFakeChrome(opts = {}) {
     emitFrame,
     emitFrameToAll,
     emitNavigation,
+    createPageTarget,
+    destroyPageTarget,
     // Row 3: simulate the browser going away mid-session. terminate()
     // is abrupt (like a killed Chrome), not a graceful close.
     dropBrowserSockets() {
