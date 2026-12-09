@@ -96,6 +96,12 @@ const CHROME_PROFILE = process.env.CHROME_PROFILE
 const TLS_CERT = process.env.RELAY_TLS_CERT || "";
 const TLS_KEY = process.env.RELAY_TLS_KEY || "";
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000);
+// JPEG quality of every frame (screencast, first-frame screenshot
+// and the HTTP screenshot action). 60 is the default: measured live
+// 2026-12-08 at ~300 KB/s, 8.7 fps on an idle page. Set
+// SCREENCAST_QUALITY=70 on the server to try higher quality —
+// measure the byte cost first (see the round-3 quality probe).
+const SCREENCAST_QUALITY = Number(process.env.SCREENCAST_QUALITY || 60);
 // A viewer that connects while the screencast is on but receives no
 // frame within this long is looking at a stuck stream (Chrome stopped
 // painting or the CDP session died): the screencast is restarted once.
@@ -1050,6 +1056,14 @@ async function finishTab(session, targetId, cdp, url) {
     // remembered scale) is stale from here on.
     session.lastPageScale = 1;
     session.pinch = null;
+    // A new page is a fresh stream: no frame has arrived for it
+    // yet, so the stall watchdog must not treat the old page's
+    // last frame as this page's (and the one-shot watch re-arms
+    // for the new page, so a static new page still gets its one
+    // restart if no frame arrives).
+    tab.lastFrameAt = 0;
+    tab.screencastRestarted = false;
+    watchScreencast(session, tab);
     void (async () => {
       // A navigation while paused (redirect, form result) must show
       // the new page: resume the stream, and send one screenshot, so
@@ -1118,6 +1132,11 @@ function stateMessage(session) {
     tabs: tabList(session),
     canGoBack: !!(tab && tab.canGoBack),
     canGoForward: !!(tab && tab.canGoForward),
+    // The page's current zoom, so the WebApp's zoom slider stays in
+    // sync with a pinch (and with a reset on navigation, which sets
+    // it back to 1). Best-effort: the last scale the relay set or
+    // read, not a live read (stateMessage is synchronous).
+    pageScale: session.lastPageScale || 1,
   };
 }
 
@@ -1439,7 +1458,7 @@ async function startScreencast(tab) {
   // screencast frame handler) halves it under backlog pressure and
   // steps it back when the viewer drains cleanly; it starts at 1.
   await tab.cdp.send("Page.startScreencast", {
-    format: "jpeg", quality: 60,
+    format: "jpeg", quality: SCREENCAST_QUALITY,
     maxWidth: 720, maxHeight: 506, everyNthFrame: tab.frameSkip || 1,
   });
   tab.screencastOn = true;
@@ -1507,7 +1526,7 @@ async function noteViewerInput(session) {
 async function sendFirstFrame(tab, viewers) {
   try {
     const shot = await tab.cdp.send("Page.captureScreenshot",
-      { format: "jpeg", quality: 60 });
+      { format: "jpeg", quality: SCREENCAST_QUALITY });
     if (!shot || !shot.data) return;
     const frame = JSON.stringify({ type: "frame", data: shot.data });
     for (const ws of viewers) {
@@ -1797,6 +1816,49 @@ setInterval(() => {
       tab.screencastPaused = true;
       stopScreencast(tab).catch(() => {});
     }
+  }
+}, 1000).unref();
+
+// A stream that was working and then stops emitting frames — the
+// viewer sits on a stale frame while the session is alive (the
+// freeze the owner reported). The one-shot watch (watchScreencast)
+// only covers the connect, so re-check here, every second: a tab
+// whose stream is on, not paused, that emitted at least one frame
+// and then went quiet for the stall window gets one restart plus a
+// fresh screenshot. Two guards keep it from churning on a static
+// page: it only fires when the user did something AFTER the last
+// frame arrived (the view should have updated but didn't — a
+// static page the user is not touching needs no restart), and at
+// most once per three stall windows. A page that never emitted
+// (fully static) is not restarted here — the one-shot watch already
+// covers its connect. A paused tab is skipped (the idle pause owns
+// that state), and a tab with no viewers is skipped.
+setInterval(() => {
+  const now = Date.now();
+  for (const session of [...sessions.values()]) {
+    if (session.viewers.size === 0) continue;
+    const tab = activeTab(session);
+    if (!tab || !tab.screencastOn || tab.screencastPaused) continue;
+    if (!tab.lastFrameAt) continue; // never emitted: static page
+    if (now - tab.lastFrameAt <= SCREENCAST_STALL_MS) continue;
+    // The user did something after the last frame: the view should
+    // have updated. Without input after the frame, the page is
+    // just static and the last frame is still correct.
+    if ((session.lastInputAt || 0) <= tab.lastFrameAt) continue;
+    if (now - (tab.stallRestartAt || 0) < SCREENCAST_STALL_MS * 3) continue;
+    tab.stallRestartAt = now;
+    log(`screencast stalled ${session.id} — restarting`);
+    void (async () => {
+      try {
+        await stopScreencast(tab);
+        await startScreencast(tab);
+        // The restarted stream may still emit nothing (static
+        // page): one screenshot so the view shows the current page.
+        sendFirstFrame(tab, session.viewers);
+      } catch (err) {
+        log(`screencast restart failed ${session.id}: ${err.message || err}`);
+      }
+    })();
   }
 }, 1000).unref();
 
@@ -2193,7 +2255,7 @@ async function handleApi(req, res) {
         // Same quality 60 as the screencast: the fallback screenshot
         // used to be 70, a bigger download for the same frame.
         const shot = await tab.cdp.send("Page.captureScreenshot",
-          { format: "jpeg", quality: 60 });
+          { format: "jpeg", quality: SCREENCAST_QUALITY });
         sendJson(res, 200, { session_id: session.id, data: shot.data || "" });
         return;
       }
@@ -2425,7 +2487,8 @@ wss.on("connection", async (ws, req) => {
           || msg.type === "key" || msg.type === "text"
           || msg.type === "touch" || msg.type === "action"
           || msg.type === "navigate" || msg.type === "tab-new"
-          || msg.type === "tab-activate" || msg.type === "tab-close") {
+          || msg.type === "tab-activate" || msg.type === "tab-close"
+          || msg.type === "zoom") {
         if (session.control !== "user") {
           session.control = "user";
           broadcastState(session);
@@ -2595,10 +2658,36 @@ wss.on("connection", async (ws, req) => {
                 // frame so the view does not sit frozen on the
                 // pre-correction frame.
                 if (!session.closed) sendFirstFrame(tab, session.viewers);
+                // The scale changed: broadcast state so the zoom
+                // slider moves to the new scale (two-way sync).
+                if (!session.closed) broadcastState(session);
               })
               .catch(() => { /* correction is best-effort */ });
           }
         }
+      } else if (msg.type === "zoom") {
+        // The zoom slider (0-100, logarithmic, cap 3): set the
+        // exact scale directly with Emulation.setPageScaleFactor —
+        // the same exact set the pinch correction uses, not a
+        // gesture. Out-of-range values are clamped, not rejected,
+        // so a drag past the track's end still lands on the cap.
+        const v = Number(msg.value);
+        if (!Number.isFinite(v)) return;
+        const clampedV = Math.max(0, Math.min(100, v));
+        const scale = Math.pow(3, clampedV / 100);
+        try {
+          await tab.cdp.send("Emulation.setPageScaleFactor", {
+            pageScaleFactor: scale,
+          });
+          session.lastPageScale = scale;
+        } catch (err) {
+          log(`zoom failed ${session.id}: ${err.message || err}`);
+          return;
+        }
+        // A zoomed page may be fully static: one screenshot so the
+        // view updates, and state so the slider stays in sync.
+        sendFirstFrame(tab, session.viewers);
+        broadcastState(session);
       } else if (msg.type === "wheel") {
         const deltaX = Number(msg.deltaX) || 0;
         const deltaY = Number(msg.deltaY) || 0;

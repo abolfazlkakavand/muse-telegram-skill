@@ -1,7 +1,8 @@
 // Client-side pinch tests for public/app.js: the 1:1 pinch —
 // during a pinch NO touchMove is sent to Chrome; the zoom is shown
-// by an exact local preview (a CSS transform on the clip wrapper,
-// clipped to the displayed image so the black bars never scale)
+// by an exact local preview (a CSS transform on the <img> inside the
+// fixed clip wrapper, clipped to the displayed image so the black
+// bars never scale and the window itself never moves)
 // and applied in ONE corrected move on release, with the relay
 // correcting any residual (see server.js correctPinchScale). Plus
 // the tap slop, the 2px lift, the black-bar guard, phone geometry,
@@ -166,8 +167,10 @@ function parseOrigin(str) {
 // The pinch preview is exact: during a pinch the clip wrapper gets
 // a CSS transform (scale = the true finger-distance ratio, origin
 // = the true midpoint) and NO touchMove is sent to Chrome at all —
-// the zoom is applied in one corrected move on release. The frame
-// <img> itself is never transformed (its black bars must not scale).
+// the zoom is applied in one corrected move on release. The clip
+// wrapper itself is never transformed (it IS the window — it must
+// stay fixed); only the <img> inside it scales, clipped by the
+// wrapper's overflow:hidden.
 test("pinch shows an exact preview and sends no move until release", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
@@ -176,21 +179,22 @@ test("pinch shows an exact preview and sends no move until release", () => {
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   view.dispatch("pointerdown", touchEvent(2, 300, 200));
   assert.ok(!frame.style.transform,
-    `frame img must never be CSS-scaled, got ${frame.style.transform}`);
+    `no preview before the first move, got ${frame.style.transform}`);
+  assert.ok(!clip.style.transform, "the wrapper is never transformed");
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(2, 320, 200));
   // Fingers 220 apart from a 200 start: the preview is scale 1.1
   // about the midpoint (210, 200).
-  assert.equal(clip.style.transform, "scale(1.1)");
-  const o1 = parseOrigin(clip.style.transformOrigin);
+  assert.equal(frame.style.transform, "scale(1.1)");
+  const o1 = parseOrigin(frame.style.transformOrigin);
   assert.ok(Math.abs(o1[0] - 209.82) < 0.5, `origin x is ${o1[0]}`);
   assert.ok(Math.abs(o1[1] - 200) < 0.5, `origin y is ${o1[1]}`);
-  assert.ok(!frame.style.transform, "the frame img stays unscaled");
+  assert.ok(!clip.style.transform, "the wrapper stays unscaled");
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 110, 200));
   // Fingers 210 apart now: the preview follows to scale 1.05.
-  assert.equal(clip.style.transform, "scale(1.05)");
-  const o2 = parseOrigin(clip.style.transformOrigin);
+  assert.equal(frame.style.transform, "scale(1.05)");
+  const o2 = parseOrigin(frame.style.transformOrigin);
   assert.ok(Math.abs(o2[0] - 214.82) < 0.5, `origin x is ${o2[0]}`);
   assert.ok(Math.abs(o2[1] - 200) < 0.5, `origin y is ${o2[1]}`);
   // And no touchMove reached the relay during the whole pinch.
@@ -206,16 +210,17 @@ test("pinch shows an exact preview and sends no move until release", () => {
 test("pinch preview carries exact finger positions, no prediction", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
+  const frame = elements.frame;
   const clip = elements["frame-clip"];
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   view.dispatch("pointerdown", touchEvent(2, 300, 200));
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(2, 320, 200));
-  assert.equal(clip.style.transform, "scale(1.1)",
+  assert.equal(frame.style.transform, "scale(1.1)",
     "after B moves to 320 the distance is 220 (A still at 100)");
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 110, 200));
-  assert.equal(clip.style.transform, "scale(1.05)");
+  assert.equal(frame.style.transform, "scale(1.05)");
   assert.equal(
     sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0);
 });
@@ -228,6 +233,7 @@ test("pinch preview carries exact finger positions, no prediction", () => {
 test("pinch release sends one corrected move, then re-starts the finger", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
+  const frame = elements.frame;
   const clip = elements["frame-clip"];
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   view.dispatch("pointerdown", touchEvent(2, 300, 200));
@@ -235,11 +241,12 @@ test("pinch release sends one corrected move, then re-starts the finger", () => 
   view.dispatch("pointermove", touchEvent(2, 320, 200));
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 110, 200));
-  assert.equal(clip.style.transform, "scale(1.05)");
+  assert.equal(frame.style.transform, "scale(1.05)");
   view.dispatch("pointerup", touchEvent(2, 320, 200));
-  assert.equal(clip.style.transform, "",
+  assert.equal(frame.style.transform, "",
     "the preview clears on release");
-  assert.equal(clip.style.transformOrigin, "");
+  assert.equal(frame.style.transformOrigin, "");
+  assert.ok(!clip.style.transform, "the wrapper was never transformed");
   const all = sentTouches(ws);
   // Two starts (one per finger down), then the release sequence.
   assert.deepEqual(all.map((m) => m.kind), [
@@ -320,14 +327,15 @@ test("after a pinch lift the remaining finger still scrolls", () => {
 test("a throttled move still stores the latest position", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
+  const frame = elements.frame;
   const clip = elements["frame-clip"];
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   view.dispatch("pointerdown", touchEvent(2, 300, 200));
   view.dispatch("pointermove", touchEvent(2, 320, 200)); // t+0
-  assert.equal(clip.style.transform, "scale(1.1)");
+  assert.equal(frame.style.transform, "scale(1.1)");
   clock.now += 20;
   view.dispatch("pointermove", touchEvent(2, 340, 200)); // t+20: throttled for sending
-  assert.equal(clip.style.transform, "scale(1.2)",
+  assert.equal(frame.style.transform, "scale(1.2)",
     "the preview must follow the t+20 position even though no move is sent");
   assert.equal(
     sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0);
@@ -354,7 +362,7 @@ test("single finger: no preview and exact points", () => {
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 100, 300));
-  assert.ok(!frame.style.transform, "the frame must never be CSS-scaled");
+  assert.ok(!frame.style.transform, "no preview for a single finger");
   assert.ok(!clip.style.transform, "no preview for a single finger");
   const moves = sentTouches(ws).filter((m) => m.kind === "touchMove");
   assert.equal(moves.length, 1);
@@ -618,9 +626,9 @@ test("pinch preview: wrapper box and origin stay fixed over many moves (phone 41
   const clip = elements["frame-clip"];
   // A real browser's getBoundingClientRect for the <img> (which
   // fills the clip wrapper) follows the wrapper's layout box AND
-  // its transform: scaling the wrapper about the origin scales the
-  // rect the same way. The static stub rect cannot show the loop,
-  // so model it here.
+  // the <img>'s own transform: scaling the <img> about the origin
+  // scales the rect the same way. The static stub rect cannot show
+  // the loop, so model it here.
   frame.naturalWidth = 720;
   frame.naturalHeight = 506;
   const VIEW_W = 411, VIEW_H = 221;
@@ -629,9 +637,9 @@ test("pinch preview: wrapper box and origin stay fixed over many moves (phone 41
     const top = parseFloat(clip.style.top || "0") || 0;
     const w = parseFloat(clip.style.width || String(VIEW_W)) || VIEW_W;
     const h = parseFloat(clip.style.height || String(VIEW_H)) || VIEW_H;
-    const m = /scale\(([\d.]+)\)/.exec(clip.style.transform || "");
+    const m = /scale\(([\d.]+)\)/.exec(frame.style.transform || "");
     const s = m ? parseFloat(m[1]) : 1;
-    const o = parseOrigin(clip.style.transformOrigin || "0px 0px");
+    const o = parseOrigin(frame.style.transformOrigin || "0px 0px");
     const ocx = left + o[0], ocy = top + o[1];
     return {
       left: ocx + (left - ocx) * s,
@@ -673,10 +681,12 @@ test("pinch preview: wrapper box and origin stay fixed over many moves (phone 41
     clock.now += 40;
     view.dispatch("pointermove", touchEvent(1, x1, y1));
     view.dispatch("pointermove", touchEvent(2, x2, y2));
-    assert.equal(clip.style.transform, `scale(${ratio})`,
-      `preview scale after the move is ${clip.style.transform}`);
+    assert.equal(frame.style.transform, `scale(${ratio})`,
+      `preview scale after the move is ${frame.style.transform}`);
+    assert.ok(!clip.style.transform,
+      "the wrapper must never be transformed mid-pinch");
     if (startOrigin === null) {
-      startOrigin = clip.style.transformOrigin;
+      startOrigin = frame.style.transformOrigin;
       const o = parseOrigin(startOrigin);
       assert.ok(Math.abs(o[0] - (200 - box.ox)) < 1,
         `origin x is ${o[0]}, want ~${200 - box.ox}`);
@@ -691,8 +701,8 @@ test("pinch preview: wrapper box and origin stay fixed over many moves (phone 41
       `clip width drifted to ${clip.style.width}`);
     assert.equal(clip.style.height, startGeom.height,
       `clip height drifted to ${clip.style.height}`);
-    assert.equal(clip.style.transformOrigin, startOrigin,
-      `origin drifted to ${clip.style.transformOrigin}`);
+    assert.equal(frame.style.transformOrigin, startOrigin,
+      `origin drifted to ${frame.style.transformOrigin}`);
     // The image stays anchored under the fingers: its rect,
     // scaled about the fixed origin, still covers the clip box.
     const r = frame.getBoundingClientRect();
@@ -705,8 +715,9 @@ test("pinch preview: wrapper box and origin stay fixed over many moves (phone 41
   // Release: the preview clears AND the wrapper geometry is
   // restored to exactly where the pinch started.
   view.dispatch("pointerup", touchEvent(2, 340, 110));
-  assert.equal(clip.style.transform, "");
-  assert.equal(clip.style.transformOrigin, "");
+  assert.equal(frame.style.transform, "");
+  assert.equal(frame.style.transformOrigin, "");
+  assert.ok(!clip.style.transform, "the wrapper was never transformed");
   assert.equal(clip.style.left, startGeom.left);
   assert.equal(clip.style.top, startGeom.top);
   assert.equal(clip.style.width, startGeom.width);
@@ -729,4 +740,153 @@ test("pinch preview: wrapper box and origin stay fixed over many moves (phone 41
     assert.ok(Math.abs(p.x - w.x) <= 2 && Math.abs(p.y - w.y) <= 2,
       `release point ${p.id} is (${p.x}, ${p.y}), want ~(${w.x}, ${w.y})`);
   }
+});
+
+// Round 3, item 1: the browser window stays FIXED during a zoom.
+// The preview transform is on the <img> inside the wrapper, never
+// on the wrapper itself (the wrapper IS the window — scaling it
+// shrank/grew the whole browser with the pinch, video 2026-12-09
+// ~47s). With several moves in BOTH directions on the real-phone
+// geometry (411x221, frame 720x506) the wrapper's box must not
+// change at all (neither size nor position) and its transform must
+// stay empty; only the <img>'s transform follows the fingers.
+// This test FAILS on the old code (the preview was on the wrapper).
+test("pinch both directions: the wrapper box never changes, only the img scales (phone 411x221)", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  const clip = elements["frame-clip"];
+  setPhoneGeometry(frame, 411, 221);
+  frame.naturalWidth = 720;
+  frame.naturalHeight = 506;
+  const box = phoneBox(411, 221);
+  // Fingers 200 apart about the midpoint (200, 110).
+  view.dispatch("pointerdown", touchEvent(1, 100, 110));
+  view.dispatch("pointerdown", touchEvent(2, 300, 110));
+  const startGeom = {
+    left: clip.style.left, top: clip.style.top,
+    width: clip.style.width, height: clip.style.height,
+  };
+  // The wrapper is laid out exactly over the displayed image.
+  assert.ok(Math.abs(parseFloat(startGeom.left) - box.ox) < 1,
+    `clip left is ${startGeom.left}, want ~${box.ox}px`);
+  assert.ok(Math.abs(parseFloat(startGeom.width) - 720 * Math.min(411 / 720, 221 / 506)) < 1,
+    `clip width is ${startGeom.width}`);
+  const checkFixed = (what) => {
+    assert.equal(clip.style.left, startGeom.left,
+      `clip left changed (${what}): ${clip.style.left}`);
+    assert.equal(clip.style.top, startGeom.top,
+      `clip top changed (${what}): ${clip.style.top}`);
+    assert.equal(clip.style.width, startGeom.width,
+      `clip width changed (${what}): ${clip.style.width}`);
+    assert.equal(clip.style.height, startGeom.height,
+      `clip height changed (${what}): ${clip.style.height}`);
+    assert.ok(!clip.style.transform,
+      `the wrapper must never be transformed (${what})`);
+    assert.ok(!clip.style.transformOrigin,
+      `the wrapper must never get a transform origin (${what})`);
+  };
+  // Zoom IN: spread 200 -> 220 -> 260 -> 300 (ratios 1.1, 1.3, 1.5).
+  const spread = [
+    [[90, 110], [310, 110], 1.1],
+    [[70, 110], [330, 110], 1.3],
+    [[50, 110], [350, 110], 1.5],
+  ];
+  for (const [[x1, y1], [x2, y2], ratio] of spread) {
+    clock.now += 40;
+    view.dispatch("pointermove", touchEvent(1, x1, y1));
+    view.dispatch("pointermove", touchEvent(2, x2, y2));
+    assert.equal(frame.style.transform, `scale(${ratio})`,
+      `img scale after the spread is ${frame.style.transform}`);
+    checkFixed(`zoom-in to ${ratio}`);
+  }
+  // Zoom OUT: pinch back 300 -> 220 -> 140 -> 100 (ratios 1.1, 0.7, 0.5).
+  // The window must stay fixed in this direction too — the old bug
+  // shrank the whole browser to a tiny rect on a zoom-out.
+  const pinchIn = [
+    [[90, 110], [310, 110], 1.1],
+    [[130, 110], [270, 110], 0.7],
+    [[150, 110], [250, 110], 0.5],
+  ];
+  for (const [[x1, y1], [x2, y2], ratio] of pinchIn) {
+    clock.now += 40;
+    view.dispatch("pointermove", touchEvent(1, x1, y1));
+    view.dispatch("pointermove", touchEvent(2, x2, y2));
+    assert.equal(frame.style.transform, `scale(${ratio})`,
+      `img scale after the pinch-in is ${frame.style.transform}`);
+    checkFixed(`zoom-out to ${ratio}`);
+  }
+  // No touchMove reached the relay during the whole pinch.
+  assert.equal(
+    sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0);
+  // Release: the preview clears and the wrapper is exactly where
+  // the pinch started.
+  view.dispatch("pointerup", touchEvent(2, 250, 110));
+  assert.equal(frame.style.transform, "");
+  assert.equal(frame.style.transformOrigin, "");
+  checkFixed("after release");
+});
+
+// Round 3, item 3a: a finger whose up was lost stays in the map and
+// would turn the next scroll into a two-finger pinch. A new touch
+// purges pointers idle >10s: the stale finger is cancelled in
+// Chrome (an empty touchCancel, which frees the stuck point —
+// proven on real Chrome, 2026-12-09) and the new finger starts
+// cleanly, so the next scroll is a single-finger scroll, not a pinch.
+test("a stale finger is purged on the next touch (10s idle)", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  // Finger 1's up is lost (no pointerup, no cancel): it lingers.
+  clock.now += 11000; // past the 10s stale window
+  view.dispatch("pointerdown", touchEvent(2, 100, 300));
+  const all = sentTouches(ws);
+  // The stale finger is cancelled first, then the new finger
+  // starts — the next scroll is a single-finger scroll, not a pinch.
+  assert.deepEqual(all.map((m) => m.kind),
+    ["touchStart", "touchCancel", "touchStart"]);
+  assert.deepEqual(all[1].points, [],
+    "the purge cancel carries no points (CDP contract)");
+  assert.deepEqual(all[2].points,
+    [{ id: 2, x: viewX(100), y: viewY(300) }]);
+  // And a finger idle for only 5s is NOT purged (still a live touch).
+  const { clock: c2, elements: e2, ws: w2 } = loadApp();
+  const v2 = e2.view;
+  v2.dispatch("pointerdown", touchEvent(1, 100, 200));
+  c2.now += 5000;
+  v2.dispatch("pointerdown", touchEvent(2, 100, 300));
+  assert.deepEqual(sentTouches(w2).map((m) => m.kind),
+    ["touchStart", "touchStart"],
+    "a 5s-old finger is still live and must not be cancelled");
+});
+
+// Round 3, item 3a: on a RECONNECT the client sends one empty
+// touchCancel first, even with no finger down in its map — a
+// touchEnd lost in the drop leaves a finger down in Chrome while
+// the map is empty, and this cancel frees it (proven on real
+// Chrome). If no touch is down Chrome answers an error, which the
+// relay drops. On the FIRST open there is nothing to clear, so
+// nothing is sent.
+test("a reconnect sends an empty touchCancel even with no finger down", async () => {
+  const { elements, ws, sockets } = loadApp();
+  const view = elements.view;
+  // The first open sends nothing: no touch ever reached Chrome.
+  assert.deepEqual(sentTouches(ws), [],
+    "the first open must not send a cancel");
+  // Drop and reconnect: the new socket clears Chrome's state.
+  ws.close();
+  ws.onclose({ code: 1006 });
+  await new Promise((r) => setTimeout(r, 2200));
+  assert.equal(sockets.length, 2, "the retry should open a new socket");
+  const next = sockets[1];
+  next.readyState = 1;
+  next.onopen();
+  assert.deepEqual(sentTouches(next).map((m) => m.kind), ["touchCancel"]);
+  assert.deepEqual(sentTouches(next)[0].points, [],
+    "the reconnect cancel carries no points (CDP contract)");
+  // The view still works after the cancel: a tap goes out normally.
+  view.dispatch("pointerdown", touchEvent(1, 100, 200));
+  view.dispatch("pointerup", touchEvent(1, 100, 200));
+  assert.deepEqual(sentTouches(next).slice(1).map((m) => m.kind),
+    ["touchStart", "touchEnd"]);
 });

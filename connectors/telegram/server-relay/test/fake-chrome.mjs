@@ -234,6 +234,18 @@ export async function startFakeChrome(opts = {}) {
         touchProtocolViolations.push({ type, touchPoints: tp || [] });
       } else {
         touchEvents.push({ type, touchPoints: tp });
+        // Chrome's touch state: which point ids are down. An empty
+        // end/cancel ends every finger at once (the stuck-finger
+        // recovery: a phantom point is freed by one empty
+        // touchEnd/touchCancel — proven on real Chrome, 2026-12-09).
+        // A point that stays down turns the next tap into a
+        // two-finger gesture, so the test can read it back.
+        if (!target.activeTouchIds) target.activeTouchIds = new Set();
+        if (type === "touchStart" || type === "touchMove") {
+          for (const p of tp) target.activeTouchIds.add(p.id);
+        } else if (type === "touchEnd" || type === "touchCancel") {
+          target.activeTouchIds.clear();
+        }
         // Simulate Chrome's pinch zoom (see pinchScaleFor above).
         if (type === "touchStart" && tp.length === 2) {
           target.pinch = {
@@ -566,6 +578,13 @@ export async function startFakeChrome(opts = {}) {
     emitFrame,
     emitFrameToAll,
     emitNavigation,
+    // Chrome's touch state on a tab: the point ids currently down.
+    // A phantom point that was never ended stays here — and an
+    // empty touchEnd/touchCancel clears it.
+    activeTouchIds(targetId) {
+      const t = targets.get(targetId);
+      return t && t.activeTouchIds ? [...t.activeTouchIds] : [];
+    },
     createPageTarget,
     destroyPageTarget,
     // Row 3: simulate the browser going away mid-session. terminate()
