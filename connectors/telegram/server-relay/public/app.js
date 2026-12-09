@@ -28,6 +28,10 @@
 
   var frame = document.getElementById("frame");
   var frameClip = document.getElementById("frame-clip");
+  var zoomSlider = document.getElementById("zoom-slider");
+  var zoomTrack = document.getElementById("zoom-track");
+  var zoomThumb = document.getElementById("zoom-thumb");
+  var zoomValue = document.getElementById("zoom-value");
   var hint = document.getElementById("hint");
   var stateEl = document.getElementById("state");
   var whoEl = document.getElementById("who");
@@ -89,6 +93,7 @@
   var ws = null;
   var retries = 0;
   var connected = false;
+  var everConnected = false; // the socket has opened at least once
   var control = "muse";
   var closedByUser = false;
 
@@ -123,7 +128,16 @@
   // the natural size is normally 720x506 and this is exact; before
   // the first frame loads the natural size is 0, so fall back to
   // 1280x900.
+  //
+  // During a pinch the preview transform is on the <img> itself
+  // (see updatePinchPreview), so getBoundingClientRect would return
+  // the TRANSFORMED rect — and mapping through it would move the
+  // touch points under the fingers. While a pinch is active the
+  // box is the one cached at the pinch start (the true, untransformed
+  // box), so every mapping mid-pinch reads the same box the preview
+  // was built from.
   function contentBox() {
+    if (pinch && pinch.box) return pinch.box;
     var r = frame.getBoundingClientRect();
     var vw = frame.naturalWidth || 1280;
     var vh = frame.naturalHeight || 900;
@@ -154,20 +168,26 @@
     };
   }
 
-  // The pinch preview is a CSS transform on the clip wrapper, not on
-  // the <img>: scaling the img also scales its black letterbox bars,
-  // so the preview would show the bars growing. The wrapper is laid
-  // out exactly over the displayed image (the content box), clipped
-  // with overflow:hidden, so the preview zooms only the image and the
-  // bars stay black — the same as Chrome's real zoom, which never
-  // touches the bars (they are the frame's letterbox, not page).
-  // The frame's natural size (and the window) can change the box, so
-  // lay it out on load, on resize, and when a pinch starts — but
-  // NEVER while a preview transform is applied: getBoundingClientRect
-  // then returns the TRANSFORMED rect, and laying out from it
-  // compounds the scale on every frame load and pointermove until
-  // the image flies off-screen (black frame, floating white rect
-  // mid-pinch, and a release move mapped through the wrong box).
+  // The pinch preview is a CSS transform on the <img> itself, not
+  // on the clip wrapper: the wrapper IS the window (it is laid out
+  // exactly over the displayed image), so scaling the wrapper scaled
+  // the window too — the whole browser shrank and grew with the
+  // pinch (video 2026-12-09, ~47s: the page became a tiny rect in
+  // black on a zoom-out, and grew past the screen on a zoom-in).
+  // Scaling the <img> inside the fixed wrapper zooms only the page
+  // content, clipped by the wrapper's overflow:hidden, and the
+  // window never moves. The transform-origin is the same midpoint
+  // (the <img> fills the wrapper exactly, so the origin math is
+  // unchanged), and contentBox() returns the cached pinch-start box
+  // while a pinch is active, so the mapping never reads the
+  // transformed <img> rect. The frame's natural size (and the
+  // window) can change the box, so lay it out on load, on resize,
+  // and when a pinch starts — but NEVER while a preview transform
+  // is applied: getBoundingClientRect then returns the TRANSFORMED
+  // rect, and laying out from it compounds the scale on every frame
+  // load and pointermove until the image flies off-screen (black
+  // frame, floating white rect mid-pinch, and a release move mapped
+  // through the wrong box).
   function layoutFrameClip() {
     if (!frameClip) return;
     if (pinch) return; // a preview transform is applied: the
@@ -268,9 +288,23 @@
   // the fingers never left the glass — and the next move continues
   // from the fingers' real positions.
   function restartPointers() {
-    // No finger down: nothing to re-start.
-    if (activePointers.size === 0) return;
     if (pinch) clearPinchPreview();
+    // No finger down in our map — but on a RECONNECT Chrome may
+    // still have one (a touchEnd lost in the drop leaves a finger
+    // down in Chrome while our map is empty, and the next tap would
+    // then become a two-finger pinch: the freeze the owner
+    // reported). Clear it with one empty touchCancel, which frees
+    // the stuck point (proven on real Chrome, 2026-12-09: an empty
+    // touchEnd and an empty touchCancel both free a phantom point;
+    // a cancel ends the touch without clicking it). If no touch is
+    // down Chrome answers an error, which the relay drops. On the
+    // FIRST open there is nothing to clear, so nothing is sent.
+    if (activePointers.size === 0) {
+      if (everConnected) {
+        send({ type: "touch", kind: "touchCancel", points: [] });
+      }
+      return;
+    }
     // touchCancel carries no points (CDP contract): one empty
     // cancel ends every touch Chrome has, then the still-down
     // fingers start again at their current positions.
@@ -317,6 +351,7 @@
       // A finger still down when the socket comes back keeps working:
       // re-start it in Chrome at its current position.
       restartPointers();
+      everConnected = true;
     };
 
     sock.onmessage = function (ev) {
@@ -361,6 +396,12 @@
         if (Array.isArray(msg.tabs)) {
           tabs = msg.tabs;
           renderTabs();
+        }
+        // Two-way zoom sync: a pinch (or the relay) changed the page
+        // scale — move the slider to match. Not while the user is
+        // dragging the slider, or the two would fight.
+        if (typeof msg.pageScale === "number" && !zoomDragging) {
+          updateZoomSlider(scaleToZoomValue(msg.pageScale));
         }
       }
     };
@@ -464,9 +505,9 @@
     // the wrapper is laid out over the true, untransformed frame,
     // so the cache below measures the real content box.
     pinch = null;
-    if (frameClip) {
-      frameClip.style.transform = "";
-      frameClip.style.transformOrigin = "";
+    if (frame) {
+      frame.style.transform = "";
+      frame.style.transformOrigin = "";
     }
     layoutFrameClip();
     pinch = {
@@ -482,11 +523,12 @@
   }
 
   // The local preview: the exact zoom the fingers are asking for,
-  // as a CSS transform on the clip wrapper (scale = current finger
-  // ratio, origin = current midpoint), clipped to the displayed
-  // image so the black bars never scale. Cleared on release.
+  // as a CSS transform on the <img> (scale = current finger
+  // ratio, origin = current midpoint), clipped to the fixed window
+  // by the wrapper's overflow:hidden so the black bars never scale
+  // and the window itself never moves. Cleared on release.
   function updatePinchPreview() {
-    if (!pinch || !frameClip || activePointers.size < 2 || !pinch.box) return;
+    if (!pinch || !frame || activePointers.size < 2 || !pinch.box) return;
     var list = [];
     activePointers.forEach(function (p) { list.push(p); });
     var a = list[0], b = list[1];
@@ -499,21 +541,21 @@
     // geometry and the origin stay put while the fingers move, and
     // only the scale follows the ratio.
     var box = pinch.box;
-    frameClip.style.transformOrigin =
+    frame.style.transformOrigin =
       (midX - box.ox) + "px " + (midY - box.oy) + "px";
-    frameClip.style.transform = "scale(" + ratio + ")";
+    frame.style.transform = "scale(" + ratio + ")";
   }
 
   function clearPinchPreview() {
     pinch = null;
-    if (frameClip) {
-      frameClip.style.transform = "";
-      frameClip.style.transformOrigin = "";
-      // The transform is gone, so the measurement is the true box
-      // again: restore the wrapper geometry the preview may have
-      // left behind, so the frame sits exactly where it started.
-      layoutFrameClip();
+    if (frame) {
+      frame.style.transform = "";
+      frame.style.transformOrigin = "";
     }
+    // The transform is gone, so the measurement is the true box
+    // again: restore the wrapper geometry the preview may have
+    // left behind, so the frame sits exactly where it started.
+    layoutFrameClip();
   }
 
   // End a pinch: apply the zoom in ONE move on release. Sequence:
@@ -575,6 +617,90 @@
     // The finger still down keeps working as a single touch.
     send({ type: "touch", kind: "touchStart",
       points: [{ id: remaining.id, x: b.x, y: b.y }] });
+  }
+
+  // Zoom slider (0-100), bottom-to-top: 0 is normal (scale 1),
+  // 100 is the cap (scale 3). Logarithmic, so the steps feel even:
+  // scale = 3^(v/100), so 50 is ~1.73. The slider is a slim strip
+  // on the right edge of the frame; dragging it sets the scale
+  // directly on the relay (Emulation.setPageScaleFactor — the same
+  // exact set the pinch correction uses, not a gesture). A pinch
+  // updates the slider back through the state message's pageScale,
+  // so the two stay in sync. Tapping the value bubble resets to 0.
+  var ZOOM_MAX_SCALE = 3;
+  var zoomDragging = false;
+
+  function zoomValueToScale(v) {
+    return Math.pow(ZOOM_MAX_SCALE, Math.max(0, Math.min(100, v)) / 100);
+  }
+
+  function scaleToZoomValue(scale) {
+    if (!Number.isFinite(scale) || scale <= 1) return 0;
+    var v = 100 * Math.log(scale) / Math.log(ZOOM_MAX_SCALE);
+    return Math.max(0, Math.min(100, Math.round(v)));
+  }
+
+  // Move the thumb and the value label to v (0-100). Returns the
+  // clamped value. Never sends: the caller decides.
+  function updateZoomSlider(v) {
+    v = Math.max(0, Math.min(100, Math.round(v)));
+    if (zoomThumb) zoomThumb.style.bottom = v + "%";
+    if (zoomValue) zoomValue.textContent = String(v);
+    return v;
+  }
+
+  function sendZoom(v) {
+    send({ type: "zoom", value: updateZoomSlider(v) });
+  }
+
+  // The slider value under a pointer: 0 at the bottom of the track,
+  // 100 at the top.
+  function zoomValueFromEvent(ev) {
+    if (!zoomTrack) return 0;
+    var r = zoomTrack.getBoundingClientRect();
+    if (!r || r.height <= 0) return 0;
+    var v = 100 * (1 - (ev.clientY - r.top) / r.height);
+    return Math.max(0, Math.min(100, v));
+  }
+
+  if (zoomSlider) {
+    zoomSlider.addEventListener("pointerdown", function (ev) {
+      // A drag on the slider must not reach the page (or the page
+      // would scroll under the finger while the zoom changes).
+      ev.preventDefault();
+      ev.stopPropagation();
+      zoomDragging = true;
+      try { zoomSlider.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      sendZoom(zoomValueFromEvent(ev));
+    });
+    zoomSlider.addEventListener("pointermove", function (ev) {
+      if (!zoomDragging) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      sendZoom(zoomValueFromEvent(ev));
+    });
+    zoomSlider.addEventListener("pointerup", function (ev) {
+      if (!zoomDragging) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      zoomDragging = false;
+      sendZoom(zoomValueFromEvent(ev));
+    });
+    zoomSlider.addEventListener("pointercancel", function () {
+      zoomDragging = false;
+    });
+  }
+  if (zoomValue) {
+    // A tap on the value bubble is a reset, not a drag: it must not
+    // start the slider's pointerdown (which would set the zoom from
+    // the tap's height instead).
+    zoomValue.addEventListener("pointerdown", function (ev) {
+      ev.stopPropagation();
+    });
+    zoomValue.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      sendZoom(0);
+    });
   }
 
   // A pointer whose up was lost (capture lost, socket dropped, page
