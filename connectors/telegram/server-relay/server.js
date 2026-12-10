@@ -1677,6 +1677,38 @@ async function readPageScale(tab) {
 // corrected move is only a gesture for immediate feedback — it can
 // never land exactly, because the live probe (2026-12-09, real
 // Chrome via Notte) proved the move's scale factor f(r) depends on
+// Keep an anchor point fixed on screen across a scale change
+// (row 60, round 4 stage 3): Emulation.setPageScaleFactor anchors
+// the visual viewport at the current scroll offset (top-left), so
+// a zoom magnifies toward the top-left and the content under the
+// fingers (or the centre) drifts away. To keep a point fixed,
+// scroll by the amount the anchor moves. The anchor is at frame
+// (ax, ay) — frame coords are 1280x900, and a frame point is page
+// (scrollX + ax/S, scrollY + ay/S) — so across a change from
+// S_old to S_new the scroll must change by ax*(1/S_old - 1/S_new)
+// (and the same for y). window.scrollBy is relative, so the relay
+// never needs the current scroll offset, and the scroll is sent
+// after the scale set (ordered on the socket), so it lands at the
+// new scale. Fire-and-forget: a slow remote Chrome must not
+// serialise the live stream. If the page cannot scroll that far
+// (short page, page edge) the scroll clamps and the anchor is
+// only partly fixed — the same limit native Chrome has.
+function anchorScroll(tab, fromScale, toScale, ax, ay) {
+  if (!tab || !Number.isFinite(fromScale) || !Number.isFinite(toScale)
+      || fromScale <= 0 || toScale <= 0 || fromScale === toScale) return;
+  if (!Number.isFinite(ax) || !Number.isFinite(ay)) return;
+  const x = Math.max(0, Math.min(1280, ax));
+  const y = Math.max(0, Math.min(900, ay));
+  const dx = Math.round(x * (1 / fromScale - 1 / toScale) * 100) / 100;
+  const dy = Math.round(y * (1 / fromScale - 1 / toScale) * 100) / 100;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+  if (dx === 0 && dy === 0) return;
+  tab.cdp.send("Runtime.evaluate", {
+    expression: `window.scrollBy(${dx}, ${dy})`,
+    returnByValue: true,
+  }).catch(() => {});
+}
+
 // the finger distance AND on the starting scale: from scale 1,
 // f(1.5) = 1.15 at d0=100, 1.30 at d0=200, 1.36 at d0=300; from
 // scale 2 the same ratios land 5-13% higher again. No constant
@@ -2717,15 +2749,27 @@ wss.on("connection", async (ws, req) => {
         // socket, so the latest scale still wins. lastPageScale is
         // updated optimistically so the coordinate division and
         // the slider stay in sync; the release correction sets the
-        // exact final scale.
+        // exact final scale. The anchor is the fingers' midpoint
+        // (frame coords, sent by the client — row 60): keep that
+        // page point fixed instead of magnifying toward the
+        // top-left. An older client sends no midpoint; fall back
+        // to the viewport centre.
         const ratio = Number(msg.ratio);
         if (!session.pinch || !Number.isFinite(ratio) || ratio <= 0) return;
         const from = session.pinch.fallback;
         if (!Number.isFinite(from) || from <= 0) return;
         const target = Math.max(1, from * ratio);
+        const mx = Number(msg.midX);
+        const my = Number(msg.midY);
+        const ax = Number.isFinite(mx) ? mx : 640;
+        const ay = Number.isFinite(my) ? my : 450;
+        const prev = session.lastPageScale;
         tab.cdp.send("Emulation.setPageScaleFactor", {
           pageScaleFactor: target,
         }).catch(() => {});
+        if (Number.isFinite(prev) && prev > 0 && prev !== target) {
+          anchorScroll(tab, prev, target, ax, ay);
+        }
         session.lastPageScale = target;
         // The slider follows the pinch live: a minimal state
         // carrying only the scale (no tabs/URL, so the client
@@ -2740,23 +2784,33 @@ wss.on("connection", async (ws, req) => {
         // the same exact set the pinch correction uses, not a
         // gesture. Out-of-range values are clamped, not rejected,
         // so a drag past the track's end still lands on the cap.
+        // Fire-and-forget (row 59): the old handler awaited the
+        // scale set AND a screenshot per move, so the page updated
+        // in ~0.2s jumps behind the smooth local slider. Now the
+        // scale is set without waiting (sends are ordered, so the
+        // latest wins) and the screencast delivers the frame — the
+        // same approach as the live pinch zoom. The anchor is the
+        // viewport centre (row 60): scroll by the amount the
+        // centre moves, so the zoom stays centred instead of
+        // magnifying toward the top-left.
         const v = Number(msg.value);
         if (!Number.isFinite(v)) return;
         const clampedV = Math.max(0, Math.min(100, v));
         const scale = Math.pow(3, clampedV / 100);
-        try {
-          await tab.cdp.send("Emulation.setPageScaleFactor", {
-            pageScaleFactor: scale,
-          });
-          session.lastPageScale = scale;
-        } catch (err) {
-          log(`zoom failed ${session.id}: ${err.message || err}`);
-          return;
+        const from = session.lastPageScale;
+        if (!Number.isFinite(from) || from <= 0) return;
+        if (scale === from) return;
+        tab.cdp.send("Emulation.setPageScaleFactor", {
+          pageScaleFactor: scale,
+        }).catch(() => {});
+        anchorScroll(tab, from, scale, 640, 450);
+        session.lastPageScale = scale;
+        // Minimal state so the slider stays in sync (no tabs/URL,
+        // no screenshot — the screencast delivers the frame).
+        const scaleState = JSON.stringify({ type: "state", pageScale: scale });
+        for (const viewer of session.viewers) {
+          if (viewer.readyState === WebSocket.OPEN) viewer.send(scaleState);
         }
-        // A zoomed page may be fully static: one screenshot so the
-        // view updates, and state so the slider stays in sync.
-        sendFirstFrame(tab, session.viewers);
-        broadcastState(session);
       } else if (msg.type === "wheel") {
         const deltaX = Number(msg.deltaX) || 0;
         const deltaY = Number(msg.deltaY) || 0;

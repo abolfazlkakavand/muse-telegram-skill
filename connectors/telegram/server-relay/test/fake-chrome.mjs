@@ -203,6 +203,16 @@ export async function startFakeChrome(opts = {}) {
         result = { result: { value: activeElementIsTextField } };
       } else if (expr.includes("visualViewport.scale")) {
         result = { result: { value: target.pageScale } };
+      } else if (expr.includes("scrollBy")) {
+        // window.scrollBy(dx, dy): apply it to the target's scroll
+        // offset (clamped at 0, like a real page edge) so tests can
+        // read back where a zoom's anchor scroll landed.
+        const m = /scrollBy\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/.exec(expr);
+        if (m) {
+          target.scrollX = Math.max(0, target.scrollX + parseFloat(m[1]));
+          target.scrollY = Math.max(0, target.scrollY + parseFloat(m[2]));
+        }
+        result = { result: { value: undefined } };
       } else {
         result = { result: { value: { url: target.url, title: target.title } } };
       }
@@ -320,6 +330,7 @@ export async function startFakeChrome(opts = {}) {
         id: targetId, url: "about:blank", title: "", ws: null,
         browserWs: null, sessionId: null, screencastOn: false,
         fetchEnabled: false, pageScale: 1, pinch: null,
+        scrollX: 0, scrollY: 0,
         history: [newHistoryEntry("about:blank")], historyIndex: 0,
       });
       result = { targetId };
@@ -383,7 +394,7 @@ export async function startFakeChrome(opts = {}) {
     const id = crypto.randomUUID();
     targets.set(id, {
       id, url, title: titleFor(url), ws: null, screencastOn: false,
-      pageScale: 1, pinch: null,
+      pageScale: 1, pinch: null, scrollX: 0, scrollY: 0,
       history: [newHistoryEntry("about:blank")], historyIndex: 0,
     });
     const targetInfo = {
@@ -487,7 +498,7 @@ export async function startFakeChrome(opts = {}) {
         const id = crypto.randomUUID();
         targets.set(id, {
           id, url: "about:blank", title: "", ws: null, screencastOn: false,
-          pageScale: 1, pinch: null,
+          pageScale: 1, pinch: null, scrollX: 0, scrollY: 0,
           // Real Chrome keeps the initial about:blank as a history
           // entry: a fresh tab's history is [about:blank], and the
           // first navigation appends after it — it is not replaced,

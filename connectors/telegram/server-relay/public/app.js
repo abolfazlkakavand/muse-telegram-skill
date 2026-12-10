@@ -187,9 +187,57 @@
     frameClip.style.top = (b.oy - v.top) + "px";
     frameClip.style.width = b.w + "px";
     frameClip.style.height = b.h + "px";
+    layoutZoomSlider();
   }
   frame.addEventListener("load", layoutFrameClip);
   window.addEventListener("resize", layoutFrameClip);
+
+  // The zoom slider lives OUTSIDE the frame (row 61): it sat on
+  // the frame's right edge, where the hand lands, overlapping the
+  // page. Now it sits in the black letterbox around the frame — a
+  // horizontal bar below the frame (portrait, where the bars are
+  // top/bottom) or a vertical bar to the frame's right (landscape,
+  // where the bars are left/right). If the frame fills the view
+  // there is no room and it hides (pinch still zooms). Laid out
+  // with the frame, so it moves with the frame and never overlaps
+  // it. zoomSliderHorizontal tells the drag/value code which way
+  // the track runs.
+  var zoomSliderHorizontal = false;
+
+  function layoutZoomSlider() {
+    if (!zoomSlider || !view) return;
+    var v = view.getBoundingClientRect();
+    var b = contentBox();
+    var frameRight = b.ox + b.w;
+    var frameBottom = b.oy + b.h;
+    var viewRight = v.left + v.width;
+    var viewBottom = v.top + v.height;
+    var bottomBar = viewBottom - frameBottom;
+    var rightBar = viewRight - frameRight;
+    zoomSlider.classList.remove("zoom-horizontal", "zoom-vertical");
+    if (bottomBar >= 56) {
+      // Horizontal bar below the frame.
+      zoomSliderHorizontal = true;
+      zoomSlider.classList.add("zoom-horizontal");
+      zoomSlider.style.display = "flex";
+      zoomSlider.style.left = (b.ox - v.left) + "px";
+      zoomSlider.style.top = (frameBottom - v.top + 8) + "px";
+      zoomSlider.style.width = b.w + "px";
+      zoomSlider.style.height = "48px";
+    } else if (rightBar >= 40) {
+      // Vertical bar to the frame's right.
+      zoomSliderHorizontal = false;
+      zoomSlider.classList.add("zoom-vertical");
+      zoomSlider.style.display = "flex";
+      zoomSlider.style.left = (frameRight - v.left + 6) + "px";
+      zoomSlider.style.top = (b.oy - v.top) + "px";
+      zoomSlider.style.width = "30px";
+      zoomSlider.style.height = b.h + "px";
+    } else {
+      zoomSlider.style.display = "none";
+    }
+  }
+  layoutZoomSlider();
 
   // A pointer on the black letterbox bars (outside the displayed
   // image) is not a tap on the page: ignore it instead of clamping
@@ -467,8 +515,10 @@
   // feedback — the old preview scaled the <img> and shrank the
   // whole page to a small rect in black (row 57). On release the
   // relay sets the EXACT final scale (the round-2 correction).
-  // The pivot is the viewport centre for now (setPageScaleFactor
-  // anchors at the scroll offset — row 60, stage 3).
+  // The pivot is the fingers' midpoint (row 60, stage 3): the
+  // client sends it with each live update and the relay scrolls
+  // to keep that page point fixed, instead of magnifying toward
+  // the top-left (setPageScaleFactor anchors at the scroll offset).
 
   // Pinch state, set when the second finger goes down: the start
   // distance (screen px). The ratio is measured from it.
@@ -566,10 +616,20 @@
   }
 
   // Move the thumb and the value label to v (0-100). Returns the
-  // clamped value. Never sends: the caller decides.
+  // clamped value. Never sends: the caller decides. The thumb
+  // moves along the track: left-to-right when the slider is
+  // horizontal (below the frame), bottom-to-top when vertical.
   function updateZoomSlider(v) {
     v = Math.max(0, Math.min(100, Math.round(v)));
-    if (zoomThumb) zoomThumb.style.bottom = v + "%";
+    if (zoomThumb) {
+      if (zoomSliderHorizontal) {
+        zoomThumb.style.left = v + "%";
+        zoomThumb.style.bottom = "";
+      } else {
+        zoomThumb.style.bottom = v + "%";
+        zoomThumb.style.left = "";
+      }
+    }
     if (zoomValue) zoomValue.textContent = String(v);
     return v;
   }
@@ -578,12 +638,27 @@
     send({ type: "zoom", value: updateZoomSlider(v) });
   }
 
-  // The slider value under a pointer: 0 at the bottom of the track,
-  // 100 at the top.
+  // Throttle for the slider sends during a drag (row 59): the
+  // thumb/value update locally on every move (smooth 60fps UI),
+  // but the relay only gets a new value ~30/sec — the old code
+  // sent every pointermove and the relay awaited a scale set AND
+  // a screenshot for each, so the page lagged in ~0.2s jumps.
+  // Reset on pointerdown, so the first move of a drag goes out
+  // at once; pointerup always sends the final value.
+  var lastZoomSend = 0;
+
+  // The slider value under a pointer: 0 at the left of the track
+  // (horizontal) or the bottom (vertical), 100 at the other end.
   function zoomValueFromEvent(ev) {
     if (!zoomTrack) return 0;
     var r = zoomTrack.getBoundingClientRect();
-    if (!r || r.height <= 0) return 0;
+    if (!r) return 0;
+    if (zoomSliderHorizontal) {
+      if (r.width <= 0) return 0;
+      return Math.max(0, Math.min(100,
+        100 * (ev.clientX - r.left) / r.width));
+    }
+    if (r.height <= 0) return 0;
     var v = 100 * (1 - (ev.clientY - r.top) / r.height);
     return Math.max(0, Math.min(100, v));
   }
@@ -595,6 +670,7 @@
       ev.preventDefault();
       ev.stopPropagation();
       zoomDragging = true;
+      lastZoomSend = Date.now();
       try { zoomSlider.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
       sendZoom(zoomValueFromEvent(ev));
     });
@@ -602,7 +678,13 @@
       if (!zoomDragging) return;
       ev.preventDefault();
       ev.stopPropagation();
-      sendZoom(zoomValueFromEvent(ev));
+      // Local UI first (smooth), then send at most ~30/sec.
+      var v = updateZoomSlider(zoomValueFromEvent(ev));
+      var now = Date.now();
+      if (now - lastZoomSend >= 33) {
+        lastZoomSend = now;
+        send({ type: "zoom", value: v });
+      }
     });
     zoomSlider.addEventListener("pointerup", function (ev) {
       if (!zoomDragging) return;
@@ -772,7 +854,9 @@
       // scale = pinch-start scale * ratio, so the page follows the
       // fingers. The ratio is computed from the stored positions
       // (updated above), so a throttled move still leaves the
-      // latest ratio for the next live update.
+      // latest ratio for the next live update. The midpoint goes
+      // along (frame coords, row 60): the relay keeps that page
+      // point fixed instead of magnifying toward the top-left.
       if (pinch && activePointers.size >= 2) {
         if (t - lastPinchZoom >= 33) {
           lastPinchZoom = t;
@@ -781,7 +865,12 @@
           var pa = pinchList[0], pb = pinchList[1];
           var dLive = Math.hypot(pa.sx - pb.sx, pa.sy - pb.sy);
           var ratioLive = pinch.d0 > 0 ? dLive / pinch.d0 : 1;
-          send({ type: "pinchZoom", ratio: ratioLive });
+          var mid = viewPoint({
+            clientX: (pa.sx + pb.sx) / 2,
+            clientY: (pa.sy + pb.sy) / 2,
+          });
+          send({ type: "pinchZoom", ratio: ratioLive,
+            midX: mid.x, midY: mid.y });
         }
         return;
       }

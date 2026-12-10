@@ -87,18 +87,29 @@
      the window itself (the whole browser shrank and grew with the
      pinch). The black letterbox bars are outside this wrapper, so
      scaling the <img> never touches them. */
-  /* Zoom slider: a slim vertical control on the right edge of the
-     frame, inside the clip wrapper — so it sits on the frame, moves
-     with it, and never scales with the <img>. Drag bottom-to-top:
-     0 at the bottom (normal, scale 1), 100 at the top (scale 3,
-     the cap). Pointer events only on the slider itself; the rest
-     of the frame still gets touches. The value bubble is a button:
-     tap it to reset to 0. */
+  /* Zoom slider: it used to sit on the right edge of the frame,
+     inside the clip wrapper — where the hand lands, overlapping
+     the page (row 61). Now it lives OUTSIDE the frame, in the
+     black letterbox around it (laid out by layoutZoomSlider in
+     app.js): a horizontal bar below the frame in portrait, a
+     vertical bar to the frame's right in landscape. It is
+     positioned by JS (left/top/width/height inline), so the CSS
+     only lays out its inside — the track runs left-to-right when
+     horizontal, bottom-to-top when vertical. Drag it to zoom
+     (0 = scale 1, 100 = scale 3, the cap). The value bubble is a
+     button: tap it to reset to 0. */
   #zoom-slider {
-    position: absolute; right: 0; top: 0; bottom: 0; width: 30px;
-    z-index: 5; display: flex; flex-direction: column;
-    align-items: center; padding: 6px 0; touch-action: none;
-    background: linear-gradient(to left, rgba(0,0,0,0.35), rgba(0,0,0,0));
+    position: absolute; z-index: 5; display: none;
+    touch-action: none;
+    background: rgba(0,0,0,0.35); border-radius: 12px;
+  }
+  #zoom-slider.zoom-horizontal {
+    display: flex; flex-direction: row; align-items: center;
+    padding: 0 10px;
+  }
+  #zoom-slider.zoom-vertical {
+    display: flex; flex-direction: column; align-items: center;
+    padding: 6px 0;
   }
   #zoom-value {
     flex: none; min-width: 26px; height: 22px; padding: 0 3px;
@@ -106,14 +117,24 @@
     color: #fff; font-size: 12px; cursor: pointer;
   }
   #zoom-track {
-    position: relative; flex: 1; width: 4px; margin: 8px 0 4px;
-    border-radius: 2px; background: rgba(255,255,255,0.35);
+    position: relative; border-radius: 2px;
+    background: rgba(255,255,255,0.35);
+  }
+  #zoom-slider.zoom-horizontal #zoom-track {
+    flex: 1; height: 4px; margin: 0 8px;
+  }
+  #zoom-slider.zoom-vertical #zoom-track {
+    flex: 1; width: 4px; margin: 8px 0 4px;
   }
   #zoom-thumb {
-    position: absolute; left: 50%; bottom: 0%;
-    width: 18px; height: 18px; border-radius: 50%;
+    position: absolute; width: 18px; height: 18px; border-radius: 50%;
     background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.6);
-    transform: translate(-50%, 50%);
+  }
+  #zoom-slider.zoom-horizontal #zoom-thumb {
+    top: 50%; left: 0%; transform: translate(-50%, -50%);
+  }
+  #zoom-slider.zoom-vertical #zoom-thumb {
+    left: 50%; bottom: 0%; transform: translate(-50%, 50%);
   }
   #frame-clip { position: absolute; overflow: hidden; left: 0; top: 0; width: 100%; height: 100%; }
   #frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; display: block; }
@@ -150,7 +171,8 @@
   </div>
   <div id="status"><span id="state">… وصل شدن</span><span id="who"></span></div>
   <div id="view">
-    <div id="frame-clip"><img id="frame" alt=""><div id="zoom-slider"><button id="zoom-value" type="button" title="بازنشانی زوم">0</button><div id="zoom-track"><div id="zoom-thumb"></div></div></div></div>
+    <div id="frame-clip"><img id="frame" alt=""></div>
+    <div id="zoom-slider"><button id="zoom-value" type="button" title="بازنشانی زوم">0</button><div id="zoom-track"><div id="zoom-thumb"></div></div></div>
     <div id="hint">در حال وصل شدن به مرورگر…</div>
     <input id="kbd" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" dir="ltr" lang="en" inputmode="text">
   </div>
