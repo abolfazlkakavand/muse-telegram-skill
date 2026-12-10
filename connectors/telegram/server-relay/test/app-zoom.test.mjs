@@ -1,12 +1,16 @@
-// Client-side zoom-slider tests for public/app.js: a slim vertical
-// slider on the right edge of the frame (0-100, bottom-to-top,
-// logarithmic scale = 3^(v/100), so 0 -> 1, 50 -> ~1.73, 100 -> 3).
-// Dragging it sends {type:"zoom", value} to the relay, which sets
-// the exact scale with Emulation.setPageScaleFactor (the same exact
-// set the pinch correction uses, not a gesture). A pinch updates
-// the slider back through the state message's pageScale, so the two
-// stay in sync. Tapping the value bubble resets to 0. A drag on
-// the slider must never reach the page (no touch is sent).
+// Client-side zoom-slider tests for public/app.js: the slider
+// lives OUTSIDE the frame, in the black letterbox around it
+// (row 61) — a horizontal bar below the frame in portrait, a
+// vertical bar to the frame's right in landscape (0-100,
+// logarithmic scale = 3^(v/100), so 0 -> 1, 50 -> ~1.73, 100
+// -> 3). Dragging it sends {type:"zoom", value} to the relay,
+// which sets the exact scale with Emulation.setPageScaleFactor
+// (the same exact set the pinch correction uses, not a gesture).
+// The sends are throttled to ~30/sec during a drag (row 59) —
+// the thumb/value still update on every move. A pinch updates
+// the slider back through the state message's pageScale, so the
+// two stay in sync. Tapping the value bubble resets to 0. A drag
+// on the slider must never reach the page (no touch is sent).
 // app.js runs in a browser, so this file loads it in a vm context
 // with a minimal DOM stub.
 import { test } from "node:test";
@@ -52,6 +56,7 @@ function makeElement(id) {
 }
 
 function loadApp() {
+  const clock = { now: 1_000_000 };
   const elements = {};
   const documentStub = {
     getElementById(id) {
@@ -85,7 +90,7 @@ function loadApp() {
       host: "127.0.0.1",
     },
     WebSocket: FakeSocket,
-    Date: { now: () => 1_000_000 },
+    Date: { now: () => clock.now },
     setTimeout,
     clearTimeout,
     URLSearchParams,
@@ -97,7 +102,7 @@ function loadApp() {
   assert.ok(ws, "app.js should open a WebSocket on load");
   ws.readyState = 1;
   if (ws.onopen) ws.onopen();
-  return { elements, ws };
+  return { clock, elements, ws };
 }
 
 function sentZoom(ws) {
@@ -129,9 +134,9 @@ function stateMessage(ws, pageScale) {
   }) });
 }
 
-// The slider exists in the page: markup inside the frame wrapper
-// (so it sits on the frame and never scales with the <img>), with
-// its value bubble, track and thumb.
+// The slider exists in the page: outside the frame wrapper
+// (row 61 — it sat on the frame's right edge, where the hand
+// lands), with its value bubble, track and thumb.
 test("the zoom slider markup is in the page", () => {
   assert.ok(INDEX_HTML.includes('id="zoom-slider"'),
     "index.html must have the zoom slider");
@@ -141,17 +146,18 @@ test("the zoom slider markup is in the page", () => {
     "index.html must have the zoom track");
   assert.ok(INDEX_HTML.includes('id="zoom-thumb"'),
     "index.html must have the zoom thumb");
-  // Inside the frame wrapper (on the frame, not floating elsewhere).
-  const clipAt = INDEX_HTML.indexOf('id="frame-clip"');
-  const sliderAt = INDEX_HTML.indexOf('id="zoom-slider"');
-  assert.ok(clipAt >= 0 && sliderAt > clipAt,
-    "the slider must be inside #frame-clip");
+  // Outside the frame wrapper (a sibling of the clip, not inside
+  // it): the clip contains only the img.
+  assert.ok(INDEX_HTML.includes('<div id="frame-clip"><img id="frame" alt=""></div>'),
+    "frame-clip must contain only the img; the slider must be a sibling");
 });
 
 // Dragging the slider sends the value: bottom is 0, top is 100,
-// the middle is 50. The thumb and the value label follow.
+// the middle is 50. The thumb and the value label follow. The
+// sends are throttled to ~30/sec (row 59), so the clock advances
+// between moves.
 test("dragging the slider sends 0 at the bottom, 100 at the top, 50 in the middle", () => {
-  const { elements, ws } = loadApp();
+  const { clock, elements, ws } = loadApp();
   const slider = elements["zoom-slider"];
   const thumb = elements["zoom-thumb"];
   const value = elements["zoom-value"];
@@ -161,11 +167,13 @@ test("dragging the slider sends 0 at the bottom, 100 at the top, 50 in the middl
   assert.equal(thumb.style.bottom, "0%");
   assert.equal(value.textContent, "0");
   // Drag to the middle (value 50).
+  clock.now += 40;
   slider.dispatch("pointermove", sliderEvent(253));
   assert.deepEqual(sentZoom(ws).map((m) => m.value), [0, 50]);
   assert.equal(thumb.style.bottom, "50%");
   assert.equal(value.textContent, "50");
   // Drag to the top (value 100, the cap).
+  clock.now += 40;
   slider.dispatch("pointermove", sliderEvent(0));
   assert.deepEqual(sentZoom(ws).map((m) => m.value), [0, 50, 100]);
   assert.equal(thumb.style.bottom, "100%");

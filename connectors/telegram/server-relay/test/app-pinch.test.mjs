@@ -53,7 +53,14 @@ function makeElement(id) {
     innerHTML: "",
     value: "",
     disabled: false,
-    classList: { add() {}, remove() {} },
+    classList: (() => {
+      const classes = new Set();
+      return {
+        add(c) { classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      };
+    })(),
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
@@ -853,4 +860,166 @@ test("a reconnect sends an empty touchCancel even with no finger down", async ()
   view.dispatch("pointerup", touchEvent(1, 100, 200));
   assert.deepEqual(sentTouches(next).slice(1).map((m) => m.kind),
     ["touchStart", "touchEnd"]);
+});
+
+// Stage 3 (rows 59-61) client tests.
+
+// (row 60) The live pinchZoom carries the fingers' midpoint in
+// frame coords, so the relay can keep that page point fixed.
+// Fingers (90,253) and (270,253) on a 720x506 phone: the midpoint
+// (180,253) on screen is (320,450) in frame coords at the start;
+// moving finger 2 to (360,253) makes the distance 270 (ratio 1.5)
+// and the midpoint (225,253) -> (400,450).
+test("pinchZoom carries the fingers' midpoint in frame coords", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  setPhoneGeometry(frame, 720, 506);
+  view.dispatch("pointerdown", touchEvent(1, 90, 253));
+  view.dispatch("pointerdown", touchEvent(2, 270, 253));
+  clock.now += 40;
+  view.dispatch("pointermove", touchEvent(2, 360, 253));
+  const zooms = sentPinchZooms(ws);
+  assert.equal(zooms.length, 1, `one pinchZoom, got ${zooms.length}`);
+  assert.ok(Math.abs(zooms[0].ratio - 1.5) < 0.001,
+    `ratio ${zooms[0].ratio}, want 1.5`);
+  assert.equal(zooms[0].midX, 400, `midX ${zooms[0].midX}, want 400`);
+  assert.equal(zooms[0].midY, 450, `midY ${zooms[0].midY}, want 450`);
+});
+
+function sliderEvent(clientX, clientY) {
+  return { pointerId: 1, clientX, clientY,
+    preventDefault() {}, stopPropagation() {} };
+}
+
+function sentZooms(ws) {
+  return ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "zoom");
+}
+
+// (row 61) On a portrait phone the slider sits BELOW the frame,
+// in the black letterbox — never on the page. And the HTML puts
+// it outside the frame-clip (a sibling), not inside it.
+test("the slider sits below the frame in portrait, not on it", () => {
+  const { elements } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  const slider = elements["zoom-slider"];
+  view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 382, height: 854 });
+  setPhoneGeometry(frame, 382, 854);
+  frame.dispatch("load", {});
+  // The frame (720x506 image in a 382x854 view) is 382 wide and
+  // ~268 tall, centred: its bottom is ~561, the view is 854.
+  const s = Math.min(382 / 720, 854 / 506);
+  const frameBottom = (854 - 506 * s) / 2 + 506 * s;
+  assert.equal(slider.style.display, "flex",
+    "the slider must be visible on a portrait phone");
+  assert.ok(slider.classList.contains("zoom-horizontal"),
+    "the slider must be horizontal below the frame");
+  const top = parseFloat(slider.style.top);
+  const left = parseFloat(slider.style.left);
+  const width = parseFloat(slider.style.width);
+  const height = parseFloat(slider.style.height);
+  assert.ok(top >= frameBottom - 0.01 && top <= frameBottom + 10,
+    `slider top ${top} must sit just below the frame bottom ${frameBottom}`);
+  assert.ok(left >= -0.01 && left + width <= 382 + 0.01,
+    `slider must fit the view width, got left ${left} width ${width}`);
+  assert.ok(top + height <= 854 + 0.01,
+    `slider bottom ${top + height} must fit the view height 854`);
+  // And the HTML: the frame-clip contains only the img — the
+  // slider is a sibling of the clip, not a child of it.
+  const html = fs.readFileSync(
+    path.join(__dirname, "..", "public", "index.html"), "utf8");
+  assert.ok(html.includes('<div id="frame-clip"><img id="frame" alt=""></div>'),
+    "frame-clip must contain only the img; the slider must be a sibling");
+});
+
+// (row 61) On a landscape phone the bars are left/right, so the
+// slider goes vertical to the frame's right — still outside it.
+test("the slider sits to the frame's right in landscape", () => {
+  const { elements } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  const slider = elements["zoom-slider"];
+  view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 854, height: 382 });
+  setPhoneGeometry(frame, 854, 382);
+  frame.dispatch("load", {});
+  const s = Math.min(854 / 720, 382 / 506);
+  const frameRight = (854 - 720 * s) / 2 + 720 * s;
+  assert.equal(slider.style.display, "flex",
+    "the slider must be visible on a landscape phone");
+  assert.ok(slider.classList.contains("zoom-vertical"),
+    "the slider must be vertical to the frame's right");
+  const left = parseFloat(slider.style.left);
+  const width = parseFloat(slider.style.width);
+  assert.ok(left >= frameRight - 0.01 && left <= frameRight + 10,
+    `slider left ${left} must sit just right of the frame right ${frameRight}`);
+  assert.equal(width, 30, `vertical slider width must be 30, got ${width}`);
+});
+
+// (row 59) A slider drag updates the thumb on every move (smooth
+// local UI) but sends to the relay at most ~30/sec — the old code
+// sent every pointermove. The value comes from the pointer's X
+// on a horizontal slider.
+test("slider drag sends at most ~30/sec but updates the thumb every move", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  const slider = elements["zoom-slider"];
+  const track = elements["zoom-track"];
+  const thumb = elements["zoom-thumb"];
+  const value = elements["zoom-value"];
+  view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 382, height: 854 });
+  setPhoneGeometry(frame, 382, 854);
+  frame.dispatch("load", {});
+  assert.ok(slider.classList.contains("zoom-horizontal"),
+    "the slider must be horizontal for this drag");
+  // The track, as laid out: a horizontal bar.
+  track.getBoundingClientRect = () => ({ left: 40, top: 600, width: 300, height: 4 });
+  slider.dispatch("pointerdown", sliderEvent(40, 600));
+  assert.deepEqual(sentZooms(ws).map((m) => m.value), [0],
+    "pointerdown at the left edge must send zoom 0");
+  // Three rapid moves at the same clock time: the thumb follows
+  // every one, but nothing more is sent (throttled).
+  slider.dispatch("pointermove", sliderEvent(100, 600));
+  slider.dispatch("pointermove", sliderEvent(190, 600));
+  slider.dispatch("pointermove", sliderEvent(280, 600));
+  assert.equal(sentZooms(ws).length, 1,
+    "rapid moves must not send (throttled to ~30/sec)");
+  assert.equal(thumb.style.left, "80%",
+    `thumb must follow the latest move, got ${thumb.style.left}`);
+  assert.equal(value.textContent, "80",
+    `value must follow the latest move, got ${value.textContent}`);
+  // After 40ms the next move sends, and pointerup always sends
+  // the final value.
+  clock.now += 40;
+  slider.dispatch("pointermove", sliderEvent(340, 600));
+  slider.dispatch("pointerup", sliderEvent(340, 600));
+  assert.deepEqual(sentZooms(ws).map((m) => m.value), [0, 100, 100],
+    `sent zooms are ${JSON.stringify(sentZooms(ws).map((m) => m.value))}, want [0, 100, 100]`);
+});
+
+// (row 61) On a vertical slider the value comes from the
+// pointer's height: 0 at the bottom, 100 at the top.
+test("vertical slider value comes from the pointer height", () => {
+  const { clock, elements, ws } = loadApp();
+  const view = elements.view;
+  const frame = elements.frame;
+  const slider = elements["zoom-slider"];
+  const track = elements["zoom-track"];
+  const thumb = elements["zoom-thumb"];
+  view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 854, height: 382 });
+  setPhoneGeometry(frame, 854, 382);
+  frame.dispatch("load", {});
+  assert.ok(slider.classList.contains("zoom-vertical"),
+    "the slider must be vertical for this drag");
+  track.getBoundingClientRect = () => ({ left: 700, top: 100, width: 4, height: 300 });
+  slider.dispatch("pointerdown", sliderEvent(700, 400));
+  assert.deepEqual(sentZooms(ws).map((m) => m.value), [0],
+    "pointerdown at the bottom must send zoom 0");
+  clock.now += 40;
+  slider.dispatch("pointermove", sliderEvent(700, 250));
+  assert.deepEqual(sentZooms(ws).map((m) => m.value), [0, 50],
+    "a move to the middle must send zoom 50");
+  assert.equal(thumb.style.bottom, "50%",
+    `thumb must sit at 50%, got ${thumb.style.bottom}`);
 });
