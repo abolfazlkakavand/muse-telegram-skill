@@ -471,9 +471,17 @@ def _public_notte_browser(nb):
 
 
 def _clear_notte_browser_session():
+    """Clear the Notte session record. The active-browser pointer is
+    cleared too when it points at Notte (either mode): otherwise the
+    pointer keeps saying Notte is open after it was closed, and the
+    next open flow asks about a browser that is already gone
+    (row 53)."""
     with state_lock():
         st = load_state()
         st["notte_browser"] = _blank_notte_browser()
+        ab = st.get("active_browser") or _blank_active_browser()
+        if ab.get("kind") == "notte":
+            st["active_browser"] = _blank_active_browser()
         save_state(st)
 
 
@@ -504,12 +512,24 @@ def _blank_server_browser():
 
 def _clear_server_browser_session():
     """Clear the live session state, keeping the stored relay secret, so
-    the owner never has to paste it again after a session ends."""
+    the owner never has to paste it again after a session ends. The
+    active-browser pointer is cleared too when it points at this
+    session — the own-server live browser, or a Notte-live browser
+    (which runs on the relay session): otherwise the pointer keeps
+    saying the server browser is open after it was closed, and the
+    Notte-open flow asks about a browser that is already gone
+    (row 53). A Notte screenshots pick is untouched: it does not run
+    on the relay, so it stays open."""
     with state_lock():
         st = load_state()
         secret = (st.get("server_browser") or {}).get("secret")
         st["server_browser"] = _blank_server_browser()
         st["server_browser"]["secret"] = secret
+        ab = st.get("active_browser") or _blank_active_browser()
+        if ab.get("kind") == "server" or (
+                ab.get("kind") == "notte"
+                and ab.get("notte_mode") == "live"):
+            st["active_browser"] = _blank_active_browser()
         save_state(st)
 
 

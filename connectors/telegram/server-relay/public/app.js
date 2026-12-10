@@ -94,11 +94,24 @@
   var retries = 0;
   var connected = false;
   var everConnected = false; // the socket has opened at least once
+  var hasFrame = false; // a screencast frame has arrived (row 54)
   var control = "muse";
   var closedByUser = false;
 
   function setStatus(text, cls) {
     stateEl.innerHTML = '<span class="dot ' + (cls || "") + '"></span>' + text;
+  }
+
+  // Row 54: the socket opening only means the relay answered — the
+  // browser itself may still be booting (Notte hands the session
+  // back before its Chrome is ready). Until the first frame arrives
+  // the page is black, so say it is starting instead of "connected".
+  // After a reconnect the last frame is still on screen, so a
+  // socket that already showed a frame goes straight to "connected".
+  function setConnectedStatus() {
+    if (!connected) { setStatus("قطع شد", "user"); return; }
+    if (hasFrame) { setStatus("وصل شد", "on"); return; }
+    setStatus("در حال راه‌اندازی مرورگر…", "");
   }
 
   function setWho() {
@@ -373,7 +386,7 @@
       connected = true;
       retries = 0;
       hint.style.display = "none";
-      setStatus("وصل شد", "on");
+      setConnectedStatus();
       // Prove to the relay that Telegram really opened this page, for
       // this account — only when the relay has initData binding on.
       // initData travels inside the socket message, never in the URL,
@@ -393,6 +406,11 @@
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === "frame" && msg.data) {
         frame.src = "data:image/jpeg;base64," + msg.data;
+        if (!hasFrame) {
+          // First frame: the browser is really showing a page now.
+          hasFrame = true;
+          setConnectedStatus();
+        }
       } else if (msg.type === "show-keyboard") {
         // The relay checked the page: the tap focused a writable
         // field, so open the keyboard. Taps elsewhere never do this.
@@ -416,7 +434,7 @@
       } else if (msg.type === "state") {
         control = msg.control || control;
         setControlUI();
-        setStatus(connected ? "وصل شد" : "قطع شد", connected ? "on" : "user");
+        setConnectedStatus();
         // Grey the back button out when there is no history to go
         // back to, instead of a dead tap with no feedback.
         if (typeof msg.canGoBack === "boolean") {

@@ -65,6 +65,20 @@
 //                    may take minutes to open the WebApp) and while
 //                    the user is only reading. Bounded by the
 //                    session's own max duration, so no extra cost.
+//   REMOTE_READY_MS  default 10000: remote (Notte) sessions only —
+//                    after the tab is wired up, POST /sessions waits
+//                    this long at most for the tab to be ready to
+//                    show a page (document complete), polling every
+//                    REMOTE_READY_POLL_MS (default 500). Notte hands
+//                    the session back before its Chrome is ready, so
+//                    without this the bot says "open" at once and the
+//                    owner stares at a black WebApp (row 54). A slow
+//                    boot never becomes an error: on timeout the
+//                    session is returned anyway and the WebApp shows
+//                    its "starting" state until the first frame.
+//                    The wait stays well under the skill's 15s
+//                    relay timeout, so the create call cannot
+//                    time out and retry (row 25).
 //   ALLOW_LOCAL_CDP_URL  test-only: "1" lets a remote session use a
 //                    loopback ws:// CDP URL (the fake remote Chrome
 //                    in the tests). Never set in production: a
@@ -139,6 +153,14 @@ const SCREENCAST_IDLE_MS = Number(process.env.SCREENCAST_IDLE_MS || 3000);
 const TOKEN_TTL_MS = Number(process.env.TOKEN_TTL_MS || 2 * 60 * 60 * 1000);
 // Remote (Notte) keepalive interval, see startRemoteKeepalive.
 const NOTTE_KEEPALIVE_MS = Number(process.env.NOTTE_KEEPALIVE_MS || 60000);
+// Row 54: how long POST /sessions waits, at most, for a remote tab
+// to be ready to show a page (see waitForRemoteTabReady).
+const REMOTE_READY_MS = Number(process.env.REMOTE_READY_MS || 10000);
+const REMOTE_READY_POLL_MS = Number(process.env.REMOTE_READY_POLL_MS || 500);
+// One readiness probe may not hang the wait: a Chrome that accepts
+// the socket but never answers would otherwise eat the whole budget
+// in a single 15s CDP call.
+const REMOTE_READY_CALL_MS = 2000;
 const AUTH_MAX_FAILURES = Number(process.env.AUTH_MAX_FAILURES || 5);
 const AUTH_WINDOW_MS = Number(process.env.AUTH_WINDOW_MS || 5 * 60 * 1000);
 const AUTH_LOCK_MS = Number(process.env.AUTH_LOCK_MS || 15 * 60 * 1000);
@@ -740,6 +762,40 @@ async function createSession(url, opts = {}) {
 // tab is created. The remote browser itself is never stopped here:
 // closing the session only detaches and closes its targets, and
 // the Notte session's lifecycle belongs to the caller (the skill).
+// Row 54: Notte hands the session back before its Chrome is ready to
+// show a page — the bot says "open" at once and the owner stares at a
+// black WebApp while Chrome boots. Poll the tab until its document is
+// complete and it is past about:blank, so POST /sessions only returns
+// once the browser can actually show the page. Bounded (default 10s):
+// a slow boot is not an error — the session is returned anyway and
+// the WebApp's "starting" state covers the rest. Returns true when
+// the tab proved ready, false on timeout (logged, not fatal).
+async function waitForRemoteTabReady(tab, session) {
+  const deadline = Date.now() + REMOTE_READY_MS;
+  while (Date.now() < deadline) {
+    if (session.closed) return false;
+    try {
+      const res = await Promise.race([
+        tab.cdp.send("Runtime.evaluate", {
+          expression: "({readyState: document.readyState, href: location.href})",
+          returnByValue: true,
+        }),
+        sleep(REMOTE_READY_CALL_MS).then(() => {
+          throw new Error("readiness probe timed out");
+        }),
+      ]);
+      const v = res && res.result && res.result.value;
+      if (v && v.readyState === "complete" && v.href
+          && v.href !== "about:blank") {
+        return true;
+      }
+    } catch { /* not ready yet: keep polling until the deadline */ }
+    await sleep(REMOTE_READY_POLL_MS);
+  }
+  log(`remote tab not ready after ${REMOTE_READY_MS}ms ${session.id}`);
+  return false;
+}
+
 async function createRemoteSession(url, cdpUrl) {
   // Validate the remote endpoint before touching anything else: a
   // bad cdp_url fails fast with 400 and never reaches the browser.
@@ -806,6 +862,10 @@ async function createRemoteSession(url, cdpUrl) {
       }
     };
     const tab = await addRemoteTab(session, url);
+    // Row 54: wait, bounded, until the tab can show a page — the
+    // session is only "open" once Chrome is ready, not when Notte
+    // first hands it back. A timeout is logged, not fatal.
+    await waitForRemoteTabReady(tab, session);
     // Tabs the page opens itself (target=_blank ads) are tracked
     // from here on (see startTargetDiscovery). Fire-and-forget:
     // discovery failing must never break session creation.

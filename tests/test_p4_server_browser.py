@@ -669,6 +669,23 @@ class TestClosemebrowserNative(W):
         self.assertTrue(any("بسته شد" in (s.get("text") or "")
                             for s in self.fake.sent))
 
+    def test_close_clears_active_browser_pointer(self):
+        # Row 53 repro: the server browser was closed, but the pointer
+        # still said "server" — the next Notte open then asked about a
+        # browser that was already gone.
+        self._configure()
+        self._open_session()
+        self.run_cli("active-browser", "set", "--kind", "server")
+        code, res = self._tap_closemebrowser()
+        self.assertEqual(code, 0)
+        self.assertIsNone(tg.load_state()["active_browser"]["kind"])
+        self.assertIsNone(tg.load_state()["server_browser"]["session_id"])
+        # The state no longer claims any browser is open.
+        code, res, _ = self.run_cli("server-browser", "status")
+        self.assertFalse(res["open"])
+        code, res, _ = self.run_cli("active-browser", "status")
+        self.assertIsNone(res["active_browser"]["kind"])
+
     def test_closemebrowser_in_a_group_is_ignored(self):
         self._configure()
         self._open_session()
@@ -679,6 +696,75 @@ class TestClosemebrowserNative(W):
         self.assertEqual(res["event"], "idle")
         self.assertFalse(any("/close" in p for _, p, _, _ in _RelayHandler.seen))
         self.assertEqual(tg.load_state()["server_browser"]["session_id"], "s-1")
+
+
+class TestRow53ClearClearsActiveBrowser(W):
+    """Row 53: clearing a browser session must clear the
+    active-browser pointer when it points at that session — otherwise
+    the next open flow still thinks the closed browser is open."""
+
+    def _set_server_session(self):
+        code, _, _ = self.run_cli(
+            "server-browser", "set", "--session-id", "s-1",
+            "--token", "tok", "--url", "https://example.com")
+        self.assertEqual(code, 0)
+
+    def _set_nofte_session(self):
+        code, _, _ = self.run_cli(
+            "notte-browser", "set", "--session-id", "n-1",
+            "--country", "us", "--url", "https://example.com")
+        self.assertEqual(code, 0)
+
+    def _set_active(self, *args):
+        code, _, _ = self.run_cli("active-browser", "set", *args)
+        self.assertEqual(code, 0)
+
+    def test_server_clear_clears_server_pointer(self):
+        self._set_server_session()
+        self._set_active("--kind", "server")
+        code, _, _ = self.run_cli("server-browser", "clear")
+        self.assertEqual(code, 0)
+        self.assertIsNone(tg.load_state()["active_browser"]["kind"])
+        self.assertIsNone(tg.load_state()["server_browser"]["session_id"])
+
+    def test_server_clear_clears_nofte_live_pointer(self):
+        # A Notte-live browser runs on the relay session: closing the
+        # relay session closes it too, so its pointer must go as well.
+        self._set_server_session()
+        self._set_active("--kind", "notte", "--notte-mode", "live")
+        self.run_cli("server-browser", "clear")
+        self.assertIsNone(tg.load_state()["active_browser"]["kind"])
+
+    def test_server_clear_keeps_nofte_shot_pointer(self):
+        # A Notte screenshots session does not run on the relay: it
+        # stays open when the relay session is cleared.
+        self._set_server_session()
+        self._set_nofte_session()
+        self._set_active("--kind", "notte", "--notte-mode", "shot")
+        self.run_cli("server-browser", "clear")
+        ab = tg.load_state()["active_browser"]
+        self.assertEqual((ab["kind"], ab["notte_mode"]),
+                         ("notte", "shot"))
+        self.assertEqual(tg.load_state()["notte_browser"]["session_id"],
+                         "n-1")
+
+    def test_nofte_clear_clears_nofte_pointer(self):
+        self._set_nofte_session()
+        self._set_active("--kind", "notte", "--notte-mode", "shot")
+        code, _, _ = self.run_cli("notte-browser", "clear")
+        self.assertEqual(code, 0)
+        self.assertIsNone(tg.load_state()["active_browser"]["kind"])
+        self.assertIsNone(tg.load_state()["notte_browser"]["session_id"])
+
+    def test_nofte_clear_keeps_server_pointer(self):
+        self._set_server_session()
+        self._set_nofte_session()
+        self._set_active("--kind", "server")
+        self.run_cli("notte-browser", "clear")
+        self.assertEqual(tg.load_state()["active_browser"]["kind"],
+                         "server")
+        self.assertEqual(tg.load_state()["server_browser"]["session_id"],
+                         "s-1")
 
 
 class TestReadmeServerBrowser(W):
