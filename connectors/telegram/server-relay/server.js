@@ -2502,14 +2502,37 @@ wss.on("connection", async (ws, req) => {
       // mouse kinds and out-of-range values are dropped, coordinates
       // are clamped to the 1280x900 viewport (pointer mapping can
       // round a pixel past the edge), text is capped.
-      const clampCoord = (v, max) => {
+      //
+      // Coordinates arrive in the 1280x900 frame space, but CDP
+      // input coordinates are CSS (layout-viewport) pixels: at page
+      // scale S the layout viewport is 1280/S x 900/S, so every
+      // input coordinate is divided by S before it reaches Chrome —
+      // otherwise a tap at the frame centre lands at the viewport's
+      // bottom-right corner (row 56). At scale 1 the division is a
+      // no-op, so normal-zoom behaviour does not change. The relay
+      // is the only thing that sets the scale (zoom slider, pinch
+      // correction), so lastPageScale tracks it; it starts at 1 and
+      // is reset on navigation. The pinch release move is divided
+      // too, but both of its points by the same (start) scale — the
+      // scale only changes after the release, in the correction —
+      // so the finger-distance ratio Chrome uses for the zoom is
+      // unchanged and the correction still works.
+      const pageScale = (() => {
+        const s = session.lastPageScale;
+        return Number.isFinite(s) && s > 0 ? s : 1;
+      })();
+      // A frame-space coordinate -> a CSS coordinate: divide by the
+      // page scale, round to an integer (the client sends integers),
+      // clamp to the viewport.
+      const cssCoord = (v, max) => {
         const n = Number(v);
         if (!Number.isFinite(n)) return 0;
-        return Math.max(0, Math.min(max, n));
+        return Math.max(0, Math.min(max, Math.round(n / pageScale)));
       };
-      const optCoord = (v, dflt, max) => {
+      const cssOptCoord = (v, dflt, max) => {
         const n = Number(v);
-        return Number.isFinite(n) ? Math.max(0, Math.min(max, n)) : dflt;
+        return Number.isFinite(n)
+          ? Math.max(0, Math.min(max, Math.round(n / pageScale))) : dflt;
       };
       // All driving input goes to the active tab.
       const tab = activeTab(session);
@@ -2521,7 +2544,7 @@ wss.on("connection", async (ws, req) => {
         const b = button || "left";
         if (b !== "left" && b !== "middle" && b !== "right" && b !== "none") return;
         const mouseParams = {
-          type: kind, x: clampCoord(msg.x, 1280), y: clampCoord(msg.y, 900),
+          type: kind, x: cssCoord(msg.x, 1280), y: cssCoord(msg.y, 900),
           button: b,
           clickCount: kind === "mousePressed" || kind === "mouseReleased" ? 1 : 0,
         };
@@ -2557,8 +2580,8 @@ wss.on("connection", async (ws, req) => {
             if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)
                 || !Number.isInteger(p.id)) return;
             touchPoints.push({
-              x: Math.max(0, Math.min(1280, p.x)),
-              y: Math.max(0, Math.min(900, p.y)),
+              x: cssCoord(p.x, 1280),
+              y: cssCoord(p.y, 900),
               id: p.id,
             });
           }
@@ -2566,17 +2589,20 @@ wss.on("connection", async (ws, req) => {
           if (points && points.length > 5) return;
           touchPoints = [];
         }
-        // Pinch zoom is 1:1: the points go to Chrome exactly as the
-        // client sent them — no damping, no per-event cap. The zoom
-        // factor Chrome computes from the finger-distance ratio then
-        // follows the user's own speed, however fast or slow the
-        // pinch is. (The 12% damping cap from row 39 was removed: it
-        // lagged the zoom behind the fingers and then jumped to
-        // catch up.) The client sends no touchMove during a pinch
-        // at all — one corrected move on release — because Chrome's
-        // pinch scale accumulates per move event (live probe
-        // 2026-12-08: 200->300 in 1 move = 1.30, in 10 moves =
-        // 3.01). The relay corrects any residual after the release.
+        // Pinch zoom is 1:1: the points are divided by the current
+        // page scale (both by the same scale, so the finger-distance
+        // ratio — and the zoom — is unchanged) and otherwise go to
+        // Chrome exactly as the client sent them — no damping, no
+        // per-event cap. The zoom factor Chrome computes from the
+        // finger-distance ratio then follows the user's own speed,
+        // however fast or slow the pinch is. (The 12% damping cap
+        // from row 39 was removed: it lagged the zoom behind the
+        // fingers and then jumped to catch up.) The client sends no
+        // touchMove during a pinch at all — one corrected move on
+        // release — because Chrome's pinch scale accumulates per
+        // move event (live probe 2026-12-08: 200->300 in 1 move =
+        // 1.30, in 10 moves = 3.01). The relay corrects any residual
+        // after the release.
         //
         // Pinch bookkeeping happens HERE, in this synchronous prefix
         // — not after the dispatch below: the ws message handler is
@@ -2695,7 +2721,8 @@ wss.on("connection", async (ws, req) => {
             || Math.abs(deltaX) > 10000 || Math.abs(deltaY) > 10000) return;
         await tab.cdp.send("Input.dispatchMouseEvent", {
           type: "mouseWheel",
-          x: optCoord(msg.x, 640, 1280), y: optCoord(msg.y, 450, 900),
+          x: cssOptCoord(msg.x, Math.round(640 / pageScale), 1280),
+          y: cssOptCoord(msg.y, Math.round(450 / pageScale), 900),
           deltaX, deltaY,
         });
       } else if (msg.type === "key") {
