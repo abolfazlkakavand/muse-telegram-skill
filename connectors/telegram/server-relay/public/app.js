@@ -129,15 +129,12 @@
   // the first frame loads the natural size is 0, so fall back to
   // 1280x900.
   //
-  // During a pinch the preview transform is on the <img> itself
-  // (see updatePinchPreview), so getBoundingClientRect would return
-  // the TRANSFORMED rect — and mapping through it would move the
-  // touch points under the fingers. While a pinch is active the
-  // box is the one cached at the pinch start (the true, untransformed
-  // box), so every mapping mid-pinch reads the same box the preview
-  // was built from.
+  // No transform is ever applied to the <img> (the pinch preview
+  // was removed in round 4 stage 2 — the live page zoom IS the
+  // feedback), so getBoundingClientRect always returns the true
+  // rect and the box is measured live every time, including
+  // mid-pinch.
   function contentBox() {
-    if (pinch && pinch.box) return pinch.box;
     var r = frame.getBoundingClientRect();
     var vw = frame.naturalWidth || 1280;
     var vh = frame.naturalHeight || 900;
@@ -168,30 +165,17 @@
     };
   }
 
-  // The pinch preview is a CSS transform on the <img> itself, not
-  // on the clip wrapper: the wrapper IS the window (it is laid out
-  // exactly over the displayed image), so scaling the wrapper scaled
-  // the window too — the whole browser shrank and grew with the
-  // pinch (video 2026-12-09, ~47s: the page became a tiny rect in
-  // black on a zoom-out, and grew past the screen on a zoom-in).
-  // Scaling the <img> inside the fixed wrapper zooms only the page
-  // content, clipped by the wrapper's overflow:hidden, and the
-  // window never moves. The transform-origin is the same midpoint
-  // (the <img> fills the wrapper exactly, so the origin math is
-  // unchanged), and contentBox() returns the cached pinch-start box
-  // while a pinch is active, so the mapping never reads the
-  // transformed <img> rect. The frame's natural size (and the
-  // window) can change the box, so lay it out on load, on resize,
-  // and when a pinch starts — but NEVER while a preview transform
-  // is applied: getBoundingClientRect then returns the TRANSFORMED
-  // rect, and laying out from it compounds the scale on every frame
-  // load and pointermove until the image flies off-screen (black
-  // frame, floating white rect mid-pinch, and a release move mapped
-  // through the wrong box).
+  // The clip wrapper IS the window (it is laid out exactly over the
+  // displayed image). No transform is ever applied to the <img> or
+  // the wrapper — the round-3 preview that scaled the <img> was
+  // removed in round 4 stage 2 (it shrank the whole page to a small
+  // rect in black, video 2026-12-09 ~0:49-0:51), and the live page
+  // zoom is the feedback now. So the box is always measured live
+  // and the layout can run any time, including mid-pinch. The
+  // frame's natural size (and the window) can change the box, so
+  // lay it out on load and on resize.
   function layoutFrameClip() {
     if (!frameClip) return;
-    if (pinch) return; // a preview transform is applied: the
-    // measurement below would read the transformed rect.
     // The clip is positioned inside #view (its offset parent), so
     // its left/top are measured from the view's edge — not from the
     // frame's own rect, which IS the clip once laid out (measuring
@@ -288,7 +272,9 @@
   // the fingers never left the glass — and the next move continues
   // from the fingers' real positions.
   function restartPointers() {
-    if (pinch) clearPinchPreview();
+    // A pinch in progress is re-anchored below (startPinch), if
+    // two fingers are still down — drop the old anchor first.
+    pinch = null;
     // No finger down in our map — but on a RECONNECT Chrome may
     // still have one (a touchEnd lost in the drop leaves a finger
     // down in Chrome while our map is empty, and the next tap would
@@ -467,29 +453,32 @@
   // (p.ox/p.oy); p.sx/p.sy is the finger's current screen position.
   var TAP_SLOP_SCREEN_PX = 8;
 
-  // Pinch zoom, live-measured on real Chrome 158 (2026-12-08, Notte,
-  // direct CDP): a single touchMove with finger-distance ratio r
-  // scales the page by f(r) = PINCH_SINGLE_MOVE_K * r (0.8696 — the
-  // move always lands ~13% short of the finger ratio), f(r) = 1 in
-  // the dead zone r in [0.9, 1.1], and the scale never goes below 1.
-  // The pivot is exact: the content under the fingers' midpoint
-  // stays put. So the client sends one move with the inverse ratio
-  // r = R / 0.8696 to reach the user's ratio R, and the relay reads
-  // visualViewport.scale and corrects any residual over 5% with
-  // Emulation.setPageScaleFactor (verified exact: 1.5 -> 1.5).
-  // During a pinch NO touchMove is sent to Chrome at all — the zoom
-  // is shown by the local preview and applied in one move on
-  // release. Chrome's pinch scale accumulates per move event (live
-  // probe: 200->300 in 1 move = 1.30, in 10 moves = 3.01), so
-  // sending every move overshoots however the stream is throttled.
-  var PINCH_SINGLE_MOVE_K = 0.8696;
-  var PINCH_CORRECT_MAX_RATIO = 6; // cap the corrected ratio so the sent points stay sane
+  // Pinch zoom (round 4 stage 2, rows 57-58): the page follows the
+  // fingers LIVE, like native Chrome. During a pinch NO touchMove
+  // is sent to Chrome at all — Chrome's pinch scale accumulates
+  // per move event (live probe 2026-12-08 on real Chrome 158:
+  // 200->300 in 1 move = 1.30, in 10 moves = 3.01), so sending
+  // moves overshoots however the stream is throttled. Instead the
+  // client sends the current finger-distance ratio (a pinchZoom
+  // message, throttled to ~30/sec) and the relay sets the scale
+  // directly with Emulation.setPageScaleFactor — the live scale is
+  // the pinch-start scale times the ratio (verified exact:
+  // 1.5 -> 1.5). No CSS preview: the live page zoom IS the
+  // feedback — the old preview scaled the <img> and shrank the
+  // whole page to a small rect in black (row 57). On release the
+  // relay sets the EXACT final scale (the round-2 correction).
+  // The pivot is the viewport centre for now (setPageScaleFactor
+  // anchors at the scroll offset — row 60, stage 3).
 
   // Pinch state, set when the second finger goes down: the start
-  // distance (screen px) and the two fingers' start points
-  // (viewport px, for the release move), plus the content box
-  // cached once at the pinch start (see startPinch).
+  // distance (screen px). The ratio is measured from it.
   var pinch = null;
+
+  // Throttle for the live zoom sends during a pinch (see
+  // pointermove): the scale must follow the fingers without
+  // flooding the relay. Reset at each pinch start so the first
+  // live update of a new pinch goes out at once.
+  var lastPinchZoom = 0;
 
   function startPinch() {
     var list = [];
@@ -500,76 +489,26 @@
     var a = list[0], b = list[1];
     var d = Math.hypot(a.p.sx - b.p.sx, a.p.sy - b.p.sy);
     if (d <= 0) return;
-    // Drop any previous preview first (pinch = null lets
-    // layoutFrameClip measure again): its transform is cleared and
-    // the wrapper is laid out over the true, untransformed frame,
-    // so the cache below measures the real content box.
-    pinch = null;
-    if (frame) {
-      frame.style.transform = "";
-      frame.style.transformOrigin = "";
-    }
-    layoutFrameClip();
-    pinch = {
-      d0: d,
-      a: { id: a.id, x: a.p.x, y: a.p.y },
-      b: { id: b.id, x: b.p.x, y: b.p.y },
-      // The content box, cached ONCE at the pinch start, before any
-      // transform is applied: updatePinchPreview reads only this
-      // cache, so the box and the origin can never drift while the
-      // fingers move.
-      box: contentBox(),
-    };
+    // The start distance is the anchor: the live zoom ratio and
+    // the release ratio are both measured from it. A fresh anchor
+    // also resets the live-zoom throttle, so the first live update
+    // of the new pinch goes out at once.
+    pinch = { d0: d };
+    lastPinchZoom = 0;
   }
 
-  // The local preview: the exact zoom the fingers are asking for,
-  // as a CSS transform on the <img> (scale = current finger
-  // ratio, origin = current midpoint), clipped to the fixed window
-  // by the wrapper's overflow:hidden so the black bars never scale
-  // and the window itself never moves. Cleared on release.
-  function updatePinchPreview() {
-    if (!pinch || !frame || activePointers.size < 2 || !pinch.box) return;
-    var list = [];
-    activePointers.forEach(function (p) { list.push(p); });
-    var a = list[0], b = list[1];
-    var d = Math.hypot(a.sx - b.sx, a.sy - b.sy);
-    var ratio = pinch.d0 > 0 ? d / pinch.d0 : 1;
-    var midX = (a.sx + b.sx) / 2;
-    var midY = (a.sy + b.sy) / 2;
-    // The box is the one cached at the pinch start — never
-    // re-measured mid-pinch (see layoutFrameClip): the wrapper
-    // geometry and the origin stay put while the fingers move, and
-    // only the scale follows the ratio.
-    var box = pinch.box;
-    frame.style.transformOrigin =
-      (midX - box.ox) + "px " + (midY - box.oy) + "px";
-    frame.style.transform = "scale(" + ratio + ")";
-  }
-
-  function clearPinchPreview() {
-    pinch = null;
-    if (frame) {
-      frame.style.transform = "";
-      frame.style.transformOrigin = "";
-    }
-    // The transform is gone, so the measurement is the true box
-    // again: restore the wrapper geometry the preview may have
-    // left behind, so the frame sits exactly where it started.
-    layoutFrameClip();
-  }
-
-  // End a pinch: apply the zoom in ONE move on release. Sequence:
-  // end the live touch (no moves were sent, so Chrome's scale is
-  // still the start scale), start a fresh gesture at the fingers'
-  // start positions, one move to the corrected final positions, end
-  // it (with the target ratio, so the relay can correct any
-  // residual), then re-start the finger that is still down so it
-  // can scroll. `liftedId` is the finger that just left the glass,
-  // `lifted` its record, at its release position.
+  // End a pinch: the zoom is already live (the page followed the
+  // fingers via setPageScaleFactor during the pinch), so there is
+  // no replay gesture — replaying it would zoom twice, because
+  // the live scale is already the target. End the live touch
+  // carrying the final ratio, so the relay sets the EXACT final
+  // scale (the round-2 correction), then re-start the finger
+  // still down so it can scroll. `liftedId` is the finger that
+  // just left the glass, `lifted` its record, at its release
+  // position.
   function endPinch(liftedId, lifted) {
     var p = pinch;
     pinch = null;
-    clearPinchPreview();
     if (!p || p.d0 <= 0) {
       send({ type: "touch", kind: "touchEnd", points: [] });
       return;
@@ -594,24 +533,10 @@
         points: [{ id: remaining.id, x: b.x, y: b.y }] });
       return;
     }
-    var rSent = ratio / PINCH_SINGLE_MOVE_K;
-    if (rSent > PINCH_CORRECT_MAX_RATIO) rSent = PINCH_CORRECT_MAX_RATIO;
-    if (rSent < 0.1) rSent = 0.1;
-    var distSent = p.d0 * rSent;
-    var midX = (lifted.sx + b.sx) / 2;
-    var midY = (lifted.sy + b.sy) / 2;
-    var ux = (b.sx - lifted.sx) / (d || 1);
-    var uy = (b.sy - lifted.sy) / (d || 1);
-    var aV = touchPoint({ clientX: midX - ux * distSent / 2,
-      clientY: midY - uy * distSent / 2 });
-    var bV = touchPoint({ clientX: midX + ux * distSent / 2,
-      clientY: midY + uy * distSent / 2 });
-    send({ type: "touch", kind: "touchEnd", points: [] });
-    send({ type: "touch", kind: "touchStart",
-      points: [p.a, p.b] });
-    send({ type: "touch", kind: "touchMove", points: [
-      { id: liftedId, x: aV.x, y: aV.y },
-      { id: remaining.id, x: bV.x, y: bV.y }] });
+    // End the live touch carrying the final ratio: the relay sets
+    // the exact final scale (pinch-start scale * ratio) and sends
+    // a fresh frame + state. No replay gesture — the live zoom
+    // already applied the scale, and replaying it would zoom twice.
     send({ type: "touch", kind: "touchEnd", points: [],
       pinchRatio: ratio });
     // The finger still down keeps working as a single touch.
@@ -714,8 +639,8 @@
 
   function cancelPointer(id, p) {
     activePointers.delete(id);
-    // A pinch is over once a finger is gone: clear the preview.
-    if (pinch && activePointers.size < 2) clearPinchPreview();
+    // A pinch is over once a finger is gone.
+    if (pinch && activePointers.size < 2) pinch = null;
     // touchCancel carries no points (CDP contract): one empty
     // cancel ends every touch Chrome has — so a finger still down
     // must be started again, or its next move would be dropped
@@ -727,7 +652,7 @@
   }
 
   function cancelAllPointers() {
-    if (pinch) clearPinchPreview();
+    pinch = null;
     if (activePointers.size === 0) return;
     activePointers.clear();
     send({ type: "touch", kind: "touchCancel", points: [] });
@@ -766,6 +691,9 @@
         // as tap tremor.
         activePointers.forEach(function (q) { q.moved = true; });
         startPinch();
+        // Keep the clip laid out over the current frame at the
+        // pinch start (the frame may have changed since the last
+        // load/resize); layoutFrameClip is idempotent.
         layoutFrameClip();
       }
       send({ type: "touch", kind: "touchStart", points: touchPoints() });
@@ -836,12 +764,25 @@
             < TAP_SLOP_SCREEN_PX) return;
         p.moved = true;
       }
-      // During a pinch no touchMove goes to Chrome (the zoom is
-      // applied in one move on release) — update the preview
-      // instead. The preview is not throttled: it is a local CSS
-      // transform, so it follows the fingers at pointer rate.
+      // During a pinch no touchMove goes to Chrome — the zoom is
+      // applied live via setPageScaleFactor (see the pinch comment
+      // above startPinch), not a gesture and not a CSS preview.
+      // Send the current finger-distance ratio, throttled to
+      // ~30/sec like single-finger moves: the relay sets the live
+      // scale = pinch-start scale * ratio, so the page follows the
+      // fingers. The ratio is computed from the stored positions
+      // (updated above), so a throttled move still leaves the
+      // latest ratio for the next live update.
       if (pinch && activePointers.size >= 2) {
-        updatePinchPreview();
+        if (t - lastPinchZoom >= 33) {
+          lastPinchZoom = t;
+          var pinchList = [];
+          activePointers.forEach(function (p) { pinchList.push(p); });
+          var pa = pinchList[0], pb = pinchList[1];
+          var dLive = Math.hypot(pa.sx - pb.sx, pa.sy - pb.sy);
+          var ratioLive = pinch.d0 > 0 ? dLive / pinch.d0 : 1;
+          send({ type: "pinchZoom", ratio: ratioLive });
+        }
         return;
       }
       // The move throttle stays 33ms for a single finger: a faster
