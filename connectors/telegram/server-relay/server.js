@@ -2510,13 +2510,15 @@ wss.on("connection", async (ws, req) => {
       // otherwise a tap at the frame centre lands at the viewport's
       // bottom-right corner (row 56). At scale 1 the division is a
       // no-op, so normal-zoom behaviour does not change. The relay
-      // is the only thing that sets the scale (zoom slider, pinch
-      // correction), so lastPageScale tracks it; it starts at 1 and
-      // is reset on navigation. The pinch release move is divided
-      // too, but both of its points by the same (start) scale — the
-      // scale only changes after the release, in the correction —
-      // so the finger-distance ratio Chrome uses for the zoom is
-      // unchanged and the correction still works.
+      // is the only thing that sets the scale (zoom slider, live
+      // pinch zoom, pinch correction), so lastPageScale tracks it;
+      // it starts at 1 and is reset on navigation. The division
+      // always uses the scale in force when the message arrives —
+      // the scale can change during a pinch now (the live zoom
+      // sets it), but a pinch move's two points are always divided
+      // by the same scale, so the finger-distance ratio Chrome
+      // uses for the zoom is unchanged and the correction still
+      // works.
       const pageScale = (() => {
         const s = session.lastPageScale;
         return Number.isFinite(s) && s > 0 ? s : 1;
@@ -2598,11 +2600,16 @@ wss.on("connection", async (ws, req) => {
         // however fast or slow the pinch is. (The 12% damping cap
         // from row 39 was removed: it lagged the zoom behind the
         // fingers and then jumped to catch up.) The client sends no
-        // touchMove during a pinch at all — one corrected move on
-        // release — because Chrome's pinch scale accumulates per
-        // move event (live probe 2026-12-08: 200->300 in 1 move =
-        // 1.30, in 10 moves = 3.01). The relay corrects any residual
-        // after the release.
+        // touchMove during a pinch at all — the zoom is applied
+        // live via setPageScaleFactor (see pinchZoom), and on
+        // release the correction sets the exact final scale — so
+        // there is no replay gesture to double-apply. An older
+        // cached client may still send one corrected move on
+        // release; it is divided the same way and the correction
+        // still sets the exact scale. Chrome's pinch scale
+        // accumulates per move event (live probe 2026-12-08:
+        // 200->300 in 1 move = 1.30, in 10 moves = 3.01), which
+        // is why no touchMove is sent during a pinch at all.
         //
         // Pinch bookkeeping happens HERE, in this synchronous prefix
         // — not after the dispatch below: the ws message handler is
@@ -2690,6 +2697,42 @@ wss.on("connection", async (ws, req) => {
               })
               .catch(() => { /* correction is best-effort */ });
           }
+        }
+      } else if (msg.type === "pinchZoom") {
+        // Live pinch zoom (round 4 stage 2, rows 57-58): during a
+        // pinch the client sends the current finger-distance ratio
+        // (throttled to ~30/sec) instead of a CSS preview. The
+        // relay sets the scale directly with
+        // Emulation.setPageScaleFactor — the live scale is the
+        // pinch-start scale times the ratio, so the page follows
+        // the fingers. No touchMove is sent during a pinch
+        // (Chrome's pinch scale accumulates per move event), so
+        // this exact set IS the live feedback — and the CSS
+        // shrink-preview is gone (row 57). The pinch record
+        // (claimed at the two-finger touchStart) holds the start
+        // scale (fallback); without a record there is no pinch in
+        // progress and the message is ignored. The set is
+        // fire-and-forget (not awaited): a slow remote Chrome must
+        // not serialise the live stream — sends are ordered on the
+        // socket, so the latest scale still wins. lastPageScale is
+        // updated optimistically so the coordinate division and
+        // the slider stay in sync; the release correction sets the
+        // exact final scale.
+        const ratio = Number(msg.ratio);
+        if (!session.pinch || !Number.isFinite(ratio) || ratio <= 0) return;
+        const from = session.pinch.fallback;
+        if (!Number.isFinite(from) || from <= 0) return;
+        const target = Math.max(1, from * ratio);
+        tab.cdp.send("Emulation.setPageScaleFactor", {
+          pageScaleFactor: target,
+        }).catch(() => {});
+        session.lastPageScale = target;
+        // The slider follows the pinch live: a minimal state
+        // carrying only the scale (no tabs/URL, so the client
+        // does not re-render the tab list on every live update).
+        const scaleState = JSON.stringify({ type: "state", pageScale: target });
+        for (const viewer of session.viewers) {
+          if (viewer.readyState === WebSocket.OPEN) viewer.send(scaleState);
         }
       } else if (msg.type === "zoom") {
         // The zoom slider (0-100, logarithmic, cap 3): set the

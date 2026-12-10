@@ -1,14 +1,17 @@
 // Client-side pinch tests for public/app.js: the 1:1 pinch —
-// during a pinch NO touchMove is sent to Chrome; the zoom is shown
-// by an exact local preview (a CSS transform on the <img> inside the
-// fixed clip wrapper, clipped to the displayed image so the black
-// bars never scale and the window itself never moves)
-// and applied in ONE corrected move on release, with the relay
-// correcting any residual (see server.js correctPinchScale). Plus
-// the tap slop, the 2px lift, the black-bar guard, phone geometry,
-// and the reconnect behaviour (row 44): input queued while the
-// socket is down, and a gesture that survives a drop instead of
-// dying.
+// during a pinch NO touchMove is sent to Chrome; the zoom is
+// applied LIVE by the relay (a pinchZoom message carrying the
+// current finger-distance ratio, throttled to ~30/sec, sets the
+// scale directly with Emulation.setPageScaleFactor), so the page
+// follows the fingers. There is no CSS preview any more (the
+// round-3 <img> scale shrank the page to a small rect in black,
+// row 57) and no replay gesture on release (it would zoom twice);
+// the release ends the touch carrying the target ratio and the
+// relay sets the exact final scale (see server.js
+// correctPinchScale). Plus the tap slop, the 2px lift, the
+// black-bar guard, phone geometry, and the reconnect behaviour
+// (row 44): input queued while the socket is down, and a gesture
+// that survives a drop instead of dying.
 // app.js runs in a browser, so this file loads it in a vm context
 // with a minimal DOM stub and a controllable clock (Date.now).
 import { test } from "node:test";
@@ -25,12 +28,9 @@ const APP_JS = fs.readFileSync(
 // The view maps screen px to the 1280x900 viewport the same way
 // app.js does (viewPoint): scale is the larger of 1280/720 and
 // 900/506, a touch point is lifted 2 screen px first (capped at 8
-// page px). The pinch curve is f(r) = 0.8696 * r (live-measured on
-// real Chrome 158, 2026-12-08), so a release move for a user ratio
-// R is sent at R / 0.8696.
+// page px).
 const SCALE = Math.max(1280 / 720, 900 / 506);
 const LIFT = Math.min(Math.round(2 * SCALE), 8);
-const PINCH_K = 0.8696;
 
 function viewX(clientX) {
   const w = 1280 / SCALE;
@@ -140,6 +140,14 @@ function sentTouches(ws) {
   return ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "touch");
 }
 
+function sentPinchZooms(ws) {
+  return ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "pinchZoom");
+}
+
+function pinchZoomRatios(ws) {
+  return sentPinchZooms(ws).map((m) => m.ratio);
+}
+
 // A phone's frame: the view is width x height, the frame is the
 // 720x506 screenshot (natural size), so the displayed image is
 // letterboxed. Returns the content box (screen px) the same way
@@ -159,19 +167,15 @@ function phoneBox(width, height) {
   };
 }
 
-// Parse a "12.3px 45px" transform-origin into [12.3, 45].
-function parseOrigin(str) {
-  return str.split(" ").map((v) => parseFloat(v));
-}
-
-// The pinch preview is exact: during a pinch the clip wrapper gets
-// a CSS transform (scale = the true finger-distance ratio, origin
-// = the true midpoint) and NO touchMove is sent to Chrome at all —
-// the zoom is applied in one corrected move on release. The clip
-// wrapper itself is never transformed (it IS the window — it must
-// stay fixed); only the <img> inside it scales, clipped by the
-// wrapper's overflow:hidden.
-test("pinch shows an exact preview and sends no move until release", () => {
+// Live pinch zoom (round 4 stage 2, rows 57-58): during a pinch
+// the page follows the fingers via setPageScaleFactor — the client
+// sends the current finger-distance ratio (a pinchZoom message,
+// throttled to ~30/sec) and NO touchMove goes to Chrome at all.
+// There is no CSS preview any more: the live page zoom IS the
+// feedback, and no transform is ever applied to the <img> (the
+// wrapper is never transformed either). The clip wrapper itself is
+// never transformed (it IS the window — it must stay fixed).
+test("pinch zooms live and applies no CSS transform", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
@@ -179,58 +183,56 @@ test("pinch shows an exact preview and sends no move until release", () => {
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   view.dispatch("pointerdown", touchEvent(2, 300, 200));
   assert.ok(!frame.style.transform,
-    `no preview before the first move, got ${frame.style.transform}`);
+    `no transform before the first move, got ${frame.style.transform}`);
   assert.ok(!clip.style.transform, "the wrapper is never transformed");
+  assert.deepEqual(pinchZoomRatios(ws), [],
+    "no live zoom before the first move");
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(2, 320, 200));
-  // Fingers 220 apart from a 200 start: the preview is scale 1.1
-  // about the midpoint (210, 200).
-  assert.equal(frame.style.transform, "scale(1.1)");
-  const o1 = parseOrigin(frame.style.transformOrigin);
-  assert.ok(Math.abs(o1[0] - 209.82) < 0.5, `origin x is ${o1[0]}`);
-  assert.ok(Math.abs(o1[1] - 200) < 0.5, `origin y is ${o1[1]}`);
+  // Fingers 220 apart from a 200 start: the live zoom ratio is 1.1.
+  assert.ok(!frame.style.transform, "no transform during a pinch");
   assert.ok(!clip.style.transform, "the wrapper stays unscaled");
+  assert.deepEqual(pinchZoomRatios(ws), [1.1],
+    `live zoom ratios are ${pinchZoomRatios(ws)}, want [1.1]`);
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 110, 200));
-  // Fingers 210 apart now: the preview follows to scale 1.05.
-  assert.equal(frame.style.transform, "scale(1.05)");
-  const o2 = parseOrigin(frame.style.transformOrigin);
-  assert.ok(Math.abs(o2[0] - 214.82) < 0.5, `origin x is ${o2[0]}`);
-  assert.ok(Math.abs(o2[1] - 200) < 0.5, `origin y is ${o2[1]}`);
+  // Fingers 210 apart now: the live zoom follows to ratio 1.05.
+  assert.ok(!frame.style.transform, "still no transform");
+  assert.deepEqual(pinchZoomRatios(ws), [1.1, 1.05],
+    `live zoom ratios are ${pinchZoomRatios(ws)}, want [1.1, 1.05]`);
   // And no touchMove reached the relay during the whole pinch.
   assert.equal(
     sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0,
     "no touchMove may be sent during a pinch");
 });
 
-// No prediction — the preview carries the stale finger at exactly
+// No prediction — the live zoom carries the stale finger at exactly
 // its last real position. Finger B moved at t+40, finger A moves
-// at t+80: after B's move the preview must be the 220 distance
+// at t+80: after B's move the ratio must be the 220 distance
 // (B at 320, A still at 100), not ahead of it.
-test("pinch preview carries exact finger positions, no prediction", () => {
+test("live pinch zoom carries exact finger positions, no prediction", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
-  const clip = elements["frame-clip"];
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   view.dispatch("pointerdown", touchEvent(2, 300, 200));
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(2, 320, 200));
-  assert.equal(frame.style.transform, "scale(1.1)",
+  assert.deepEqual(pinchZoomRatios(ws), [1.1],
     "after B moves to 320 the distance is 220 (A still at 100)");
+  assert.ok(!frame.style.transform, "no transform during a pinch");
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 110, 200));
-  assert.equal(frame.style.transform, "scale(1.05)");
+  assert.deepEqual(pinchZoomRatios(ws), [1.1, 1.05]);
   assert.equal(
     sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0);
 });
 
-// On release the zoom is applied in ONE move: end the live touch,
-// start a fresh gesture at the fingers' start positions, one move
-// to the corrected final positions (ratio R / 0.8696), end it with
-// the target ratio so the relay can correct any residual, then
-// re-start the finger still down. The preview clears.
-test("pinch release sends one corrected move, then re-starts the finger", () => {
+// On release there is no replay gesture (it would zoom twice —
+// the live zoom already applied the scale): the live touch ends
+// carrying the target ratio so the relay can set the exact final
+// scale, then the finger still down is re-started.
+test("pinch release ends the touch with the ratio, no replay move, then re-starts the finger", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
@@ -241,41 +243,25 @@ test("pinch release sends one corrected move, then re-starts the finger", () => 
   view.dispatch("pointermove", touchEvent(2, 320, 200));
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 110, 200));
-  assert.equal(frame.style.transform, "scale(1.05)");
+  assert.deepEqual(pinchZoomRatios(ws), [1.1, 1.05],
+    "the live zoom ran during the pinch");
   view.dispatch("pointerup", touchEvent(2, 320, 200));
-  assert.equal(frame.style.transform, "",
-    "the preview clears on release");
-  assert.equal(frame.style.transformOrigin, "");
+  assert.ok(!frame.style.transform, "no transform at any point");
   assert.ok(!clip.style.transform, "the wrapper was never transformed");
   const all = sentTouches(ws);
-  // Two starts (one per finger down), then the release sequence.
+  // Two starts (one per finger down), then the release: one end
+  // carrying the ratio, then the re-start. No replay gesture.
   assert.deepEqual(all.map((m) => m.kind), [
-    "touchStart", "touchStart",
-    "touchEnd", "touchStart", "touchMove", "touchEnd", "touchStart",
+    "touchStart", "touchStart", "touchEnd", "touchStart",
   ]);
-  // The live touch ends with no points (CDP contract).
-  assert.deepEqual(all[2].points, []);
-  // The fresh gesture starts at the fingers' start positions.
-  assert.deepEqual(all[3].points, [
-    { id: 1, x: viewX(100), y: viewY(200) },
-    { id: 2, x: viewX(300), y: viewY(200) },
-  ]);
-  // The single move: user ratio 210/200 = 1.05, corrected to
-  // 1.05 / 0.8696 about the midpoint (215, 200) — the lifted
-  // finger (2) on the far side, the remaining finger (1) near.
-  const distSent = 200 * (1.05 / PINCH_K);
-  const midX = 215;
-  const aX = viewX(midX + distSent / 2);
-  const bX = viewX(midX - distSent / 2);
-  const byId = new Map(all[4].points.map((p) => [p.id, p]));
-  assert.deepEqual(byId.get(2), { id: 2, x: aX, y: viewY(200) });
-  assert.deepEqual(byId.get(1), { id: 1, x: bX, y: viewY(200) });
   // The release end carries the target ratio and no points.
-  assert.deepEqual(all[5].points, []);
-  assert.ok(Math.abs(all[5].pinchRatio - 1.05) < 1e-9,
-    `pinchRatio is ${all[5].pinchRatio}, want 1.05`);
+  assert.deepEqual(all[2].points, []);
+  assert.ok(Math.abs(all[2].pinchRatio - 1.05) < 1e-9,
+    `pinchRatio is ${all[2].pinchRatio}, want 1.05`);
+  // No touchMove at all — not during the pinch, not on release.
+  assert.equal(all.filter((m) => m.kind === "touchMove").length, 0);
   // The finger still down is re-started at its true position.
-  assert.deepEqual(all[6].points,
+  assert.deepEqual(all[3].points,
     [{ id: 1, x: viewX(110), y: viewY(200) }]);
 });
 
@@ -299,7 +285,8 @@ test("a pinch that barely moved sends no release move", () => {
 
 // After the release, the finger still down scrolls: its move goes
 // out (the pinch-lift half of the CDP contract — the remaining
-// finger was re-started, so Chrome has a live touch for it).
+// finger was re-started, so Chrome has a live touch for it). There
+// is no release move any more, so the scroll is the only touchMove.
 test("after a pinch lift the remaining finger still scrolls", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
@@ -314,29 +301,39 @@ test("after a pinch lift the remaining finger still scrolls", () => {
   clock.now += 40;
   view.dispatch("pointermove", touchEvent(1, 110, 350));
   const moves = sentTouches(ws).filter((m) => m.kind === "touchMove");
-  // One move is the release move; the other is the scroll.
-  assert.equal(moves.length, 2);
-  assert.deepEqual(moves[1].points,
+  // No release move any more — the only move is the scroll.
+  assert.equal(moves.length, 1);
+  assert.deepEqual(moves[0].points,
     [{ id: 1, x: viewX(110), y: viewY(350) }]);
 });
 
 // The move throttle no longer decides what is stored: two fast
 // pointermoves (the second under 33ms) must leave the latest
-// position stored — the pinch preview (which reads the stored
-// positions, unthrottled) proves it.
+// position stored — the live zoom (which reads the stored
+// positions, throttled to ~30/sec) proves it: the t+20 move sends
+// nothing, but the next live update uses its position.
 test("a throttled move still stores the latest position", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
-  const clip = elements["frame-clip"];
   view.dispatch("pointerdown", touchEvent(1, 100, 200));
   view.dispatch("pointerdown", touchEvent(2, 300, 200));
   view.dispatch("pointermove", touchEvent(2, 320, 200)); // t+0
-  assert.equal(frame.style.transform, "scale(1.1)");
+  assert.deepEqual(pinchZoomRatios(ws), [1.1],
+    "the first move sends the live zoom at once");
+  assert.ok(!frame.style.transform, "no transform during a pinch");
   clock.now += 20;
   view.dispatch("pointermove", touchEvent(2, 340, 200)); // t+20: throttled for sending
-  assert.equal(frame.style.transform, "scale(1.2)",
-    "the preview must follow the t+20 position even though no move is sent");
+  assert.deepEqual(pinchZoomRatios(ws), [1.1],
+    "the t+20 move sends nothing (throttled)");
+  // The next live update must use the t+20 stored position (340),
+  // not the t+0 one (320): finger 1 moves to 110, so the distance
+  // is 340-110 = 230 and the ratio is 1.15 — it would be 1.05
+  // from the stale 320 position.
+  clock.now += 20;
+  view.dispatch("pointermove", touchEvent(1, 110, 200)); // t+40
+  assert.deepEqual(pinchZoomRatios(ws), [1.1, 1.15],
+    `live zoom ratios are ${pinchZoomRatios(ws)}, want [1.1, 1.15]`);
   assert.equal(
     sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0);
   // And a single finger's moves are still throttled to 30/sec.
@@ -607,47 +604,22 @@ test("with no frame loaded, viewPoint falls back to 1280x900", () => {
     [{ id: 1, x: viewX(360), y: viewY(253) }]);
 });
 
-// The pinch-preview feedback loop (video 2026-12-09, frames 37-41):
-// while a preview transform is applied, getBoundingClientRect
-// returns the TRANSFORMED rect — and the old code re-laid-out the
-// wrapper from it on every pointermove and every frame load, so the
-// box and the origin compounded until the image flew off-screen
-// (black frame, floating white rect mid-pinch) and the release move
-// was mapped through the wrong box (giant zoom on release). The box
-// is cached once at the pinch start and never re-measured mid-pinch:
-// with several symmetric moves on the real-phone geometry
-// (411x221, frame 720x506) the wrapper geometry and the origin stay
-// exactly where the pinch started, the scale follows the fingers,
-// and the release restores the geometry and maps through the true box.
-test("pinch preview: wrapper box and origin stay fixed over many moves (phone 411x221)", () => {
+// Live pinch zoom on phone geometry (411x221, frame 720x506):
+// with the CSS preview gone there is no transform to feed back
+// into the mapping at all — the wrapper geometry stays exactly
+// where the pinch started, no transform is ever applied, the live
+// zoom ratios track the fingers, and the release ends the touch
+// with the right ratio (no release move). The touch points map
+// through the true box throughout.
+test("live pinch zoom: wrapper box stays fixed, no transform, ratios track (phone 411x221)", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
   const clip = elements["frame-clip"];
-  // A real browser's getBoundingClientRect for the <img> (which
-  // fills the clip wrapper) follows the wrapper's layout box AND
-  // the <img>'s own transform: scaling the <img> about the origin
-  // scales the rect the same way. The static stub rect cannot show
-  // the loop, so model it here.
+  setPhoneGeometry(frame, 411, 221);
   frame.naturalWidth = 720;
   frame.naturalHeight = 506;
   const VIEW_W = 411, VIEW_H = 221;
-  frame.getBoundingClientRect = () => {
-    const left = parseFloat(clip.style.left || "0") || 0;
-    const top = parseFloat(clip.style.top || "0") || 0;
-    const w = parseFloat(clip.style.width || String(VIEW_W)) || VIEW_W;
-    const h = parseFloat(clip.style.height || String(VIEW_H)) || VIEW_H;
-    const m = /scale\(([\d.]+)\)/.exec(frame.style.transform || "");
-    const s = m ? parseFloat(m[1]) : 1;
-    const o = parseOrigin(frame.style.transformOrigin || "0px 0px");
-    const ocx = left + o[0], ocy = top + o[1];
-    return {
-      left: ocx + (left - ocx) * s,
-      top: ocy + (top - ocy) * s,
-      width: w * s,
-      height: h * s,
-    };
-  };
   const box = phoneBox(VIEW_W, VIEW_H);
   const boxW = 720 * Math.min(VIEW_W / 720, VIEW_H / 506);
   const boxH = 506 * Math.min(VIEW_W / 720, VIEW_H / 506);
@@ -669,30 +641,25 @@ test("pinch preview: wrapper box and origin stay fixed over many moves (phone 41
   assert.ok(Math.abs(parseFloat(startGeom.height) - boxH) < 1,
     `clip height is ${startGeom.height}, want ~${boxH}px`);
   // Symmetric spread, midpoint fixed at (200, 110): 220, 240, 280.
-  // The origin is only set by the first preview update, so record
-  // it after the first move and require it to stay put after that.
+  // Each finger moves on its own clock step, so each move sends a
+  // live zoom with the ratio from the positions so far.
   const steps = [
-    [[90, 110], [310, 110], 1.1],
-    [[80, 110], [320, 110], 1.2],
-    [[60, 110], [340, 110], 1.4],
+    [[90, 110], [310, 110]],
+    [[80, 110], [320, 110]],
+    [[60, 110], [340, 110]],
   ];
-  let startOrigin = null;
-  for (const [[x1, y1], [x2, y2], ratio] of steps) {
+  for (const [[x1, y1], [x2, y2]] of steps) {
     clock.now += 40;
     view.dispatch("pointermove", touchEvent(1, x1, y1));
+    clock.now += 40;
     view.dispatch("pointermove", touchEvent(2, x2, y2));
-    assert.equal(frame.style.transform, `scale(${ratio})`,
-      `preview scale after the move is ${frame.style.transform}`);
+    // No transform is ever applied, and the wrapper never moves.
+    assert.ok(!frame.style.transform,
+      `a transform appeared mid-pinch: ${frame.style.transform}`);
+    assert.ok(!frame.style.transformOrigin,
+      "no transform origin may be set mid-pinch");
     assert.ok(!clip.style.transform,
       "the wrapper must never be transformed mid-pinch");
-    if (startOrigin === null) {
-      startOrigin = frame.style.transformOrigin;
-      const o = parseOrigin(startOrigin);
-      assert.ok(Math.abs(o[0] - (200 - box.ox)) < 1,
-        `origin x is ${o[0]}, want ~${200 - box.ox}`);
-      assert.ok(Math.abs(o[1] - 110) < 1, `origin y is ${o[1]}, want ~110`);
-    }
-    // The wrapper geometry and the origin never move mid-pinch.
     assert.equal(clip.style.left, startGeom.left,
       `clip left drifted to ${clip.style.left}`);
     assert.equal(clip.style.top, startGeom.top,
@@ -701,57 +668,48 @@ test("pinch preview: wrapper box and origin stay fixed over many moves (phone 41
       `clip width drifted to ${clip.style.width}`);
     assert.equal(clip.style.height, startGeom.height,
       `clip height drifted to ${clip.style.height}`);
-    assert.equal(frame.style.transformOrigin, startOrigin,
-      `origin drifted to ${frame.style.transformOrigin}`);
-    // The image stays anchored under the fingers: its rect,
-    // scaled about the fixed origin, still covers the clip box.
-    const r = frame.getBoundingClientRect();
-    assert.ok(r.left <= box.ox + 1 && r.left + r.width >= box.ox + boxW - 1,
-      `frame rect ${JSON.stringify(r)} no longer covers the clip box`);
   }
+  // The live zoom tracked the fingers step by step: after each
+  // single-finger move the ratio is the distance so far.
+  assert.deepEqual(pinchZoomRatios(ws), [1.05, 1.1, 1.15, 1.2, 1.3, 1.4],
+    `live zoom ratios are ${pinchZoomRatios(ws)}`);
   // No touchMove reached the relay during the whole pinch.
   assert.equal(
     sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0);
-  // Release: the preview clears AND the wrapper geometry is
-  // restored to exactly where the pinch started.
+  // Release: no transform, the wrapper is exactly where the pinch
+  // started, and the touch ends with the right ratio — no move.
   view.dispatch("pointerup", touchEvent(2, 340, 110));
-  assert.equal(frame.style.transform, "");
-  assert.equal(frame.style.transformOrigin, "");
+  assert.ok(!frame.style.transform, "no transform at any point");
+  assert.ok(!frame.style.transformOrigin, "no origin at any point");
   assert.ok(!clip.style.transform, "the wrapper was never transformed");
   assert.equal(clip.style.left, startGeom.left);
   assert.equal(clip.style.top, startGeom.top);
   assert.equal(clip.style.width, startGeom.width);
   assert.equal(clip.style.height, startGeom.height);
-  // The release move is mapped through the TRUE box: user ratio
-  // 280/200 = 1.4, corrected to 1.4 / 0.8696 about the midpoint
-  // (200, 110) — the lifted finger (2) on the far side, the
-  // remaining finger (1) near.
   const all = sentTouches(ws);
-  const move = all.find((m) => m.kind === "touchMove");
-  assert.ok(move, "a release move must be sent");
-  const distSent = 200 * (1.4 / PINCH_K);
-  const midX = 200, midY = 110;
-  const want = new Map([
-    [2, { id: 2, x: phoneX(midX + distSent / 2), y: phoneY(midY) }],
-    [1, { id: 1, x: phoneX(midX - distSent / 2), y: phoneY(midY) }],
+  assert.deepEqual(all.map((m) => m.kind), [
+    "touchStart", "touchStart", "touchEnd", "touchStart",
   ]);
-  for (const p of move.points) {
-    const w = want.get(p.id);
-    assert.ok(Math.abs(p.x - w.x) <= 2 && Math.abs(p.y - w.y) <= 2,
-      `release point ${p.id} is (${p.x}, ${p.y}), want ~(${w.x}, ${w.y})`);
-  }
+  // User ratio 280/200 = 1.4 on the release end.
+  assert.deepEqual(all[2].points, []);
+  assert.ok(Math.abs(all[2].pinchRatio - 1.4) < 1e-9,
+    `pinchRatio is ${all[2].pinchRatio}, want 1.4`);
+  // The finger still down is re-started at its true position,
+  // mapped through the true box.
+  assert.deepEqual(all[3].points,
+    [{ id: 1, x: phoneX(60), y: phoneY(110) }]);
 });
 
-// Round 3, item 1: the browser window stays FIXED during a zoom.
-// The preview transform is on the <img> inside the wrapper, never
-// on the wrapper itself (the wrapper IS the window — scaling it
-// shrank/grew the whole browser with the pinch, video 2026-12-09
-// ~47s). With several moves in BOTH directions on the real-phone
-// geometry (411x221, frame 720x506) the wrapper's box must not
-// change at all (neither size nor position) and its transform must
-// stay empty; only the <img>'s transform follows the fingers.
-// This test FAILS on the old code (the preview was on the wrapper).
-test("pinch both directions: the wrapper box never changes, only the img scales (phone 411x221)", () => {
+// Round 4 stage 2: the browser window stays FIXED during a zoom.
+// There is no preview transform any more (the round-3 <img> scale
+// shrank the page to a small rect in black on a zoom-out, video
+// 2026-12-09 ~0:49-0:51) — the live page zoom is the feedback.
+// With several moves in BOTH directions on the real-phone geometry
+// (411x221, frame 720x506) the wrapper's box must not change at
+// all (neither size nor position), no transform may ever be set,
+// and the live zoom ratios must track the fingers in both
+// directions. The old code failed this on a zoom-out.
+test("pinch both directions: the wrapper box never changes, no transform, live ratios track (phone 411x221)", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
@@ -785,46 +743,52 @@ test("pinch both directions: the wrapper box never changes, only the img scales 
       `the wrapper must never be transformed (${what})`);
     assert.ok(!clip.style.transformOrigin,
       `the wrapper must never get a transform origin (${what})`);
+    assert.ok(!frame.style.transform,
+      `the img must never be transformed (${what})`);
+    assert.ok(!frame.style.transformOrigin,
+      `the img must never get a transform origin (${what})`);
   };
-  // Zoom IN: spread 200 -> 220 -> 260 -> 300 (ratios 1.1, 1.3, 1.5).
-  const spread = [
-    [[90, 110], [310, 110], 1.1],
-    [[70, 110], [330, 110], 1.3],
-    [[50, 110], [350, 110], 1.5],
-  ];
-  for (const [[x1, y1], [x2, y2], ratio] of spread) {
+  // Each finger moves on its own clock step, so each move sends a
+  // live zoom with the ratio from the positions so far.
+  const moveBoth = (x1, y1, x2, y2) => {
     clock.now += 40;
     view.dispatch("pointermove", touchEvent(1, x1, y1));
-    view.dispatch("pointermove", touchEvent(2, x2, y2));
-    assert.equal(frame.style.transform, `scale(${ratio})`,
-      `img scale after the spread is ${frame.style.transform}`);
-    checkFixed(`zoom-in to ${ratio}`);
-  }
-  // Zoom OUT: pinch back 300 -> 220 -> 140 -> 100 (ratios 1.1, 0.7, 0.5).
-  // The window must stay fixed in this direction too — the old bug
-  // shrank the whole browser to a tiny rect on a zoom-out.
-  const pinchIn = [
-    [[90, 110], [310, 110], 1.1],
-    [[130, 110], [270, 110], 0.7],
-    [[150, 110], [250, 110], 0.5],
-  ];
-  for (const [[x1, y1], [x2, y2], ratio] of pinchIn) {
     clock.now += 40;
-    view.dispatch("pointermove", touchEvent(1, x1, y1));
     view.dispatch("pointermove", touchEvent(2, x2, y2));
-    assert.equal(frame.style.transform, `scale(${ratio})`,
-      `img scale after the pinch-in is ${frame.style.transform}`);
-    checkFixed(`zoom-out to ${ratio}`);
-  }
+  };
+  // Zoom IN: spread 200 -> 220 -> 260 -> 300.
+  moveBoth(90, 110, 310, 110);
+  checkFixed("zoom-in to 1.1");
+  moveBoth(70, 110, 330, 110);
+  checkFixed("zoom-in to 1.3");
+  moveBoth(50, 110, 350, 110);
+  checkFixed("zoom-in to 1.5");
+  // Zoom OUT: pinch back 300 -> 220 -> 140 -> 100.
+  moveBoth(90, 110, 310, 110);
+  checkFixed("zoom-out to 1.1");
+  moveBoth(130, 110, 270, 110);
+  checkFixed("zoom-out to 0.7");
+  moveBoth(150, 110, 250, 110);
+  checkFixed("zoom-out to 0.5");
+  // The live zoom tracked the fingers in both directions: the
+  // ratio after each single-finger move is the distance so far.
+  assert.deepEqual(pinchZoomRatios(ws),
+    [1.05, 1.1, 1.2, 1.3, 1.4, 1.5, 1.3, 1.1, 0.9, 0.7, 0.6, 0.5],
+    `live zoom ratios are ${pinchZoomRatios(ws)}`);
   // No touchMove reached the relay during the whole pinch.
   assert.equal(
     sentTouches(ws).filter((m) => m.kind === "touchMove").length, 0);
-  // Release: the preview clears and the wrapper is exactly where
-  // the pinch started.
+  // Release: no transform, the wrapper is exactly where the pinch
+  // started, and the touch ends with the final ratio — no move.
   view.dispatch("pointerup", touchEvent(2, 250, 110));
-  assert.equal(frame.style.transform, "");
-  assert.equal(frame.style.transformOrigin, "");
   checkFixed("after release");
+  const all = sentTouches(ws);
+  assert.deepEqual(all.map((m) => m.kind), [
+    "touchStart", "touchStart", "touchEnd", "touchStart",
+  ]);
+  assert.deepEqual(all[2].points, []);
+  assert.ok(Math.abs(all[2].pinchRatio - 0.5) < 1e-9,
+    `pinchRatio is ${all[2].pinchRatio}, want 0.5`);
 });
 
 // Round 3, item 3a: a finger whose up was lost stays in the map and
