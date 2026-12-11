@@ -531,7 +531,7 @@ class TestOpenmebrowserNative(W):
         self._configure()
         self._open_session()
         sb = dict(tg.load_state()["server_browser"])
-        sb["token_at"] = _time.time() - 7200  # 2h old: past the 110-min line
+        sb["token_at"] = _time.time() - 7200  # 2h old: past the freshness line
         self.put_state(server_browser=sb)
         code, res = self._tap_openmebrowser()
         self.assertEqual(code, 0)
@@ -544,6 +544,39 @@ class TestOpenmebrowserNative(W):
             for s in self.fake.sent))
         self.assertEqual(tg.load_state()["server_browser"]["token"],
                          "fresh-token-789")
+
+    def test_token_at_109_minutes_is_refreshed_before_the_button(self):
+        # Row 34: the relay token lives 120 minutes and every button
+        # must carry at least 60 minutes of life, so the freshness
+        # line is 60 minutes — not the old 110.
+        import time as _time
+        self.assertEqual(tg.TOKEN_TTL_SECONDS, 120 * 60)
+        self.assertEqual(tg.TOKEN_MIN_REMAINING_SECONDS, 60 * 60)
+        self.assertEqual(tg.TOKEN_FRESH_SECONDS, 60 * 60)
+        self._configure()
+        self._open_session()
+        sb = dict(tg.load_state()["server_browser"])
+        sb["token_at"] = _time.time() - 109 * 60
+        self.put_state(server_browser=sb)
+        code, res = self._tap_openmebrowser()
+        self.assertEqual((code, res["event"]), (0, "idle"))
+        self.assertTrue(any(p.endswith("/refresh-token")
+                            for _, p, _, _ in _RelayHandler.seen))
+        self.assertEqual(tg.load_state()["server_browser"]["token"],
+                         "fresh-token-789")
+
+    def test_token_at_59_minutes_is_reused(self):
+        import time as _time
+        self._configure()
+        self._open_session()
+        sb = dict(tg.load_state()["server_browser"])
+        sb["token_at"] = _time.time() - 59 * 60
+        self.put_state(server_browser=sb)
+        code, res = self._tap_openmebrowser()
+        self.assertEqual((code, res["event"]), (0, "idle"))
+        self.assertFalse(any(p.endswith("/refresh-token")
+                             for _, p, _, _ in _RelayHandler.seen))
+        self.assertEqual(tg.load_state()["server_browser"]["token"], "tok")
 
     def test_no_session_open_says_to_open_it_with_browser_first(self):
         self._configure()

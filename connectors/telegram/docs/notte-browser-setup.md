@@ -46,8 +46,9 @@ Tap `/browser` and pick «☁️ مرورگر Notte». The bot asks
 name in Persian or English («آمریکا»، «آلمان»، «Japan») or a
 two-letter code (`us`, `de`, `jp`); «هر کشور» means any country.
 Country names are resolved from `connectors/telegram/data/countries.json`
-(about 50 common countries); a two-letter code is always accepted
-directly.
+(about 50 common countries); a known two-letter code from the table
+is accepted directly (`UK` resolves to `gb`), and an unknown code
+is rejected instead of being passed to Notte.
 
 - **With a server connected:** Notte opens live in the WebApp, with
   the same controls and optimizations as the own-server browser.
