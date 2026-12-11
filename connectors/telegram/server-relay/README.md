@@ -30,6 +30,11 @@ Environment (see `server.js` header for the full list): `RELAY_SECRET`
 `3000`), `RELAY_PUBLIC_URL` (e.g. `https://browser.example.com`),
 `CHROME_BIN` (default `google-chrome`), `CHROME_PORT` (default `9222`,
 localhost only), `CHROME_PROFILE` (default `./chrome-profile`),
+`CHROME_HEADED` (default on: headed under Xvfb, `--use-angle=gl` for
+Mesa WebGL; `0` forces headless), `CHROME_TIMEZONE` (IANA zone
+matching the **server/IP location**, e.g. `America/New_York` for
+US-East — the default when unset; `off` disables; local tabs only,
+never forced on remote/Notte tabs),
 `RELAY_TLS_CERT` / `RELAY_TLS_KEY` (direct-TLS fallback, e.g. port 8443),
 `SESSION_TTL_MS` (default 24h idle), `TOKEN_TTL_MS` (default 2h),
 `AUTH_MAX_FAILURES` / `AUTH_WINDOW_MS` / `AUTH_LOCK_MS` (lockout

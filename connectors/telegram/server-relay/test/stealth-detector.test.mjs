@@ -67,6 +67,10 @@ function spawnRelay(port) {
       SCREENCAST_STALL_MS: "60000",
       SCREENCAST_IDLE_MS: "60000",
       ALLOW_LOCAL_CDP_URL: "1",
+      // Row 73: deterministic timezone default (America/New_York)
+      // regardless of the runner's own TZ/CHROME_TIMEZONE.
+      CHROME_TIMEZONE: "",
+      TZ: "",
       NOTTE_KEEPALIVE_MS: "200",
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -347,5 +351,104 @@ test("stealth scripts are registered before the first navigation on both paths",
   for (const s of remoteScripts) {
     assert.ok(remoteCalls.indexOf(s) < remoteFirstNav,
       "a remote stealth script was registered after the first navigation");
+  }
+});
+
+
+// Row 73: Runtime.enable is a known CDP automation tell
+// (isAutomatedWithCDP) and nothing listens for Runtime events, so
+// it must never be sent — on either path. The timezone override
+// defaults to America/New_York on LOCAL tabs (matching the
+// server/IP location; UTC vs an Ohio IP was flagged live) and is
+// NOT forced onto remote tabs, whose proxy country varies.
+test("row 73: no Runtime.enable anywhere; timezone default local-only", async () => {
+  const known = new Set(fake.targets.keys());
+  await createLocalSession(BASE, "https://example.com");
+  const localId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const known2 = new Set(fake.targets.keys());
+  await createRemoteSession(BASE, "https://example.com");
+  const remoteId = [...fake.targets.keys()].find((id) => !known2.has(id));
+  assert.ok(!fake.calls.some((c) => c.method === "Runtime.enable"),
+    "Runtime.enable must never be sent");
+  const localTz = fake.calls.find((c) => c.target === localId
+    && c.method === "Emulation.setTimezoneOverride");
+  assert.ok(localTz, "timezone override must be sent on a local tab");
+  assert.equal(localTz.params.timezoneId, "America/New_York");
+  assert.ok(!fake.calls.some((c) => c.target === remoteId
+    && c.method === "Emulation.setTimezoneOverride"),
+    "timezone override must not be forced on a remote tab");
+});
+
+// Row 73: a headed tab that already looks like real desktop
+// Chrome (live shape: desktop UA, webdriver false, real plugins,
+// real window.chrome, 1920x1080 screen, outer taller than inner)
+// must receive NO UA override and NO injected scripts — the lies
+// are themselves detectable. Its real window is calibrated to an
+// exact 1280x900 viewport instead of the metrics override
+// (outer == inner is a tell), while the timezone still applies.
+test("row 73: real headed Chrome gets no lies, natural geometry", async () => {
+  fake.setBrowserProbe({
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      + "(KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36",
+    webdriver: false, plugins: 5, chromeRuntime: true,
+    languages: ["en-US", "en"],
+  });
+  fake.setGeometry({
+    innerWidth: 1280, innerHeight: 813,
+    outerWidth: 1280, outerHeight: 900,
+    screenWidth: 1920, screenHeight: 1080,
+    availWidth: 1920, availHeight: 1080, devicePixelRatio: 1,
+  });
+  try {
+    const known = new Set(fake.targets.keys());
+    await createLocalSession(BASE, "https://example.com");
+    const localId = [...fake.targets.keys()].find((id) => !known.has(id));
+    const calls = fake.calls.filter((c) => c.target === localId);
+    assert.ok(!calls.some((c) => c.method === "Emulation.setUserAgentOverride"),
+      "no UA override on a real desktop tab");
+    assert.ok(!calls.some((c) =>
+      c.method === "Page.addScriptToEvaluateOnNewDocument"),
+      "no stealth scripts on a real desktop tab");
+    assert.ok(calls.some((c) => c.method === "Emulation.setTimezoneOverride"),
+      "timezone override still applies on a real desktop tab");
+    assert.ok(fake.calls.some((c) => c.method === "Browser.setWindowBounds"),
+      "the real window must be calibrated");
+    assert.ok(!calls.some((c) =>
+      c.method === "Emulation.setDeviceMetricsOverride"),
+      "no metrics override when geometry is natural");
+  } finally {
+    fake.resetProbeAndGeometry();
+  }
+});
+
+// Row 73: if the real window cannot be calibrated to exactly
+// 1280x900, the metrics override fallback still runs — the
+// input/zoom mapping must never break for geometry coherence.
+test("row 73: uncalibratable window falls back to metrics override", async () => {
+  fake.setBrowserProbe({
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      + "(KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36",
+    webdriver: false, plugins: 5, chromeRuntime: true,
+    languages: ["en-US", "en"],
+  });
+  fake.setGeometry({
+    innerWidth: 1280, innerHeight: 813,
+    outerWidth: 1280, outerHeight: 900,
+    screenWidth: 1920, screenHeight: 1080,
+    availWidth: 1920, availHeight: 1080, devicePixelRatio: 1,
+  });
+  fake.setWindowResizeStuck(true);
+  try {
+    const known = new Set(fake.targets.keys());
+    await createLocalSession(BASE, "https://example.com");
+    const localId = [...fake.targets.keys()].find((id) => !known.has(id));
+    const calls = fake.calls.filter((c) => c.target === localId);
+    const metrics = calls.find((c) =>
+      c.method === "Emulation.setDeviceMetricsOverride");
+    assert.ok(metrics, "metrics override fallback must run");
+    assert.equal(metrics.params.width, 1280);
+    assert.equal(metrics.params.height, 900);
+  } finally {
+    fake.resetProbeAndGeometry();
   }
 });

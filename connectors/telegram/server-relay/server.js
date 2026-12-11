@@ -53,9 +53,16 @@
 //                    already set, that display is used as-is.
 //   CHROME_XVFB_BIN  default Xvfb
 //   CHROME_DISPLAY   default :99 (the virtual display to spawn)
-//   CHROME_TIMEZONE  optional IANA zone (e.g. Asia/Tehran) reported
-//                    to pages instead of the server's own timezone
-//                    (usually UTC — a server tell). Unset = server's.
+//   CHROME_TIMEZONE  IANA zone reported to pages. It MUST match
+//                    the server/IP location (e.g. America/New_York
+//                    for a US-East/Ohio server), not the owner's
+//                    home zone: live 2026-12-11 detectors flagged
+//                    browser UTC vs IP America/New_York (delta
+//                    18000) as proxy/VPN evidence. Unset defaults
+//                    to TZ if set, else America/New_York — change
+//                    it when the server is elsewhere.
+//                    CHROME_TIMEZONE=off disables the override and
+//                    leaves Chrome on the server's own zone.
 //   RELAY_TLS_CERT / RELAY_TLS_KEY  optional direct-TLS fallback
 //   SESSION_TTL_MS   default 86400000 (24h of inactivity)
 //   TOKEN_TTL_MS     default 7200000 (2h; a token is checked at every
@@ -130,7 +137,21 @@ const CHROME_PROFILE = process.env.CHROME_PROFILE
 const CHROME_HEADED = process.env.CHROME_HEADED !== "0";
 const CHROME_XVFB_BIN = process.env.CHROME_XVFB_BIN || "Xvfb";
 const CHROME_DISPLAY = process.env.CHROME_DISPLAY || ":99";
-const CHROME_TIMEZONE = (process.env.CHROME_TIMEZONE || "").trim();
+// Row 73: timezone must cohere with the IP location. The old
+// optional/unset behaviour left pages on UTC while the server IP
+// geolocated to America/New_York — detectors flagged exactly that
+// mismatch. Default to the US-East zone (this relay's reference
+// deployment); installers elsewhere set CHROME_TIMEZONE to their
+// server's zone (see docs/server-browser-setup.md). "off" is the
+// explicit escape hatch. Applied to LOCAL tabs only: a remote
+// (Notte) browser's proxy country can differ per session, so
+// forcing the local server's zone onto it would create the same
+// mismatch there.
+const CHROME_TIMEZONE_RAW = (process.env.CHROME_TIMEZONE || "").trim();
+const CHROME_TIMEZONE = CHROME_TIMEZONE_RAW.toLowerCase() === "off"
+  ? ""
+  : (CHROME_TIMEZONE_RAW || (process.env.TZ || "").trim()
+     || "America/New_York");
 const TLS_CERT = process.env.RELAY_TLS_CERT || "";
 const TLS_KEY = process.env.RELAY_TLS_KEY || "";
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000);
@@ -464,7 +485,18 @@ async function ensureChrome() {
     "--window-size=1280,900",
     ...(headed
       ? ["--window-position=0,0", "--no-first-run",
-         "--no-default-browser-check", "--hide-crash-restore-bubble"]
+         "--no-default-browser-check", "--hide-crash-restore-bubble",
+         // Row 73: headed under Xvfb had NO WebGL context at all
+         // (live 2026-12-11: browserleaks WebGL/WebGL2 both
+         // "supported, but disabled or unavailable") — Chrome no
+         // longer falls back to SwiftShader automatically. ANGLE
+         // on desktop GL lets Mesa llvmpipe provide a real
+         // (software) GL stack when the Mesa packages are
+         // installed (see the setup guide). Deliberately NOT
+         // --enable-unsafe-swiftshader: Chromium warns that flag
+         // lowers security for untrusted content, and this
+         // browser signs in to real accounts.
+         "--use-angle=gl"]
       : ["--hide-scrollbars"]),
     "--disable-blink-features=AutomationControlled",
     "about:blank",
@@ -473,7 +505,18 @@ async function ensureChrome() {
   try {
     chromeProc = spawn(CHROME_BIN, args, {
       stdio: "ignore",
-      env: headed ? { ...process.env, DISPLAY: display } : process.env,
+      // Row 73: TZ in Chrome's own environment, so the process
+      // timezone itself matches the IP location (Intl, Date,
+      // workers, downloads) instead of only the per-tab
+      // Emulation.setTimezoneOverride. The override is still sent
+      // per local tab: it covers a Chrome the relay re-attached
+      // to (spawned before this env existed). CHROME_TIMEZONE=off
+      // leaves the inherited environment untouched.
+      env: {
+        ...process.env,
+        ...(headed ? { DISPLAY: display } : {}),
+        ...(CHROME_TIMEZONE ? { TZ: CHROME_TIMEZONE } : {}),
+      },
     });
   } catch (err) {
     log(`chrome spawn failed: ${err.code || err.message}`);
@@ -867,7 +910,73 @@ const STEALTH_WEBGL_SOURCE = `(() => {
   });
 })();`;
 
-async function applyStealth(cdp) {
+// Row 73: probe a fresh tab BEFORE lying to it. Headed Chrome
+// (row 72) already presents a real desktop UA (no HeadlessChrome),
+// webdriver === false, the real PluginArray and the real
+// window.chrome — live 2026-12-11 sannysoft passed all of those.
+// Every override/script sent anyway is a detectable lie of its
+// own: non-native getters, a wrapped WebGL getParameter, and a
+// client-hints inconsistency the UA override itself introduced
+// (brands Not-A.Brand 99 vs fullVersionList 24.0.0.0). So: probe
+// first, and only fall back to the row-55 stealth when the tab
+// actually looks headless/automated. The probe is one
+// Runtime.evaluate on about:blank — no Runtime.enable (see
+// finishTab), nothing a page can observe afterwards.
+const BROWSER_PROBE_SOURCE = `/* museBrowserProbe */ (() => ({
+  userAgent: navigator.userAgent,
+  webdriver: navigator.webdriver,
+  plugins: navigator.plugins ? navigator.plugins.length : 0,
+  chromeRuntime: !!(window.chrome && window.chrome.runtime),
+  languages: Array.from(navigator.languages || []),
+  innerWidth, innerHeight, outerWidth, outerHeight,
+  screenWidth: screen.width, screenHeight: screen.height,
+  availWidth: screen.availWidth, availHeight: screen.availHeight,
+  devicePixelRatio,
+}))()`;
+
+async function probeBrowser(cdp) {
+  try {
+    const r = await cdp.send("Runtime.evaluate", {
+      expression: BROWSER_PROBE_SOURCE, returnByValue: true,
+    });
+    const v = r && r.result && r.result.value;
+    return v && typeof v === "object" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function looksLikeRealDesktop(probe) {
+  return !!probe
+    && typeof probe.userAgent === "string"
+    && !/HeadlessChrome/i.test(probe.userAgent)
+    && probe.webdriver === false
+    && Number(probe.plugins) > 0
+    && probe.chromeRuntime === true;
+}
+
+async function applyStealth(cdp, { remote = false, probe = null } = {}) {
+  // Row 73: timezone first, and on local tabs even when the
+  // browser is otherwise real — headed mode fixed the headless
+  // tells but pages still saw UTC against an America/New_York IP.
+  // Emulation.setTimezoneOverride drives Intl/Date in the page;
+  // TZ in Chrome's spawn env (ensureChrome) covers the process
+  // side. Remote tabs are skipped (their proxy country varies).
+  // A bad zone name must not take the rest of stealth down.
+  if (!remote && CHROME_TIMEZONE) {
+    try {
+      await cdp.send("Emulation.setTimezoneOverride",
+        { timezoneId: CHROME_TIMEZONE });
+    } catch (err) {
+      log(`timezone override failed: ${err.message || err}`);
+    }
+  }
+  if (looksLikeRealDesktop(probe)) {
+    // Real headed Chrome: the truth is already correct. Sending
+    // the UA override or any injected script would only add
+    // detectable fakes, so send nothing.
+    return;
+  }
   const info = await chromeVersion();
   const browser = info && typeof info.Browser === "string" ? info.Browser : "";
   const { major, full } = chromeVersionParts(browser);
@@ -877,11 +986,18 @@ async function applyStealth(cdp) {
     // surface from the UA string — without metadata it still reports
     // the real headless browser's brands. Keep it consistent with
     // the desktop UA above (same major version, Linux, not mobile).
+    // Row 73: brands and fullVersionList must agree with each
+    // other too (live: Not-A.Brand 99 vs 24.0.0.0).
     userAgentMetadata: {
       brands: [
         { brand: "Chromium", version: major },
         { brand: "Google Chrome", version: major },
-        { brand: "Not-A.Brand", version: "99" },
+        { brand: "Not-A.Brand", version: "24" },
+      ],
+      fullVersionList: [
+        { brand: "Chromium", version: full },
+        { brand: "Google Chrome", version: full },
+        { brand: "Not-A.Brand", version: "24.0.0.0" },
       ],
       fullVersion: full,
       platform: "Linux",
@@ -898,8 +1014,11 @@ async function applyStealth(cdp) {
   // detector checks Object.getOwnPropertyDescriptor(navigator,
   // "webdriver")); on the prototype there is no own property to find,
   // exactly like real Chrome.
+  // Row 73: each hide is a conditional no-op when the real value
+  // is already correct, so a partially-real browser (real
+  // webdriver/languages, headless UA) keeps its native getters.
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "Object.defineProperty(Object.getPrototypeOf(navigator), 'webdriver', { get: () => false, configurable: true });",
+    source: "if (navigator.webdriver !== false) Object.defineProperty(Object.getPrototypeOf(navigator), 'webdriver', { get: () => false, configurable: true });",
   });
   // window.chrome as a data property (a value), like real Chrome —
   // not an accessor getter — with the top-level members a desktop
@@ -910,7 +1029,7 @@ async function applyStealth(cdp) {
     source: "if (!(window.chrome && window.chrome.runtime)) Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false }, webstore: {} }, writable: true, configurable: true, enumerable: true });",
   });
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "Object.defineProperty(Object.getPrototypeOf(navigator), 'languages', { get: () => ['en-US', 'en'], configurable: true });",
+    source: "if (JSON.stringify(Array.from(navigator.languages || [])) !== '[\"en-US\",\"en\"]') Object.defineProperty(Object.getPrototypeOf(navigator), 'languages', { get: () => ['en-US', 'en'], configurable: true });",
   });
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
     source: STEALTH_PLUGINS_SOURCE,
@@ -918,18 +1037,6 @@ async function applyStealth(cdp) {
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
     source: STEALTH_WEBGL_SOURCE,
   });
-  // Row 72: the server's timezone (usually UTC) is a server tell —
-  // live 2026-12-11 the browser reported UTC while the owner is in
-  // Asia/Tehran. Only when the operator sets CHROME_TIMEZONE; a bad
-  // zone name must not take the rest of stealth down with it.
-  if (CHROME_TIMEZONE) {
-    try {
-      await cdp.send("Emulation.setTimezoneOverride",
-        { timezoneId: CHROME_TIMEZONE });
-    } catch (err) {
-      log(`timezone override failed: ${err.message || err}`);
-    }
-  }
 }
 
 async function createSession(url, opts = {}) {
@@ -1256,6 +1363,73 @@ async function addTabForSession(session, url) {
   return session.remote ? addRemoteTab(session, url) : addTab(session, url);
 }
 
+// Row 73: geometry coherence. Emulation.setDeviceMetricsOverride
+// forces outerWidth == innerWidth and outerHeight == innerHeight
+// (live 2026-12-11: 1280/1280, 900/900) — no real desktop window
+// has zero browser chrome, so the override itself is a tell even
+// in headed mode. For a LOCAL headed tab, first try to size the
+// real window so the viewport is exactly 1280x900 naturally:
+// measure, resize by the inner-size delta via the browser-level
+// Browser.setWindowBounds, re-measure (bounded). Accept only an
+// exact 1280x900 inner with a plausible chrome height and a
+// screen that contains the window; anything else falls back to
+// the metrics override, so the 1280x900 input/zoom mapping can
+// never break. Remote tabs keep the override (their window is
+// not ours to size, and Notte opens at its own size).
+function geometryIsNatural(g) {
+  return !!g
+    && g.innerWidth === 1280 && g.innerHeight === 900
+    && g.outerWidth >= 1280 && g.outerWidth <= 1296
+    && g.outerHeight >= 940 && g.outerHeight <= 1040
+    && g.screenWidth >= g.outerWidth
+    && g.screenHeight >= g.outerHeight
+    && g.devicePixelRatio === 1;
+}
+
+async function calibrateLocalWindow(cdp, targetId, probe) {
+  if (geometryIsNatural(probe)) return true;
+  // Only a headed-looking window is worth resizing: real browser
+  // chrome (outer taller than inner) on a desktop-sized screen.
+  // Headless (outer == inner, 800x600 screen) goes straight to
+  // the override, exactly as before.
+  if (!probe
+      || !(probe.outerHeight >= probe.innerHeight + 20)
+      || !(probe.screenWidth >= 1600 && probe.screenHeight >= 900)) {
+    return false;
+  }
+  let browserCdp = null;
+  try {
+    const info = await chromeVersion();
+    const wsUrl = info && info.webSocketDebuggerUrl;
+    if (!wsUrl) return false;
+    browserCdp = new Cdp(wsUrl);
+    await browserCdp.connect();
+    const { windowId } = await browserCdp.send(
+      "Browser.getWindowForTarget", { targetId });
+    let g = probe;
+    for (let i = 0; i < 3; i++) {
+      await browserCdp.send("Browser.setWindowBounds", {
+        windowId,
+        bounds: {
+          left: 0, top: 0,
+          width: g.outerWidth + (1280 - g.innerWidth),
+          height: g.outerHeight + (900 - g.innerHeight),
+          windowState: "normal",
+        },
+      });
+      await sleep(120);
+      g = await probeBrowser(cdp);
+      if (geometryIsNatural(g)) return true;
+      if (!g) return false;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (browserCdp) browserCdp.close();
+  }
+}
+
 // Wire a fresh target up as a tab: enable the domains, apply
 // stealth, turn on Fetch interception, register the screencast and
 // navigation handlers, and navigate to the requested URL. The cdp
@@ -1263,13 +1437,23 @@ async function addTabForSession(session, url) {
 // browser socket (remote) — both speak the same send/on surface.
 async function finishTab(session, targetId, cdp, url) {
   await cdp.send("Page.enable");
-  await cdp.send("Runtime.enable");
+  // Row 73: NO Runtime.enable. It is a known CDP automation tell
+  // (live 2026-12-11: deviceandbrowserinfo isAutomatedWithCDP
+  // true in headed mode, everything else passing): enabling the
+  // Runtime domain makes Chromium serialize console arguments,
+  // which detector scripts observe via Error.stack getters /
+  // Proxy traps. Nothing here listens for Runtime events, and
+  // Runtime.evaluate works without the domain enabled — so the
+  // domain is simply never enabled, on local or remote tabs.
+  const probe = await probeBrowser(cdp);
   try {
-    await applyStealth(cdp);
+    await applyStealth(cdp, { remote: !!session.remote, probe });
   } catch (err) {
     // Best-effort only: a stealth failure must never break the session.
     log(`stealth setup failed: ${err.message || err}`);
   }
+  const naturalGeometry = !session.remote
+    && await calibrateLocalWindow(cdp, targetId, probe);
   // Every tab browses at exactly 1280x900: the local Chrome is launched
   // with --window-size=1280,900, but a remote (Notte) Chrome opens at
   // its own size (observed 1365x681) and the whole input path assumes
@@ -1278,7 +1462,10 @@ async function finishTab(session, targetId, cdp, url) {
   // 720x506 and the touch mapping exact. Best-effort like stealth:
   // a failure must never break session creation (the mapping degrades,
   // the session still works).
-  try {
+  // Row 73: skipped when the real local window already gives an
+  // exact, natural 1280x900 viewport (see calibrateLocalWindow) —
+  // the override's outer == inner geometry is itself a tell.
+  if (!naturalGeometry) try {
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
       // Row 72: without these, screen.* stays the real display —

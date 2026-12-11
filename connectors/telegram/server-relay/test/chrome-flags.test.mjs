@@ -59,7 +59,7 @@ function spawnRelay(port, chromePort, extraEnv) {
   const argvFile = path.join(dir, "argv.txt");
   const recorder = path.join(dir, "chrome-recorder.sh");
   fs.writeFileSync(recorder,
-    `#!/bin/sh\necho "$@" > ${argvFile}\necho "DISPLAY=$DISPLAY" >> ${argvFile}\nsleep 30\n`);
+    `#!/bin/sh\necho "$@" > ${argvFile}\necho "DISPLAY=$DISPLAY" >> ${argvFile}\necho "TZ=$TZ" >> ${argvFile}\nsleep 30\n`);
   fs.chmodSync(recorder, 0o755);
   const child = spawn("node", ["server.js"], {
     cwd: RELAY_DIR,
@@ -78,6 +78,9 @@ function spawnRelay(port, chromePort, extraEnv) {
       // same reason (a runner with a real display would go headed).
       CHROME_HEADED: "0",
       DISPLAY: "",
+      // Row 73: deterministic timezone default regardless of runner.
+      CHROME_TIMEZONE: "",
+      TZ: "",
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -180,6 +183,12 @@ test("row 72: headed by default — Xvfb spawned, no --headless, DISPLAY set", a
   assert.match(argv, /--no-first-run/);
   assert.match(argv, /--window-size=1280,900/);
   assert.match(argv, new RegExp(`DISPLAY=${display}`));
+  // Row 73: ANGLE on desktop GL (Mesa llvmpipe WebGL under Xvfb;
+  // never --enable-unsafe-swiftshader) and TZ matching the IP
+  // location in Chrome's own environment.
+  assert.match(argv, /--use-angle=gl/);
+  assert.doesNotMatch(argv, /enable-unsafe-swiftshader/);
+  assert.match(argv, /TZ=America\/New_York/);
   try { fs.unlinkSync("/tmp/.X11-unix/X187"); } catch { /* ignore */ }
 });
 
@@ -195,4 +204,30 @@ test("row 72: missing Xvfb falls back to headless, browser still launches", asyn
   fireSessionCreate(base);
   const argv = await waitForFile(argvFile);
   assert.match(argv, /--headless=new/);
+});
+
+
+// Row 73: CHROME_TIMEZONE=off is the explicit escape hatch —
+// Chrome inherits the server's own zone (no TZ injected).
+test("row 73: CHROME_TIMEZONE=off injects no TZ", async () => {
+  const port = 18776;
+  const argvFile = spawnRelay(port, 18996, { CHROME_TIMEZONE: "off" });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHealth(base);
+  fireSessionCreate(base);
+  const argv = await waitForFile(argvFile);
+  assert.match(argv, /^TZ=$/m);
+});
+
+// Row 73: an operator zone (server elsewhere) wins over the
+// America/New_York default.
+test("row 73: CHROME_TIMEZONE=<zone> is passed as TZ", async () => {
+  const port = 18777;
+  const argvFile = spawnRelay(port, 18997,
+    { CHROME_TIMEZONE: "Europe/Berlin" });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHealth(base);
+  fireSessionCreate(base);
+  const argv = await waitForFile(argvFile);
+  assert.match(argv, /TZ=Europe\/Berlin/);
 });
