@@ -609,6 +609,31 @@ def _valid_relay_url(value):
     return False
 
 
+RELAY_CALLBACK_PREFIX = "brwmode:relay:"
+# Telegram callback_data is capped at 64 UTF-8 bytes. The relay picker
+# sends brwmode:relay:<name>, so the name itself gets the remaining
+# bytes (Persian names cost two bytes per character).
+RELAY_NAME_MAX_BYTES = 64 - len(RELAY_CALLBACK_PREFIX.encode("utf-8"))
+
+
+def _valid_relay_name(value):
+    """The stripped relay name when it is safe to put in a picker
+    button, else None. '|' and ';' are button-spec separators and a
+    newline/control character breaks the one-line button label, so
+    none of them may appear in a name (rows 7 and 19)."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or len(name.encode("utf-8")) > RELAY_NAME_MAX_BYTES:
+        return None
+    if any(c in "|;" or (c.isspace() and c != " ")
+           or ord(c) < 32 or ord(c) == 127
+           or "\u202a" <= c <= "\u202e" or "\u2066" <= c <= "\u2069"
+           for c in name):
+        return None
+    return name
+
+
 def _strip_url_userinfo(value):
     """A URL with any embedded user:password removed, for display.
     Stored relays from before row 32 may still carry credentials in
@@ -693,6 +718,12 @@ def _normalize_config(raw_cfg, issues):
                 clean_cfg[k] = v
             else:
                 issues.append(f"config.{k}")
+    # config.relay_url is only a mirror of the default (first) relay
+    # once config.relays exists. Repair a stale mirror on load (row
+    # 20) instead of letting config show point at a removed relay.
+    if isinstance(clean_cfg.get("relays"), list):
+        relays = clean_cfg["relays"]
+        clean_cfg["relay_url"] = relays[0]["relay_url"] if relays else None
     return clean_cfg
 
 
@@ -1318,12 +1349,16 @@ def _pair_hash(code, salt):
     return hashlib.sha256((salt + code).encode()).hexdigest()
 
 
-def try_pair(st, msg):
-    """Handle '/pair CODE'.
+def _try_pair(st, msg):
+    """Handle '/pair CODE' and report how the attempt ended.
 
-    Returns the chat id when pairing succeeded, False when the attempt was
-    used up without success (wrong code, bot/anonymous admin, or this user
-    has no tries left) and None when the message is not a pairing attempt.
+    The result keeps try_pair's legacy shape (chat id / False / None);
+    status distinguishes a consumed wrong code and an expired code
+    from attempts that must stay silent (no active code, a bot or
+    anonymous admin, or a user whose tries are already exhausted).
+    tries_left is the smaller of the per-user and whole-code caps
+    after a wrong code, so the private-chat notice never promises a
+    try the total cap has already burned.
 
     It also works from a chat that is already paired: that registers the
     sender as the owner of that chat (useful for a group that was paired
@@ -1334,20 +1369,20 @@ def try_pair(st, msg):
     m = _PAIR_RE.match((msg.get("text") or "").strip())
     pair = st.get("pair")
     if not m or not pair:
-        return None
+        return {"result": None, "status": "none", "tries_left": None}
     if time.time() > pair["expires"]:
         st["pair"] = None
-        return None
+        return {"result": None, "status": "expired", "tries_left": 0}
     sender = msg.get("from") or {}
     if (msg.get("sender_chat") or sender.get("is_bot")
             or sender.get("id") == GROUP_ANON_BOT_ID):
-        return False
+        return {"result": False, "status": "rejected", "tries_left": None}
     cid = (msg.get("chat") or {}).get("id")
     uid = sender.get("id")
     key = str(uid if uid is not None else f"chat{cid}")
     by_user = pair.setdefault("by_user", {})
     if by_user.get(key, 0) >= PAIR_MAX_TRIES:
-        return False
+        return {"result": False, "status": "exhausted", "tries_left": 0}
     if hmac.compare_digest(_pair_hash(m.group(1), pair["salt"]), pair["hash"]):
         if uid is not None and not st["owners"]:
             st["owners"] = sorted(_owner_ids(st))      # keep the implicit owners
@@ -1371,13 +1406,19 @@ def try_pair(st, msg):
             st["last_paired"] = {"chat_id": cid, "salt": pair["salt"],
                                  "at": time.time(), "reported": False}
         st["pair"] = None
-        return cid
+        return {"result": cid, "status": "paired", "tries_left": None}
     by_user[key] = by_user.get(key, 0) + 1
     pair["tries"] = pair.get("tries", 0) + 1
+    tries_left = max(0, min(PAIR_MAX_TRIES - by_user[key],
+                            PAIR_MAX_TRIES_TOTAL - pair["tries"]))
     if pair["tries"] >= PAIR_MAX_TRIES_TOTAL:
         st["pair"] = None
-    return False
+    return {"result": False, "status": "wrong", "tries_left": tries_left}
 
+
+def try_pair(st, msg):
+    """Legacy result of _try_pair: chat id, False, or None."""
+    return _try_pair(st, msg)["result"]
 
 # --------------------------------------------------------------------------
 # update processing
@@ -1465,11 +1506,14 @@ def remember_files(st, atts, chat_id):
         st["seen_files"].pop(next(iter(st["seen_files"])))
 
 
-def _wrong_code_item(u, m, chat):
+def _wrong_code_item(u, m, chat, attempt=None):
     sender = m.get("from") or {}
+    attempt = attempt or {}
     return {"update_id": u.get("update_id"), "chat_id": chat.get("id"),
             "chat_type": chat.get("type"), "message_id": m.get("message_id"),
-            "from": {"id": sender.get("id")}, "text": "", "pair_wrong": True}
+            "from": {"id": sender.get("id")}, "text": "", "pair_wrong": True,
+            "pair_status": attempt.get("status") or "wrong",
+            "pair_tries_left": attempt.get("tries_left")}
 
 
 def _migrate_chat(st, old_cid, new_cid):
@@ -1642,9 +1686,17 @@ def process_updates(st, updates, include_edited, max_chars, pair=True, migrated=
         chat = m.get("chat") or {}
         cid = chat.get("id")
         if cid not in st["allowed_chats"]:
-            done = try_pair(st, m) if (pair and not edited) else None
+            attempt = _try_pair(st, m) if (pair and not edited) else None
+            done = attempt["result"] if attempt else None
             if done:
                 paired.append(done)
+            elif attempt and attempt["status"] in ("wrong", "expired"):
+                # Row 43: a consumed wrong code (or the moment a code
+                # expires) gets a private-chat notice through _screen;
+                # groups stay silent there. Attempts with no active
+                # code, from bots, or after the per-user cap remain
+                # ignored, so strangers cannot make the bot chatter.
+                messages.append(_wrong_code_item(u, m, chat, attempt))
             else:
                 ignored[cid] = ignored.get(cid, 0) + 1
             continue
@@ -1655,13 +1707,15 @@ def process_updates(st, updates, include_edited, max_chars, pair=True, migrated=
             continue
         if (pair and not edited and st.get("pair")
                 and _PAIR_RE.match((m.get("text") or "").strip())):
-            done = try_pair(st, m)       # owner registration from a paired chat
-            if done is not None:
-                if done:
-                    paired.append(done)
-                else:                    # wrong code: used up, never handed to Muse
-                    messages.append(_wrong_code_item(u, m, chat))
-                continue
+            # Owner registration from a paired chat. Wrong and expired
+            # codes are used up here too, never handed to Muse.
+            attempt = _try_pair(st, m)
+            done = attempt["result"]
+            if done:
+                paired.append(done)
+            else:
+                messages.append(_wrong_code_item(u, m, chat, attempt))
+            continue
         text, truncated = clean(m.get("text") or m.get("caption") or "", max_chars)
         # Data sent by a Web App (Mini App): the message itself has no
         # text, the data arrives in web_app_data instead. Treat the data
@@ -2717,9 +2771,13 @@ OPENMEBROWSER_COMMAND = {"command": "openmebrowser",
                      "description": "Open the live browser WebApp (private, no wake)"}
 CLOSEMEBROWSER_COMMAND = {"command": "closemebrowser",
                       "description": "Close the live browser (private, no wake)"}
-# WebApp tokens live 2 hours on the relay; refresh a token older than
-# this before handing the owner a button, so the link never dies mid-tap.
-TOKEN_FRESH_SECONDS = 110 * 60
+# WebApp tokens live 2 hours on the relay. Refresh one older than
+# this before handing the owner a button, so every button carries at
+# least an hour of token life (row 34: at the old 110-minute line a
+# button could drop an active viewer ~10 minutes later).
+TOKEN_TTL_SECONDS = 120 * 60
+TOKEN_MIN_REMAINING_SECONDS = 60 * 60
+TOKEN_FRESH_SECONDS = TOKEN_TTL_SECONDS - TOKEN_MIN_REMAINING_SECONDS
 
 
 def _effective_bot_commands(st=None):
@@ -2786,7 +2844,18 @@ HELP_TEXT = (
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")
-WRONG_CODE_TEXT = "That pairing code is not correct."
+def _pair_notice_text(m):
+    """Private-chat notice for a wrong or expired pairing code."""
+    if m.get("pair_status") == "expired":
+        return "کد جفت‌شدن منقضی شده؛ کد تازه بگیر و دوباره بفرست."
+    left = m.get("pair_tries_left")
+    if _is_int(left) and left <= 0:
+        return ("کد جفت‌شدن اشتباه است و تلاشی برای این کد نمانده؛ "
+                "کد تازه بگیر.")
+    if _is_int(left):
+        fa_left = str(left).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+        return f"کد جفت‌شدن اشتباه است؛ {fa_left} تلاش مانده."
+    return "کد جفت‌شدن اشتباه است."
 
 
 def spath(name):
@@ -4242,7 +4311,7 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             _say(m["chat_id"], UNSUPPORTED_TEXT)
             continue
         if kind == "wrong_code":
-            _say(m["chat_id"], WRONG_CODE_TEXT)
+            _say(m["chat_id"], _pair_notice_text(m))
             continue
         if kind == "rate_limited":
             _say(m["chat_id"], "Rate limit reached for /muse; please wait before asking again.")
@@ -5710,8 +5779,11 @@ def _sync_first_relay(st, relay_url):
     if not isinstance(relays, list):
         return
     if relay_url is None:
-        cfgd["relays"] = [r for r in relays
-                          if r.get("name") != "سرور خودت"]
+        # Clearing the legacy slot removes the default relay itself,
+        # whatever it is named; the next relay becomes the default
+        # and the mirror must follow it (row 20).
+        cfgd["relays"] = relays[1:]
+        _sync_relay_url_mirror(st)
         return
     if relays:
         relays[0] = dict(relays[0], relay_url=relay_url)
@@ -5719,6 +5791,7 @@ def _sync_first_relay(st, relay_url):
         secret = ((st or {}).get("server_browser") or {}).get("secret")
         cfgd["relays"] = [{"name": "سرور خودت", "relay_url": relay_url,
                            "secret": secret}]
+    _sync_relay_url_mirror(st)
 
 
 def _resolve_relay(st, name=None):
@@ -5773,12 +5846,17 @@ def _load_countries():
                 data = json.load(fh)
             for entry in data.get("countries", []):
                 code = entry.get("code")
-                if not (isinstance(code, str) and len(code) == 2):
+                if not (isinstance(code, str) and len(code) == 2
+                        and code.isascii() and code.isalpha()):
                     continue
+                code = code.lower()
                 for name in list(entry.get("fa", [])) + list(entry.get("en", [])):
                     if isinstance(name, str) and name.strip():
-                        table.setdefault(_normalize_country_name(name),
-                                         code.lower())
+                        table.setdefault(_normalize_country_name(name), code)
+                # A known code resolves to itself, but aliases win:
+                # the table defines UK as an alias of gb, so reading
+                # the table first is what makes UK -> gb (row 15).
+                table.setdefault(code, code)
         except (OSError, ValueError):
             table = {}
         _COUNTRIES_CACHE = table
@@ -5786,16 +5864,16 @@ def _load_countries():
 
 
 def _resolve_country(text):
-    """Map a Persian/English country name (or a two-letter code) to the
-    Notte proxy country code. Returns None for «هر کشور» / «تصادفی»
-    (no country: default proxies). Raises ValueError for an unknown name."""
+    """Map a Persian/English country name (or a known two-letter code)
+    to the Notte proxy country code. Returns None for «هر کشور» /
+    «تصادفی» (no country: default proxies). Raises ValueError for an
+    unknown name or code: an arbitrary two-letter string is not a
+    country, and aliases in the table (UK -> gb) must win (row 15)."""
     if text is None or not str(text).strip():
         raise ValueError("empty country name")
     t = _normalize_country_name(str(text))
     if t in ("هرکشور", "تصادفی", "any", "random", "anycountry"):
         return None
-    if len(t) == 2 and t.isascii() and t.isalpha():
-        return t
     code = _load_countries().get(t)
     if code is None:
         raise ValueError(f"unknown country {text!r}")
@@ -6104,6 +6182,14 @@ def cmd_server_browser(a):
             raise CliError("server-browser relay-add needs --name NAME", 2,
                            hint="server-browser relay-add --name <name> "
                                 "--url https://<subdomain>")
+        name = _valid_relay_name(a.name)
+        if name is None:
+            raise CliError(
+                "server-browser relay-add --name is too long or has "
+                "unsupported characters", 2,
+                hint=f"Use at most {RELAY_NAME_MAX_BYTES} UTF-8 bytes "
+                     "(the picker callback is capped at 64 bytes) and "
+                     "no '|', ';', newline or control characters.")
         if not a.url or not _valid_relay_url(a.url.strip()):
             raise CliError(
                 "server-browser relay-add needs a valid --url URL", 2,
@@ -6113,8 +6199,8 @@ def cmd_server_browser(a):
         with state_lock():
             st = load_state()
             relays = _ensure_relays(st)
-            if any(r["name"] == a.name.strip() for r in relays):
-                raise CliError(f"relay {a.name.strip()!r} already exists", 2,
+            if any(r["name"] == name for r in relays):
+                raise CliError(f"relay {name!r} already exists", 2,
                                hint="List the relays with "
                                     "`server-browser relay-list`.")
             secret = None
@@ -6130,11 +6216,11 @@ def cmd_server_browser(a):
                 if secret:
                     sb["secret"] = None
                     st["server_browser"] = sb
-            relays.append({"name": a.name.strip(),
+            relays.append({"name": name,
                            "relay_url": a.url.strip(), "secret": secret})
             _sync_relay_url_mirror(st)
             save_state(st)
-        log_event("server_browser_relay_added", relay=a.name.strip())
+        log_event("server_browser_relay_added", relay=name)
         out({"ok": True, "relays": _public_relays(st)})
         return
     if a.action == "relay-remove":
@@ -6402,6 +6488,11 @@ def cmd_config(a):
                 if not lo <= parsed <= hi:
                     raise CliError(f"{key} must be between {lo} and {hi}", 2)
             st.setdefault("config", {})[key] = parsed
+            if key == "relay_url":
+                # Clearing removed the old default above; the mirror
+                # now belongs to the promoted relay, not to the empty
+                # value just written (row 20).
+                _sync_relay_url_mirror(st)
             save_state(st)
     out({"ok": True, "config": _public_config(st)})
 

@@ -95,7 +95,7 @@ class TestPerChatOwners(W):                                # item 2
         _, r, _ = self.watch()
         self.assertEqual(r["event"], "idle")                # Muse is not woken
         self.assertEqual(tg.load_state()["delivered"], {})
-        self.assertEqual(self.fake.sent[sent]["text"], "That pairing code is not correct.")
+        self.assertEqual(self.fake.sent[sent]["text"], "کد جفت‌شدن اشتباه است؛ ۴ تلاش مانده.")
         self.assertEqual(tg.load_state()["pair"]["tries"], 1)
 
     def test_a_wrong_code_in_a_group_is_used_up_silently_and_logged(self):
