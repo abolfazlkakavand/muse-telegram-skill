@@ -121,8 +121,11 @@ test("a remote tab is forced to the 1280x900 viewport before navigating", async 
   const metrics = calls.find((c) =>
     c.method === "Emulation.setDeviceMetricsOverride");
   assert.ok(metrics, "viewport override must be sent on a remote tab");
+  // Row 72: screenWidth/screenHeight ride along so screen.* is a
+  // normal 1920x1080 desktop, not headless's 800x600.
   assert.deepEqual(metrics.params,
-    { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
+      screenWidth: 1920, screenHeight: 1080 });
   const firstNav = calls.findIndex((c) => c.method === "Page.navigate");
   assert.ok(calls.findIndex((c) =>
     c.method === "Emulation.setDeviceMetricsOverride") < firstNav,

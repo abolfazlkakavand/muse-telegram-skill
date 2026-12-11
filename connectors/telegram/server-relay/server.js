@@ -1,7 +1,7 @@
 // Relay: live browser on the owner's own server (Muse Telegram skill).
 //
 // What it does:
-//   - Spawns (or attaches to) headless Google Chrome on localhost and
+//   - Spawns (or attaches to) Google Chrome on localhost and
 //     drives it over CDP (Chrome DevTools Protocol) — or drives a
 //     REMOTE Chrome over a caller-supplied browser-level CDP WebSocket
 //     (a Notte cloud browser: POST /sessions with cdp_url). Remote
@@ -41,6 +41,21 @@
 //   CHROME_BIN       default google-chrome
 //   CHROME_PORT      default 9222 (localhost only)
 //   CHROME_PROFILE   default ./chrome-profile (logins persist here)
+//   CHROME_HEADED    default on: Chrome runs HEADED under a virtual
+//                    display (Xvfb, spawned by the relay) so it looks
+//                    like a normal desktop browser — Google sign-in
+//                    refuses headless/automated browsers ("This
+//                    browser or app may not be secure"). Needs the
+//                    `xvfb` package on the server; without it the
+//                    relay logs a warning and falls back to headless
+//                    so the browser keeps working. CHROME_HEADED=0
+//                    forces the old headless mode. If DISPLAY is
+//                    already set, that display is used as-is.
+//   CHROME_XVFB_BIN  default Xvfb
+//   CHROME_DISPLAY   default :99 (the virtual display to spawn)
+//   CHROME_TIMEZONE  optional IANA zone (e.g. Asia/Tehran) reported
+//                    to pages instead of the server's own timezone
+//                    (usually UTC — a server tell). Unset = server's.
 //   RELAY_TLS_CERT / RELAY_TLS_KEY  optional direct-TLS fallback
 //   SESSION_TTL_MS   default 86400000 (24h of inactivity)
 //   TOKEN_TTL_MS     default 7200000 (2h; a token is checked at every
@@ -107,6 +122,15 @@ const CHROME_BIN = process.env.CHROME_BIN || "google-chrome";
 const CHROME_PORT = Number(process.env.CHROME_PORT || 9222);
 const CHROME_PROFILE = process.env.CHROME_PROFILE
   || path.join(__dirname, "chrome-profile");
+// Row 72: headed by default (see the env docs at the top). Headless
+// Chrome is what Google sign-in refuses; a headed Chrome under Xvfb
+// presents like a normal desktop browser. The fallback to headless
+// when no display can be started keeps a server without the xvfb
+// package working exactly as before.
+const CHROME_HEADED = process.env.CHROME_HEADED !== "0";
+const CHROME_XVFB_BIN = process.env.CHROME_XVFB_BIN || "Xvfb";
+const CHROME_DISPLAY = process.env.CHROME_DISPLAY || ":99";
+const CHROME_TIMEZONE = (process.env.CHROME_TIMEZONE || "").trim();
 const TLS_CERT = process.env.RELAY_TLS_CERT || "";
 const TLS_KEY = process.env.RELAY_TLS_KEY || "";
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000);
@@ -361,6 +385,12 @@ async function handleFetchPaused(cdp, params) {
 // ---------------------------------------------------------------------------
 
 let chromeProc = null;
+let xvfbProc = null;
+// "headed" | "headless" once THIS relay launched Chrome; "unknown"
+// when it re-attached to a Chrome someone else started (a relay
+// restart that left Chrome running). Reported on /health so the
+// owner can confirm the headed mode actually took after a pull.
+let chromeMode = "unknown";
 
 async function chromeVersion() {
   try {
@@ -370,6 +400,41 @@ async function chromeVersion() {
   } catch {
     return null;
   }
+}
+
+// Row 72: make sure a display exists for headed Chrome. An existing
+// DISPLAY (desktop session, xvfb-run wrapper) is used as-is;
+// otherwise the relay spawns its own Xvfb (1920x1080, so screen.*
+// looks like a normal desktop monitor and is larger than the
+// 1280x900 window — headless reported an 800x600 screen smaller
+// than its own window, a plain automation tell). Returns the
+// DISPLAY value, or null when no display could be started (no xvfb
+// package, display taken, ...) — the caller then falls back to
+// headless instead of failing session creation.
+async function ensureDisplay() {
+  if (process.env.DISPLAY) return process.env.DISPLAY;
+  if (xvfbProc) return CHROME_DISPLAY;
+  const num = CHROME_DISPLAY.replace(/^:/, "").split(".")[0];
+  const socket = `/tmp/.X11-unix/X${num}`;
+  let failed = false;
+  try {
+    xvfbProc = spawn(CHROME_XVFB_BIN,
+      [CHROME_DISPLAY, "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
+      { stdio: "ignore" });
+  } catch {
+    return null;
+  }
+  xvfbProc.on("error", () => { failed = true; xvfbProc = null; });
+  xvfbProc.on("exit", () => { failed = true; xvfbProc = null; });
+  for (let i = 0; i < 30; i++) {
+    if (failed) return null;
+    if (fs.existsSync(socket)) return CHROME_DISPLAY;
+    await sleep(100);
+  }
+  log("Xvfb did not create its display socket in time");
+  if (xvfbProc) { try { xvfbProc.kill("SIGTERM"); } catch { /* ignore */ } }
+  xvfbProc = null;
+  return null;
 }
 
 async function ensureChrome() {
@@ -382,27 +447,45 @@ async function ensureChrome() {
   const noSandbox = process.env.CHROME_NO_SANDBOX !== undefined
     ? process.env.CHROME_NO_SANDBOX === "1"
     : (typeof process.getuid === "function" && process.getuid() === 0);
+  // Row 72: headed unless CHROME_HEADED=0 or no display is available.
+  const display = CHROME_HEADED ? await ensureDisplay() : null;
+  const headed = !!display;
+  if (CHROME_HEADED && !headed) {
+    log("no display available (is the xvfb package installed?) —"
+      + " falling back to headless Chrome; Google sign-in will"
+      + " likely refuse it");
+  }
   const args = [
-    "--headless=new",
+    ...(headed ? [] : ["--headless=new"]),
     `--remote-debugging-port=${CHROME_PORT}`,
     ...(noSandbox ? ["--no-sandbox"] : []),
     "--disable-dev-shm-usage",
     `--user-data-dir=${CHROME_PROFILE}`,
     "--window-size=1280,900",
-    "--hide-scrollbars",
+    ...(headed
+      ? ["--window-position=0,0", "--no-first-run",
+         "--no-default-browser-check", "--hide-crash-restore-bubble"]
+      : ["--hide-scrollbars"]),
     "--disable-blink-features=AutomationControlled",
     "about:blank",
   ];
   let spawnError = null;
   try {
-    chromeProc = spawn(CHROME_BIN, args, { stdio: "ignore" });
+    chromeProc = spawn(CHROME_BIN, args, {
+      stdio: "ignore",
+      env: headed ? { ...process.env, DISPLAY: display } : process.env,
+    });
   } catch (err) {
     log(`chrome spawn failed: ${err.code || err.message}`);
     return false;
   }
+  chromeMode = headed ? "headed" : "headless";
+  log(`chrome launching ${chromeMode}`
+    + (headed ? ` (DISPLAY=${display})` : ""));
   chromeProc.on("error", (err) => { spawnError = err; chromeProc = null; });
   chromeProc.on("exit", () => {
     chromeProc = null;
+    chromeMode = "unknown";
     // Row 3, belt-and-braces: if Chrome died, every local session
     // is dead too — the per-tab onClose above normally catches this
     // first, but a socket that never fires its close still leaves a
@@ -694,7 +777,12 @@ function desktopUserAgent(version) {
 // present the desktop set (PDF viewer + Native Client) with the
 // PluginArray / Plugin / MimeType shape a page expects (length, item,
 // namedItem, indexed access, enabledPlugin back-links).
+// Row 72: only when the real set is empty. Headed Chrome ships the
+// real PluginArray, and replacing it with plain objects is itself a
+// tell (live 2026-12-11: bot.sannysoft.com failed exactly
+// "Plugins is of type PluginArray" while everything else passed).
 const STEALTH_PLUGINS_SOURCE = `(() => {
+  if (navigator.plugins && navigator.plugins.length > 0) return;
   function mime(type, suffixes, description) {
     return { type, suffixes, description, enabledPlugin: null };
   }
@@ -749,6 +837,13 @@ const STEALTH_PLUGINS_SOURCE = `(() => {
 const STEALTH_WEBGL_SOURCE = `(() => {
   const RENDERER = "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)";
   const VENDOR = "Google Inc. (Intel)";
+  // Row 72: spoof only a software renderer (SwiftShader/llvmpipe —
+  // headless, or headed under Xvfb with no GPU). A real GPU renderer
+  // is left alone: the override wrapper itself is non-native and
+  // detectable, so it must not exist where it is not needed. The
+  // check is lazy (first getParameter call) because creating a
+  // WebGL context just to probe would itself be visible.
+  let software = null;
   ["WebGLRenderingContext", "WebGL2RenderingContext"].forEach((name) => {
     const Ctx = typeof globalThis !== "undefined" ? globalThis[name] : null;
     if (!Ctx || !Ctx.prototype
@@ -756,8 +851,14 @@ const STEALTH_WEBGL_SOURCE = `(() => {
     const orig = Ctx.prototype.getParameter;
     Object.defineProperty(Ctx.prototype, "getParameter", {
       value: function (p) {
-        if (p === 37445) return RENDERER; // UNMASKED_RENDERER_WEBGL
-        if (p === 37446) return VENDOR; // UNMASKED_VENDOR_WEBGL
+        if (p === 37445 || p === 37446) {
+          if (software === null) {
+            const real = String(orig.call(this, 37445) || "");
+            software = /swiftshader|llvmpipe|software|basic render/i
+              .test(real);
+          }
+          if (software) return p === 37445 ? RENDERER : VENDOR;
+        }
         return orig.call(this, p);
       },
       configurable: true,
@@ -803,8 +904,10 @@ async function applyStealth(cdp) {
   // window.chrome as a data property (a value), like real Chrome —
   // not an accessor getter — with the top-level members a desktop
   // Chrome has (runtime, app, webstore), not just runtime.
+  // Row 72: only when missing. Headed Chrome has the real object;
+  // overwriting it with a plain-object fake is a tell of its own.
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false }, webstore: {} }, writable: true, configurable: true, enumerable: true });",
+    source: "if (!(window.chrome && window.chrome.runtime)) Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false }, webstore: {} }, writable: true, configurable: true, enumerable: true });",
   });
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
     source: "Object.defineProperty(Object.getPrototypeOf(navigator), 'languages', { get: () => ['en-US', 'en'], configurable: true });",
@@ -815,6 +918,18 @@ async function applyStealth(cdp) {
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
     source: STEALTH_WEBGL_SOURCE,
   });
+  // Row 72: the server's timezone (usually UTC) is a server tell —
+  // live 2026-12-11 the browser reported UTC while the owner is in
+  // Asia/Tehran. Only when the operator sets CHROME_TIMEZONE; a bad
+  // zone name must not take the rest of stealth down with it.
+  if (CHROME_TIMEZONE) {
+    try {
+      await cdp.send("Emulation.setTimezoneOverride",
+        { timezoneId: CHROME_TIMEZONE });
+    } catch (err) {
+      log(`timezone override failed: ${err.message || err}`);
+    }
+  }
 }
 
 async function createSession(url, opts = {}) {
@@ -1166,6 +1281,11 @@ async function finishTab(session, targetId, cdp, url) {
   try {
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
+      // Row 72: without these, screen.* stays the real display —
+      // headless reported 800x600, a screen SMALLER than its own
+      // 1280x900 window (live 2026-12-11), which no real desktop
+      // does. 1920x1080 matches the Xvfb screen headed mode uses.
+      screenWidth: 1920, screenHeight: 1080,
     });
   } catch (err) {
     log(`viewport override failed: ${err.message || err}`);
@@ -2970,6 +3090,10 @@ async function handleApi(req, res) {
     // calls /health; it uses the authenticated session endpoints.
     sendJson(res, 200, {
       ok: true, chrome,
+      // Row 72: "headed" | "headless" | "unknown" (re-attached to a
+      // Chrome this relay did not launch). Not sensitive, and it is
+      // how the owner confirms the headed mode took after a pull.
+      chrome_mode: chrome ? chromeMode : "unknown",
       uptime_seconds: Math.floor(process.uptime()),
     });
     return;
@@ -3990,6 +4114,7 @@ async function gracefulShutdown(signal) {
     closeSession(s).catch(() => {}));
   await Promise.race([Promise.all(closing), sleep(2000)]);
   if (chromeProc) { try { chromeProc.kill("SIGTERM"); } catch { /* ignore */ } }
+  if (xvfbProc) { try { xvfbProc.kill("SIGTERM"); } catch { /* ignore */ } }
   process.exit(0);
 }
 process.on("SIGTERM", () => { void gracefulShutdown("SIGTERM"); });

@@ -59,7 +59,7 @@ function spawnRelay(port, chromePort, extraEnv) {
   const argvFile = path.join(dir, "argv.txt");
   const recorder = path.join(dir, "chrome-recorder.sh");
   fs.writeFileSync(recorder,
-    `#!/bin/sh\necho "$@" > ${argvFile}\nsleep 30\n`);
+    `#!/bin/sh\necho "$@" > ${argvFile}\necho "DISPLAY=$DISPLAY" >> ${argvFile}\nsleep 30\n`);
   fs.chmodSync(recorder, 0o755);
   const child = spawn("node", ["server.js"], {
     cwd: RELAY_DIR,
@@ -71,6 +71,13 @@ function spawnRelay(port, chromePort, extraEnv) {
       CHROME_BIN: recorder,
       CHROME_PORT: String(chromePort),
       CHROME_PROFILE: path.join(dir, "profile"),
+      // Row 72: headed is the default now, but whether Xvfb exists
+      // depends on the runner — pin headless here so the row-8
+      // assertions are deterministic; the row-72 tests below opt
+      // back into headed explicitly. DISPLAY is cleared for the
+      // same reason (a runner with a real display would go headed).
+      CHROME_HEADED: "0",
+      DISPLAY: "",
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -143,4 +150,49 @@ test("row 8: CHROME_NO_SANDBOX=0 launches Chrome with the sandbox on", async () 
   assert.doesNotMatch(argv, /--no-sandbox/);
   assert.match(argv, /--headless=new/);
   assert.match(argv, /--remote-debugging-port=18992/);
+});
+
+// Row 72: Google sign-in refuses headless Chrome ("This browser or
+// app may not be secure"), so Chrome launches HEADED under a virtual
+// display by default. A fake Xvfb (creates the display socket, then
+// sleeps) proves the relay spawns it and launches Chrome headed
+// with DISPLAY set; a missing Xvfb must fall back to headless so a
+// server without the xvfb package keeps working.
+test("row 72: headed by default — Xvfb spawned, no --headless, DISPLAY set", async () => {
+  const port = 18774;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-xvfb-"));
+  const fakeXvfb = path.join(dir, "Xvfb");
+  // Unique display number so a real Xvfb on :99 cannot collide.
+  const display = ":187";
+  fs.writeFileSync(fakeXvfb,
+    "#!/bin/sh\nmkdir -p /tmp/.X11-unix\ntouch /tmp/.X11-unix/X187\nsleep 30\n");
+  fs.chmodSync(fakeXvfb, 0o755);
+  const argvFile = spawnRelay(port, 18994, {
+    CHROME_HEADED: "1",
+    CHROME_XVFB_BIN: fakeXvfb,
+    CHROME_DISPLAY: display,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHealth(base);
+  fireSessionCreate(base);
+  const argv = await waitForFile(argvFile);
+  assert.doesNotMatch(argv, /--headless/);
+  assert.match(argv, /--no-first-run/);
+  assert.match(argv, /--window-size=1280,900/);
+  assert.match(argv, new RegExp(`DISPLAY=${display}`));
+  try { fs.unlinkSync("/tmp/.X11-unix/X187"); } catch { /* ignore */ }
+});
+
+test("row 72: missing Xvfb falls back to headless, browser still launches", async () => {
+  const port = 18775;
+  const argvFile = spawnRelay(port, 18995, {
+    CHROME_HEADED: "1",
+    CHROME_XVFB_BIN: "/nonexistent/Xvfb",
+    CHROME_DISPLAY: ":188",
+  });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHealth(base);
+  fireSessionCreate(base);
+  const argv = await waitForFile(argvFile);
+  assert.match(argv, /--headless=new/);
 });

@@ -1,7 +1,10 @@
 # Browser relay — live browser on the owner's own server
 
-A small Node service (stdlib + `ws` only) that sits between headless Google
-Chrome and the outside world:
+A small Node service (stdlib + `ws` only) that sits between Google
+Chrome (headed under Xvfb by default — Google sign-in refuses
+headless Chrome; `CHROME_HEADED=0` forces headless, and a server
+without the `xvfb` package falls back to it automatically) and the
+outside world:
 
 - **HTTP API for Muse** (`server.js`): create a session, navigate, click,
   type, key, scroll, screenshot, take/return control, close. Every call
