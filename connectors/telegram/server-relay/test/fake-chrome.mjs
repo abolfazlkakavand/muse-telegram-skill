@@ -50,6 +50,19 @@ export async function startFakeChrome(opts = {}) {
   // simulate a slow (remote) Chrome. The relay must pipeline fast
   // move events instead of serialising them behind each reply.
   const cdpReplyDelayMs = Number(opts.cdpReplyDelayMs || 0);
+  // Row 54: simulate a Chrome that is still booting when the session
+  // is handed back — new remote tabs start "loading" and only become
+  // "complete" after readyAfterMs, so the relay's readiness wait has
+  // something real to wait for (default: ready at once).
+  const readyAfterMs = Number(opts.readyAfterMs || 0);
+  function initialReadyState() {
+    return readyAfterMs > 0 ? "loading" : "complete";
+  }
+  function armReadyState(target) {
+    if (readyAfterMs > 0) {
+      setTimeout(() => { target.readyState = "complete"; }, readyAfterMs);
+    }
+  }
   let jsonNewCalls = 0; // PUT /json/new (local tab creation)
   // Browser-level (remote/Notte mode) counters: the Target domain.
   let createTargetCalls = 0;
@@ -213,6 +226,14 @@ export async function startFakeChrome(opts = {}) {
           target.scrollY = Math.max(0, target.scrollY + parseFloat(m[2]));
         }
         result = { result: { value: undefined } };
+      } else if (expr.includes("readyState")) {
+        // Row 54: the relay's readiness probe — the document's load
+        // state and current URL, so the wait can tell a booting
+        // Chrome from a ready one.
+        result = { result: { value: {
+          readyState: target.readyState || "complete",
+          href: target.url,
+        } } };
       } else {
         result = { result: { value: { url: target.url, title: target.title } } };
       }
@@ -326,13 +347,15 @@ export async function startFakeChrome(opts = {}) {
       // Like the local PUT quirk, the URL in the call is ignored: the
       // target starts blank and the relay navigates it with CDP.
       const targetId = crypto.randomUUID();
-      targets.set(targetId, {
+      const target = {
         id: targetId, url: "about:blank", title: "", ws: null,
         browserWs: null, sessionId: null, screencastOn: false,
         fetchEnabled: false, pageScale: 1, pinch: null,
-        scrollX: 0, scrollY: 0,
+        scrollX: 0, scrollY: 0, readyState: initialReadyState(),
         history: [newHistoryEntry("about:blank")], historyIndex: 0,
-      });
+      };
+      targets.set(targetId, target);
+      armReadyState(target);
       result = { targetId };
     } else if (method === "Target.attachToTarget") {
       attachCalls++;
@@ -395,6 +418,7 @@ export async function startFakeChrome(opts = {}) {
     targets.set(id, {
       id, url, title: titleFor(url), ws: null, screencastOn: false,
       pageScale: 1, pinch: null, scrollX: 0, scrollY: 0,
+      readyState: "complete",
       history: [newHistoryEntry("about:blank")], historyIndex: 0,
     });
     const targetInfo = {
@@ -499,6 +523,7 @@ export async function startFakeChrome(opts = {}) {
         targets.set(id, {
           id, url: "about:blank", title: "", ws: null, screencastOn: false,
           pageScale: 1, pinch: null, scrollX: 0, scrollY: 0,
+          readyState: "complete",
           // Real Chrome keeps the initial about:blank as a history
           // entry: a fresh tab's history is [about:blank], and the
           // first navigation appends after it — it is not replaced,
