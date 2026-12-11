@@ -185,6 +185,50 @@ test("row 64 follow-up: cannot-resolve is unresolvable, private is blocked", asy
   }
 });
 
+// Row 68: the URL length cap. The AWS signup "Continue with
+// email" step navigates to us-east-1.signin.aws with OAuth
+// parameters that push the URL past 2048 characters, so the old
+// 2048 cap threw "bad url" (no code) and the Fetch interceptor
+// failed the document with BlockedByClient — even though the host
+// resolves to public IPs. A short direct navigate to the same
+// hostname worked, which made the block look like a DNS problem.
+// The cap is now 8192 (see MAX_URL_LENGTH in lib/ssrf.js).
+test("row 68: a long authorize-style URL (3000 chars) to a public host is allowed", async () => {
+  const longQuery = "state=" + "x".repeat(2900);
+  const url = "https://example.com/signup?" + longQuery;
+  assert.ok(url.length > 2048, "the test URL must exceed the old 2048 cap");
+  assert.ok(url.length < 8192, "the test URL must fit the new 8192 cap");
+  const u = await assertSafeNavigationUrl(url, {
+    dnsServers: [dns.address],
+  });
+  assert.equal(u.hostname, "example.com");
+});
+
+test("row 68: a URL over 8192 chars is still rejected as bad url", async () => {
+  const longQuery = "state=" + "x".repeat(8200);
+  const url = "https://example.com/signup?" + longQuery;
+  assert.ok(url.length > 8192, "the test URL must exceed the new 8192 cap");
+  await assert.rejects(
+    assertSafeNavigationUrl(url, { dnsServers: [dns.address] }),
+    (err) => err.code === undefined && /bad url/.test(err.message));
+});
+
+test("row 68: a long URL to a private address is still blocked", async () => {
+  const dns2 = await startFakeDns({
+    "private3.example": { a: "10.0.0.9", aaaaRcode: 2 },
+  });
+  try {
+    const longQuery = "state=" + "x".repeat(2900);
+    const url = "https://private3.example/signup?" + longQuery;
+    assert.ok(url.length > 2048, "the test URL must exceed the old 2048 cap");
+    await assert.rejects(
+      assertSafeNavigationUrl(url, { dnsServers: [dns2.address] }),
+      (err) => err.code === "blocked" && /blocked address/.test(err.message));
+  } finally {
+    await dns2.close();
+  }
+});
+
 // Row 13: the blocklist gaps. Each blocked range is probed at its
 // edges (first/last address in the range, and the address just
 // outside it), plus the concrete metadata addresses.

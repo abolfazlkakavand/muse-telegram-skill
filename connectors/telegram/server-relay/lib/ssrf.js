@@ -249,9 +249,27 @@ function ssrfError(message, code) {
   return err;
 }
 
+// Row 68: the URL length cap was 2048, which is too low for
+// real-world authorize URLs. The AWS signup "Continue with email"
+// step navigates to us-east-1.signin.aws with OAuth parameters
+// (state, redirect_uri, client_id, ...) that push the URL past
+// 2048 characters, so assertSafeNavigationUrl threw "bad url" (no
+// code) and the Fetch interceptor failed the document with
+// BlockedByClient — even though the hostname resolves to public
+// IPs and the DNS check passes. A short direct navigate to the
+// same hostname worked, which is what made the block look like a
+// DNS problem (rows 64 / 64 follow-up chased DNS; the real cause
+// was the length cap). 8192 matches the common practical limit
+// (Apache LimitRequestLine 8190, nginx 8k buffers) and leaves
+// ample room for authorize URLs while still rejecting absurd
+// ones. The length cap is a sanity check only — it never bypasses
+// the blocklist: a long URL to a private address is still blocked
+// (see the row-68 tests).
+const MAX_URL_LENGTH = 8192;
+
 export async function assertSafeNavigationUrl(urlString, { blockedHosts = [], dnsServers } = {}) {
   if (typeof urlString !== "string" || urlString.length === 0
-      || urlString.length > 2048) {
+      || urlString.length > MAX_URL_LENGTH) {
     throw new Error("bad url");
   }
   let u;
