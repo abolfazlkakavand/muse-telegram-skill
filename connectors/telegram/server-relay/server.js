@@ -165,18 +165,31 @@ const CHROME_TIMEZONE = CHROME_TIMEZONE_RAW.toLowerCase() === "off"
 const TLS_CERT = process.env.RELAY_TLS_CERT || "";
 const TLS_KEY = process.env.RELAY_TLS_KEY || "";
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000);
-// Row 74 frame tuning. The old 720x506 q60 frame is downscaled
-// 1.78x from the 1280x900 viewport and then upscaled again on a
-// 1080px-wide phone — text softness came mostly from that
-// downscale, not JPEG quality. 896x630 q65 is the measured sweet
-// spot (recompressing live 1280x900 screenshots: ~65-70KB/frame
-// vs ~46KB at 720x506 q60, +24% linear resolution), and the ack
-// pacing below caps generation at 20fps interacting / 12fps
-// reading (live 2026-12-11 the uncapped stream generated 32.9fps
-// on a repainting page, ~15.8Mbit/s of base64 frames), so the
-// sharper frame does not raise net encode pressure. All tunable
-// per server; values are clamped so a typo cannot ask Chrome for
-// an absurd frame.
+// Frame tuning (row 74, rebalanced row 75). The old 720x506 q60
+// frame is downscaled 1.78x from the 1280x900 viewport and then
+// upscaled again on a 1080px-wide phone — text softness came
+// mostly from that downscale, not JPEG quality. Row 74 set
+// 896x630 q65 (recompressing live 1280x900 screenshots:
+// ~65-70KB/frame vs ~46KB at 720x506 q60) with ack pacing at
+// 20fps interacting / 12fps reading (live 2026-12-11 the
+// uncapped stream generated 32.9fps on a repainting page,
+// ~15.8Mbit/s of base64 frames). The owner then clarified the
+// UNZOOMED view is the blurry one (zoomed regions fill the
+// frame and look sharp) and asked for resolution toward native
+// without raising server pressure or data much. Candidates at
+// q65, pacing set so encode pixel rate stays at row 74's
+// 11.3M px/s interacting / 6.8M reading:
+//   896x630  (0.56Mpx) 20/12fps  frame ~67KB   (row 74)
+//   1024x720 (0.74Mpx) 15/9fps   frame ~88KB   data ~flat
+//   1152x810 (0.93Mpx) 12/7fps   frame ~111KB  data ~flat
+//   1280x900 (1.15Mpx) 10/6fps   frame ~137KB  data ~flat
+// 1024x720 is the sweet spot: downscale 1.43x -> 1.25x (the
+// unzoomed clarity lever), encode 11.1M/6.6M px/s (no rise),
+// data rate about unchanged in both modes; the cost is a lower
+// frame cap while a page repaints continuously, offset for
+// typing/taps by ack-flush on input (see flushFrameAck). All
+// tunable per server; values are clamped so a typo cannot ask
+// Chrome for an absurd frame.
 function envIntClamped(name, fallback, min, max) {
   const v = Number(process.env[name]);
   if (!Number.isFinite(v) || process.env[name] === undefined
@@ -184,20 +197,20 @@ function envIntClamped(name, fallback, min, max) {
   return Math.max(min, Math.min(max, Math.round(v)));
 }
 const SCREENCAST_QUALITY = envIntClamped("SCREENCAST_QUALITY", 65, 1, 95);
-const SCREENCAST_MAX_WIDTH = envIntClamped("SCREENCAST_MAX_WIDTH", 896, 320, 1280);
-const SCREENCAST_MAX_HEIGHT = envIntClamped("SCREENCAST_MAX_HEIGHT", 630, 180, 900);
-const SCREENCAST_MAX_FPS = envIntClamped("SCREENCAST_MAX_FPS", 20, 0, 60);
-const SCREENCAST_IDLE_FPS = envIntClamped("SCREENCAST_IDLE_FPS", 12, 0, 60);
+const SCREENCAST_MAX_WIDTH = envIntClamped("SCREENCAST_MAX_WIDTH", 1024, 320, 1280);
+const SCREENCAST_MAX_HEIGHT = envIntClamped("SCREENCAST_MAX_HEIGHT", 720, 180, 900);
+const SCREENCAST_MAX_FPS = envIntClamped("SCREENCAST_MAX_FPS", 15, 0, 60);
+const SCREENCAST_IDLE_FPS = envIntClamped("SCREENCAST_IDLE_FPS", 9, 0, 60);
 // A viewer that connects while the screencast is on but receives no
 // frame within this long is looking at a stuck stream (Chrome stopped
 // painting or the CDP session died): the screencast is restarted once.
 const SCREENCAST_STALL_MS = Number(process.env.SCREENCAST_STALL_MS || 5000);
 // Bytes a viewer may have queued before the relay drops a frame for
 // it instead of queueing a stale one behind it (see the screencast
-// handler). 192KB is ~2 frames at 896x630 quality 65 (base64):
+// handler). 256KB is ~2 frames at 1024x720 quality 65 (base64):
 // enough to ride out a hiccup, small enough that the page does not
 // lag the finger on a slow connection.
-const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 196608);
+const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 262144);
 // Adaptive frame rate: when a viewer cannot drain the stream, the
 // relay used to only drop whole frames for it — bursts of nothing,
 // then a burst of stale frames. Instead, after enough drops in a
@@ -2112,9 +2125,8 @@ function scheduleFrameAck(session, tab, sessionId) {
 
 async function startScreencast(tab) {
   if (tab.screencastOn) return;
-  // Row 74: 896x630 q65 frames (see the constants) with ack pacing
-  // capping generation — sharper text than 720x506 q60, no higher
-  // net encode rate. everyNthFrame follows tab.frameSkip: the
+  // 1024x720 q65 frames (see the constants) with ack pacing
+  // capping generation. everyNthFrame follows tab.frameSkip: the
   // adaptive rate (see the screencast frame handler) halves it
   // under backlog pressure and steps it back when the viewer
   // drains cleanly; it starts at 1. maxFramesInFlight 1 makes the
@@ -2180,9 +2192,34 @@ async function resumeScreencast(session) {
 // Any viewer input marks the session active and resumes a paused
 // stream. Called for exactly the input message types (touch, mouse,
 // key, text, wheel, action, navigate, tab-*).
-async function noteViewerInput(session) {
+async function noteViewerInput(session, opts = {}) {
   session.lastInputAt = Date.now();
+  if (opts.flushAck) flushFrameAck(session);
   await resumeScreencast(session);
+}
+
+// Row 75: keyboard/tap input should not wait for the pacing
+// timer. Ack pacing holds the NEXT frame's generation until the
+// interval passes, so a keystroke landing just after a frame
+// waited up to a full interval before Chrome even captured its
+// result — part of the typing delay the owner reported. On such
+// input, ack a pending frame at once (never more often than
+// every 33ms) and let the pacer re-arm from there. Touch-move
+// streams do NOT flush: they are already paced, and flushing
+// them would unpace scroll generation and raise encode load.
+function flushFrameAck(session) {
+  const tab = activeTab(session);
+  if (!tab || !tab.frameAckTimer) return;
+  if (Date.now() - (tab.lastFrameAckAt || 0) < 33) return;
+  clearTimeout(tab.frameAckTimer);
+  tab.frameAckTimer = null;
+  const id = tab.pendingFrameAckId;
+  tab.pendingFrameAckId = null;
+  tab.lastFrameAckAt = Date.now();
+  if (id !== null && id !== undefined) {
+    tab.cdp.send("Page.screencastFrameAck", { sessionId: id })
+      .catch(() => {});
+  }
 }
 
 // First-frame fallback: Page.startScreencast on a fully static page
@@ -3136,31 +3173,313 @@ async function correctPinchScale(session, tab, pinch, ratio, userSeq) {
   }
 }
 
-// After a tap, open the phone keyboard only when the tap focused a
-// writable field (search box, text area, select, editable text). The
-// check runs in the page, so a tap on plain text or a link never pops
-// the keyboard up — and when the tap did NOT focus a writable field,
-// tell the phone to hide the keyboard it may still have open, so the
-// next taps land on the page instead of a stuck keyboard.
-// Best-effort: any failure just means no keyboard change.
-async function maybeShowKeyboard(session) {
-  if (session.viewers.size === 0) return;
-  const tab = activeTab(session);
-  if (!tab) return;
+// Row 75: the keyboard mirror must start from the PAGE's truth.
+// The old check returned only the field kind, so the phone's
+// hidden input mirrored just what it had typed itself — its
+// cursor/selection and the page's drifted apart the moment the
+// owner tapped into the middle of existing text or selected some
+// of it, and the next diff (autocorrect, paste-replace, a
+// composition commit) deleted the wrong characters and inserted
+// in the wrong place (live 2026-12-11: mirror "abcd"->"abX" with
+// the page cursor mid-text produced "Xcd"; paste-replace over a
+// selection wiped the whole field). The check now also returns
+// the field's value and selection so the client can seed its
+// mirror exactly. A password field's value is NEVER sent — only
+// its length and selection, and the client mirrors bullets.
+// Values over the cap come back null (the client then edits
+// relative to the cursor instead of absolute ranges).
+const KEYBOARD_FIELD_EXPR = `(() => { /* museKeyboardField */
+  const el = document.activeElement;
+  if (!el) return false;
+  const editable = !!el.isContentEditable;
+  const t = el.tagName;
+  if (!editable && t !== "INPUT" && t !== "TEXTAREA" && t !== "SELECT") {
+    return false;
+  }
+  if (el.disabled || el.readOnly) return false;
+  const field = editable ? "EDITABLE" : t;
+  if (field === "SELECT") return { field };
+  const password = field === "INPUT" && el.type === "password";
+  let value = "";
+  let selStart = null;
+  let selEnd = null;
+  if (field === "EDITABLE") {
+    value = el.textContent || "";
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0);
+      const pre = document.createRange();
+      pre.selectNodeContents(el);
+      pre.setEnd(r.startContainer, r.startOffset);
+      selStart = pre.toString().length;
+      pre.setEnd(r.endContainer, r.endOffset);
+      selEnd = pre.toString().length;
+    }
+  } else {
+    value = password ? "" : (el.value || "");
+    try {
+      selStart = el.selectionStart;
+      selEnd = el.selectionEnd;
+    } catch (e) { /* number/date inputs have no selection API */ }
+  }
+  const valueLength = password ? (el.value || "").length : value.length;
+  return {
+    field,
+    inputType: el.type || "",
+    password,
+    value: value.length > 10000 ? null : value,
+    valueLength,
+    selectionStart: selStart,
+    selectionEnd: selEnd,
+  };
+})()`;
+
+// Read the focused field's state, or null when no writable field
+// is focused. Best-effort: any failure means no keyboard change.
+async function readKeyboardField(tab) {
   try {
     const res = await tab.cdp.send("Runtime.evaluate", {
-      expression: "(() => { const el = document.activeElement; if (!el) return false; if (el.isContentEditable) return \"EDITABLE\"; const t = el.tagName; return (t === \"INPUT\" || t === \"TEXTAREA\" || t === \"SELECT\") ? t : false; })()",
+      expression: KEYBOARD_FIELD_EXPR,
       returnByValue: true,
     });
     const v = res.result && res.result.value;
-    const msg = v
-      ? JSON.stringify({ type: "show-keyboard",
-          field: v === true ? "INPUT" : String(v) })
-      : JSON.stringify({ type: "hide-keyboard" });
-    for (const viewer of session.viewers) {
-      if (viewer.readyState === WebSocket.OPEN) viewer.send(msg);
+    if (v === true) return { field: "INPUT" };
+    if (v && typeof v === "object" && typeof v.field === "string") {
+      return v;
     }
-  } catch { /* keyboard check is best-effort */ }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// After a tap, open the phone keyboard only when the tap focused a
+// writable field (search box, text area, select, editable text),
+// seeded with the field's value + selection (row 75). The check
+// runs in the page, so a tap on plain text or a link never pops
+// the keyboard up — and when the tap did NOT focus a writable
+// field, tell the phone to hide the keyboard it may still have
+// open, so the next taps land on the page instead of a stuck
+// keyboard. The immediate check right after touchEnd only ever
+// SHOWS (focus may not have settled yet, and a premature hide
+// would flicker the keyboard); the delayed check settles it.
+async function maybeShowKeyboard(session, opts = {}) {
+  if (session.viewers.size === 0) return;
+  const tab = activeTab(session);
+  if (!tab) return;
+  const state = await readKeyboardField(tab);
+  if (!state && opts.immediate) return;
+  const msg = state
+    ? JSON.stringify({ type: "show-keyboard", ...state })
+    : JSON.stringify({ type: "hide-keyboard" });
+  for (const viewer of session.viewers) {
+    if (viewer.readyState === WebSocket.OPEN) viewer.send(msg);
+  }
+}
+
+function clampEditInt(v, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(max, Math.floor(n)));
+}
+
+async function dispatchKey(tab, key) {
+  const vk = KEY_CODES[key];
+  const params = { type: "keyDown", key, code: key };
+  if (vk) {
+    params.windowsVirtualKeyCode = vk;
+    params.nativeVirtualKeyCode = vk;
+  }
+  await tab.cdp.send("Input.dispatchKeyEvent", params);
+  await tab.cdp.send("Input.dispatchKeyEvent",
+    { ...params, type: "keyUp" });
+}
+
+// Row 75: one atomic edit — replace [start, end) of the focused
+// field with text. The client computes the range from its seeded
+// mirror; the relay verifies it against the field's real length
+// and falls back to a cursor-relative edit (deleteBefore /
+// deleteAfter around the real selection) when the page changed
+// under the mirror (a controlled field reformatting, a value too
+// long to mirror). Selection is set in the page first, then
+// Input.insertText replaces exactly that range — no burst of
+// Backspaces deleting whatever happens to sit left of a cursor
+// the mirror knew nothing about.
+async function applyKeyboardEdit(session, tab, msg) {
+  const text = typeof msg.text === "string" ? msg.text : "";
+  if (text.length > 10000) return;
+  const state = await readKeyboardField(tab);
+  if (!state || state.field === "SELECT") {
+    // No writable field (focus moved on): a plain insert is the
+    // old behaviour and lands wherever Chrome has focus.
+    if (text) await tab.cdp.send("Input.insertText", { text });
+    return;
+  }
+  const valueLength = Number.isInteger(state.valueLength)
+    ? state.valueLength : 0;
+  let start;
+  let end;
+  const absolute = Number.isInteger(msg.start)
+    && Number.isInteger(msg.end)
+    && msg.start >= 0 && msg.end >= msg.start
+    && Number.isInteger(msg.expectedLength)
+    && msg.expectedLength === valueLength
+    && msg.end <= valueLength;
+  if (absolute) {
+    start = msg.start;
+    end = msg.end;
+  } else if (Number.isInteger(state.selectionStart)
+      && Number.isInteger(state.selectionEnd)) {
+    start = Math.max(0,
+      state.selectionStart - clampEditInt(msg.deleteBefore, 10000));
+    end = Math.min(valueLength,
+      state.selectionEnd + clampEditInt(msg.deleteAfter, 10000));
+  } else {
+    // No selection API (number/date input): insert at the cursor,
+    // or one Backspace for a pure deletion.
+    if (text) await tab.cdp.send("Input.insertText", { text });
+    else await dispatchKey(tab, "Backspace");
+    return;
+  }
+  if (start === end && !text) return;
+  // Skip the selection round trip when the range already IS the
+  // page selection (plain typing, paste over a selection): one
+  // CDP call, so the character lands with no added latency.
+  if (state.selectionStart !== start || state.selectionEnd !== end) {
+    await tab.cdp.send("Runtime.evaluate", {
+      expression: `(() => { /* museKeyboardSelect(${start},${end}) */
+        const el = document.activeElement;
+        if (!el) return false;
+        if (el.isContentEditable) {
+          const walker = document.createTreeWalker(
+            el, NodeFilter.SHOW_TEXT);
+          let node;
+          let pos = 0;
+          let startNode = null;
+          let startOff = 0;
+          let endNode = null;
+          let endOff = 0;
+          while ((node = walker.nextNode())) {
+            const len = node.textContent.length;
+            if (startNode === null && ${start} <= pos + len) {
+              startNode = node;
+              startOff = ${start} - pos;
+            }
+            if (${end} <= pos + len) {
+              endNode = node;
+              endOff = ${end} - pos;
+              break;
+            }
+            pos += len;
+          }
+          if (!startNode) return false;
+          if (!endNode) { endNode = startNode; endOff = startOff; }
+          const range = document.createRange();
+          range.setStart(startNode, startOff);
+          range.setEnd(endNode, endOff);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          return true;
+        }
+        try {
+          el.setSelectionRange(${start}, ${end});
+          return true;
+        } catch (e) {
+          return false;
+        }
+      })()`,
+      returnByValue: true,
+    });
+  }
+  if (text) {
+    await tab.cdp.send("Input.insertText", { text });
+  } else {
+    await dispatchKey(tab, "Backspace");
+  }
+}
+
+// Row 75: stream the phone keyboard's composition into the page
+// (CDP Input.imeSetComposition) instead of withholding it until
+// compositionend — Gboard/Persian words used to appear only when
+// committed, which read as typing delay while Backspace (no
+// composition) felt instant. Updates replace the provisional
+// range; commit inserts the final text over it. Any CDP failure
+// falls back to an explicit edit of the same range, so the text
+// still lands.
+async function applyComposition(session, tab, msg) {
+  const phase = msg.phase;
+  const text = typeof msg.text === "string" ? msg.text : "";
+  if (text.length > 10000) return;
+  if (phase === "update") {
+    if (!session.composition) {
+      session.composition = {
+        start: Number.isInteger(msg.start) ? msg.start : null,
+        replEnd: Number.isInteger(msg.end) ? msg.end : null,
+        prevText: "",
+      };
+    }
+    const rec = session.composition;
+    const params = {
+      text,
+      selectionStart: clampEditInt(msg.selectionStart, text.length),
+      selectionEnd: clampEditInt(msg.selectionEnd, text.length),
+    };
+    if (rec.start !== null && rec.replEnd !== null) {
+      params.replacementStart = rec.start;
+      params.replacementEnd = rec.replEnd;
+    }
+    try {
+      await tab.cdp.send("Input.imeSetComposition", params);
+    } catch {
+      if (rec.start !== null && rec.replEnd !== null) {
+        await applyKeyboardEdit(session, tab, {
+          start: rec.start, end: rec.replEnd, text,
+          expectedLength: Number.isInteger(msg.expectedLength)
+            ? msg.expectedLength : undefined,
+          deleteBefore: rec.prevText.length, deleteAfter: 0,
+        });
+      } else if (text) {
+        await tab.cdp.send("Input.insertText", { text });
+      }
+    }
+    if (rec.start !== null) rec.replEnd = rec.start + text.length;
+    rec.prevText = text;
+    return;
+  }
+  if (phase === "commit") {
+    const rec = session.composition;
+    session.composition = null;
+    if (rec) {
+      // insertText replaces the open composition with the final
+      // text in one step.
+      try {
+        if (text) {
+          await tab.cdp.send("Input.insertText", { text });
+        } else {
+          await tab.cdp.send("Input.imeSetComposition", {
+            text: "", selectionStart: 0, selectionEnd: 0,
+          });
+        }
+        return;
+      } catch { /* fall through to the explicit edit */ }
+    }
+    await applyKeyboardEdit(session, tab, {
+      start: msg.start, end: msg.end, text,
+      expectedLength: msg.expectedLength,
+      deleteBefore: clampEditInt(msg.deleteBefore, 10000),
+      deleteAfter: clampEditInt(msg.deleteAfter, 10000),
+    });
+    return;
+  }
+  if (phase === "cancel") {
+    session.composition = null;
+    try {
+      await tab.cdp.send("Input.imeSetComposition", {
+        text: "", selectionStart: 0, selectionEnd: 0,
+      });
+    } catch { /* nothing provisional to clear */ }
+  }
 }
 
 async function closeSession(session) {
@@ -3909,6 +4228,7 @@ wss.on("connection", async (ws, req) => {
       // Any input takes control for the user and pauses Muse's commands.
       if (msg.type === "mouse" || msg.type === "wheel"
           || msg.type === "key" || msg.type === "text"
+          || msg.type === "edit" || msg.type === "composition"
           || msg.type === "touch" || msg.type === "action"
           || msg.type === "navigate" || msg.type === "tab-new"
           || msg.type === "tab-activate" || msg.type === "tab-close"
@@ -3920,7 +4240,13 @@ wss.on("connection", async (ws, req) => {
         }
         // Any input also marks the session active and resumes a stream
         // paused for idleness, so the next frame follows the finger.
-        void noteViewerInput(session);
+        // Keyboard input and a tap's release also flush the ack
+        // pacer, so their result frame is captured at once.
+        void noteViewerInput(session, {
+          flushAck: msg.type === "key" || msg.type === "text"
+            || msg.type === "edit" || msg.type === "composition"
+            || (msg.type === "touch" && msg.kind === "touchEnd"),
+        });
       }
       // Input payloads are validated before they reach CDP: unknown
       // mouse kinds and out-of-range values are dropped, coordinates
@@ -3984,6 +4310,11 @@ wss.on("connection", async (ws, req) => {
           tab.cdp.send("Input.dispatchMouseEvent", mouseParams).catch(() => {});
         } else {
           await tab.cdp.send("Input.dispatchMouseEvent", mouseParams);
+          if (kind === "mouseReleased") {
+            void maybeShowKeyboard(session, { immediate: true });
+            setTimeout(() => { maybeShowKeyboard(session); }, 150)
+              .unref();
+          }
         }
       } else if (msg.type === "touch") {
         // Touch from a phone: a mouse drag does not scroll a page on
@@ -4144,9 +4475,12 @@ wss.on("connection", async (ws, req) => {
           });
         }
         if (kind === "touchEnd") {
-          // A tap may have focused a text field: ask the page after
-          // the focus settles, and only then tell the phone to open
-          // its keyboard (see maybeShowKeyboard).
+          // A tap may have focused a text field: sync the keyboard
+          // mirror from the page at once (show-only, so a focus
+          // that has not settled yet cannot flicker the keyboard
+          // shut), then again after 150ms to settle show/hide and
+          // catch fields a click handler focuses late.
+          void maybeShowKeyboard(session, { immediate: true });
           setTimeout(() => { maybeShowKeyboard(session); }, 150).unref();
           // A pinch release carries the target ratio: correct the
           // scale Chrome reached to the scale the fingers asked
@@ -4278,6 +4612,12 @@ wss.on("connection", async (ws, req) => {
         if (text && text.length <= 10000) {
           await tab.cdp.send("Input.insertText", { text });
         }
+      } else if (msg.type === "edit") {
+        // Row 75: atomic range edit from the seeded mirror.
+        await applyKeyboardEdit(session, tab, msg);
+      } else if (msg.type === "composition") {
+        // Row 75: streamed Gboard/Persian composition.
+        await applyComposition(session, tab, msg);
       } else if (msg.type === "action") {
         // Back / forward move through the tab's real history:
         // Page.goBack / Page.goForward were removed from Chrome 158,

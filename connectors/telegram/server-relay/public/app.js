@@ -413,9 +413,10 @@
         }
       } else if (msg.type === "show-keyboard") {
         // The relay checked the page: the tap focused a writable
-        // field, so open the keyboard. Taps elsewhere never do this.
-        kbdField = msg.field || "INPUT";
-        kbd.focus();
+        // field, so open the keyboard, seeded with the field's
+        // real value + selection (row 75). Taps elsewhere never
+        // do this.
+        seedKeyboard(msg);
       } else if (msg.type === "hide-keyboard") {
         // The tap did not focus a writable field: dismiss the phone
         // keyboard, so the next taps land on the page instead of a
@@ -789,6 +790,12 @@
   view.addEventListener("pointerdown", function (ev) {
     ev.preventDefault();
     closeMenu();
+    // Row 75: commit any open composition BEFORE the tap moves
+    // the page cursor, so provisional text lands where it was
+    // composed and no stale mirror state leaks into the new
+    // cursor position. The relay re-seeds the mirror after the
+    // tap (show-keyboard with value + selection).
+    commitKbdComposition();
     var p = ev.pointerType === "touch" ? touchPoint(ev) : viewPoint(ev);
     if (ev.pointerType === "touch") {
       if (!insideImage(ev)) return;
@@ -932,73 +939,353 @@
     send({ type: "wheel", x: p.x, y: p.y, deltaX: ev.deltaX, deltaY: ev.deltaY });
   }, { passive: false });
 
-  // Typing: the hidden input feeds the phone keyboard. `input` carries the
-  // typed text (mobile keyboards often report key "Unidentified"); keydown
-  // carries Enter/Backspace/arrows.
+  // Typing: the hidden input feeds the phone keyboard. `input`
+  // carries the typed text (mobile keyboards often report key
+  // "Unidentified"); keydown carries Enter/Backspace/arrows.
   //
-  // The input is a mirror of what was already sent (kbdPrev): only
-  // the diff goes to the page, so a composition (Gboard / a Persian
-  // keyboard building a word) is not sent half-built and then
-  // re-sent, which duplicated characters ('96' after '@'). While a
-  // composition is open nothing is sent; on compositionend the
-  // committed text goes as one diff. Backspace is sent by keydown
-  // only when the mirror is empty — when it holds text the input
-  // event's diff sends the deletion, and sending it twice would
-  // delete two characters. The mirror is cleared on blur (and when
-  // it grows past 64 chars), so a later open never diffs against
-  // stale text.
+  // Row 75 rework. The hidden input is a mirror of the PAGE field:
+  // every tap that focuses a field re-seeds it with the field's
+  // real value and selection (show-keyboard), so the mirror
+  // cursor is the page cursor. Each change then goes as ONE
+  // explicit edit — replace [start, end) with text — computed
+  // with a common-prefix AND common-suffix diff, so inserting in
+  // the middle, autocorrect replacing a word, and pasting over a
+  // selection all replace exactly the right range. (Before, the
+  // mirror held only what was typed into it, the diff assumed
+  // append-at-end, and non-append changes were sent as Backspaces
+  // + suffix applied at whatever cursor the page happened to
+  // have: mid-text edits garbled or vanished, paste mixed texts.)
+  //
+  // Composition (Gboard / Persian) STREAMS: every provisional
+  // update goes to the page at once (the relay maps it to CDP
+  // Input.imeSetComposition), so the word appears as it is built
+  // instead of only on commit — that withholding was the typing
+  // delay, while Backspace (no composition) felt instant. Commit
+  // sends the final text once; the input event that follows it
+  // diffs to nothing, so nothing duplicates ('96' after '@').
+  //
+  // When the mirror cannot be seeded (value too long, a field
+  // with no selection API), edits carry deleteBefore/deleteAfter
+  // relative to the real selection and the relay applies them
+  // cursor-relative. A password field mirrors bullets only —
+  // its real value never leaves the page.
   var kbdPrev = "";
+  var kbdSelStart = 0;
+  var kbdSelEnd = 0;
   var kbdComposing = false;
+  var kbdCompStart = 0;
+  var kbdCompEnd = 0;
+  var kbdSyncKnown = false;
+  var kbdPassword = false;
+  var kbdBefore = null;
+
+  function kbdSelection() {
+    var s = kbd.selectionStart;
+    var e = kbd.selectionEnd;
+    if (typeof s !== "number") s = kbd.value.length;
+    if (typeof e !== "number") e = s;
+    return [s, e];
+  }
+
+  function rememberKbd() {
+    kbdPrev = kbd.value;
+    var sel = kbdSelection();
+    kbdSelStart = sel[0];
+    kbdSelEnd = sel[1];
+  }
+
+  // Seed the mirror from the page field's real value + selection
+  // and open the keyboard. While a composition is open the mirror
+  // is left alone — the provisional text is newer than any sync
+  // read, and the next tap re-seeds anyway.
+  function seedKeyboard(msg) {
+    kbdField = msg.field || "INPUT";
+    if (!kbdComposing) {
+      kbdPassword = !!msg.password;
+      if (typeof msg.value === "string") {
+        kbd.value = msg.value;
+        kbdSyncKnown = true;
+      } else if (kbdPassword
+          && typeof msg.valueLength === "number") {
+        var bullets = "";
+        var n = Math.min(msg.valueLength, 10000);
+        for (var i = 0; i < n; i++) bullets += "•";
+        kbd.value = bullets;
+        kbdSyncKnown = true;
+      } else {
+        kbd.value = "";
+        kbdSyncKnown = false;
+      }
+      var s = typeof msg.selectionStart === "number"
+        ? msg.selectionStart : kbd.value.length;
+      var e = typeof msg.selectionEnd === "number"
+        ? msg.selectionEnd : s;
+      s = Math.max(0, Math.min(kbd.value.length, s));
+      e = Math.max(s, Math.min(kbd.value.length, e));
+      try { kbd.setSelectionRange(s, e); } catch (err) { /* stub */ }
+      kbdBefore = null;
+      rememberKbd();
+      // rememberKbd reads the selection back; a stub or a browser
+      // that dropped it must not lose the seeded cursor.
+      kbdSelStart = s;
+      kbdSelEnd = e;
+    }
+    kbd.focus();
+  }
+
+  // The provisional composition text currently in the mirror:
+  // the mirror holds prev-with-[compStart, compEnd) replaced by
+  // it, so its length falls out of the total length.
+  function kbdCompText() {
+    var len = kbd.value.length
+      - (kbdPrev.length - (kbdCompEnd - kbdCompStart));
+    if (len < 0) len = 0;
+    return kbd.value.slice(kbdCompStart, kbdCompStart + len);
+  }
+
+  function sendCompositionUpdate() {
+    var sel = kbdSelection();
+    send({
+      type: "composition", phase: "update",
+      text: kbdCompText(),
+      start: kbdCompStart, end: kbdCompEnd,
+      selectionStart: Math.max(0, sel[0] - kbdCompStart),
+      selectionEnd: Math.max(0, sel[1] - kbdCompStart),
+      expectedLength: kbdSyncKnown ? kbdPrev.length : undefined,
+    });
+  }
+
+  // Commit an open composition now (tap elsewhere, blur, Enter):
+  // the final text replaces the provisional range in the page,
+  // and the mirror becomes the committed value.
+  function commitKbdComposition() {
+    if (!kbdComposing) return;
+    kbdComposing = false;
+    send({
+      type: "composition", phase: "commit",
+      text: kbdCompText(),
+      start: kbdCompStart, end: kbdCompEnd,
+      expectedLength: kbdSyncKnown ? kbdPrev.length : undefined,
+      deleteBefore: 0, deleteAfter: 0,
+    });
+    kbdBefore = null;
+    rememberKbd();
+  }
 
   function flushKbd() {
     var cur = kbd.value;
-    var i = 0;
-    var n = Math.min(kbdPrev.length, cur.length);
-    while (i < n && kbdPrev.charCodeAt(i) === cur.charCodeAt(i)) i++;
-    var del = 0;
-    for (var k = i; k < kbdPrev.length; k++) del++;
-    for (var j = 0; j < del; j++) {
-      send({ type: "key", key: "Backspace", code: "Backspace" });
+    var prev = kbdPrev;
+    var ps = kbdSelStart;
+    var pe = kbdSelEnd;
+    var before = kbdBefore;
+    kbdBefore = null;
+    if (before) { ps = before.start; pe = before.end; }
+    if (kbdField === "SELECT") {
+      // A select jumps to an option by its first letter; send the
+      // typed character and start the mirror over.
+      if (cur && cur !== prev) {
+        send({ type: "text", text: cur.slice(-1) });
+      }
+      kbd.value = "";
+      kbdPrev = "";
+      kbdSelStart = 0;
+      kbdSelEnd = 0;
+      return;
     }
-    if (cur.slice(i)) send({ type: "text", text: cur.slice(i) });
-    kbdPrev = cur;
-    if (kbd.value.length > 64) { kbd.value = ""; kbdPrev = ""; }
+    // Common prefix + common suffix: the changed range is what is
+    // left between them, wherever in the text it sits.
+    var p = 0;
+    var maxP = Math.min(prev.length, cur.length);
+    while (p < maxP && prev.charCodeAt(p) === cur.charCodeAt(p)) p++;
+    var sfx = 0;
+    var maxS = Math.min(prev.length - p, cur.length - p);
+    while (sfx < maxS
+        && prev.charCodeAt(prev.length - 1 - sfx)
+          === cur.charCodeAt(cur.length - 1 - sfx)) sfx++;
+    var start = p;
+    var end = prev.length - sfx;
+    var text = cur.slice(p, cur.length - sfx);
+    var sel = kbdSelection();
+    if (before && before.inputType === "insertFromPaste"
+        && typeof before.data === "string") {
+      // Paste replaces the selection even when the pasted text
+      // equals what was selected (the value diff would be empty
+      // and the page selection would stay selected).
+      start = ps;
+      end = pe;
+      text = before.data;
+    } else if (pe > ps && sel[0] === sel[1]) {
+      // A selection was replaced (paste, type-over, delete): the
+      // selection range is the truth even when repeated
+      // characters make the prefix/suffix diff ambiguous.
+      var insLen = cur.length - (prev.length - (pe - ps));
+      if (insLen >= 0 && sel[0] >= insLen
+          && prev.length - (pe - ps) + insLen === cur.length) {
+        start = ps;
+        end = pe;
+        text = cur.slice(sel[0] - insLen, sel[0]);
+      }
+    }
+    if (start === end && text === "") {
+      rememberKbd();
+      return;
+    }
+    if (kbdPassword && text) {
+      // Never send mirror bullets back as if they were typed.
+      text = text.split("•").join("");
+      if (start === end && text === "") { rememberKbd(); return; }
+    }
+    var msg = {
+      type: "edit",
+      start: start,
+      end: end,
+      text: text,
+      deleteBefore: Math.max(0, ps - start),
+      deleteAfter: Math.max(0, end - pe),
+    };
+    if (kbdSyncKnown) msg.expectedLength = prev.length;
+    send(msg);
+    rememberKbd();
+    if (kbd.value.length > 10000) {
+      // Too long to mirror exactly: drop to cursor-relative
+      // edits from an empty mirror rather than diffing stale.
+      kbd.value = "";
+      kbdPrev = "";
+      kbdSelStart = 0;
+      kbdSelEnd = 0;
+      kbdSyncKnown = false;
+    }
   }
 
-  kbd.addEventListener("input", function (ev) {
+  kbd.addEventListener("beforeinput", function (ev) {
     if (kbdComposing || (ev && ev.isComposing)) return;
+    var sel = kbdSelection();
+    kbdBefore = {
+      start: sel[0], end: sel[1],
+      inputType: ev && ev.inputType,
+      data: ev && ev.data,
+    };
+  });
+  kbd.addEventListener("input", function (ev) {
+    if (kbdComposing || (ev && ev.isComposing)) {
+      // Provisional text streams to the page as it is built.
+      if (!kbdComposing) {
+        // An input flagged composing without a compositionstart
+        // (some keyboards): open the range at the last cursor.
+        kbdComposing = true;
+        kbdCompStart = kbdSelStart;
+        kbdCompEnd = kbdSelEnd;
+      }
+      sendCompositionUpdate();
+      return;
+    }
     flushKbd();
   });
   kbd.addEventListener("compositionstart", function () {
     kbdComposing = true;
+    var sel = kbdSelection();
+    kbdCompStart = sel[0];
+    kbdCompEnd = sel[1];
+    kbdBefore = null;
   });
-  kbd.addEventListener("compositionend", function () {
+  // No compositionupdate listener: it fires BEFORE the mirror
+  // value changes, so it would stream the previous provisional
+  // text; the composing input event right after it carries the
+  // new value and streams that.
+  kbd.addEventListener("compositionend", function (ev) {
+    if (!kbdComposing) { flushKbd(); return; }
     kbdComposing = false;
-    flushKbd();
+    var text = ev && typeof ev.data === "string"
+      ? ev.data : kbdCompText();
+    send({
+      type: "composition", phase: "commit",
+      text: text,
+      start: kbdCompStart, end: kbdCompEnd,
+      expectedLength: kbdSyncKnown ? kbdPrev.length : undefined,
+      deleteBefore: 0, deleteAfter: 0,
+    });
+    kbdBefore = null;
+    rememberKbd();
   });
   kbd.addEventListener("blur", function () {
-    // The keyboard is gone: the mirror is stale (the page field may
-    // have changed), so clear it instead of diffing against it on
-    // the next open.
+    // Commit first so provisional text is not lost, then clear:
+    // the page field may change while the keyboard is gone, and
+    // the next open re-seeds from the page anyway.
+    commitKbdComposition();
     kbd.value = "";
+    try { kbd.setSelectionRange(0, 0); } catch (err) { /* stub */ }
     kbdPrev = "";
-    kbdComposing = false;
+    kbdSelStart = 0;
+    kbdSelEnd = 0;
+    kbdSyncKnown = false;
+    kbdPassword = false;
+    kbdBefore = null;
   });
   kbd.addEventListener("keydown", function (ev) {
-    if (ev.key === "Enter" || ev.key === "Backspace" || ev.key === "Escape"
-        || ev.key === "Tab" || ev.key.indexOf("Arrow") === 0) {
-      // Backspace with text in the mirror is sent by the input
-      // event's diff (see above); sending it here too would delete
-      // two characters. With an empty mirror there is no input
-      // event, so the key goes here.
-      if (ev.key === "Backspace" && kbd.value.length > 0) return;
+    var key = ev.key;
+    if (key === "Backspace" || key === "Delete") {
+      // With mirror text on the deleting side, the input event's
+      // edit sends the deletion — sending the key too would
+      // delete twice. At the mirror's edge (or an empty mirror)
+      // no input event fires, so the key goes here and the page
+      // deletes at its real cursor.
+      var sel = kbdSelection();
+      var hasSelection = sel[1] > sel[0];
+      var mirrorDeletes = hasSelection
+        || (key === "Backspace" && sel[0] > 0
+          && sel[0] <= kbd.value.length)
+        || (key === "Delete" && sel[1] < kbd.value.length);
+      if (mirrorDeletes && !kbdComposing) return;
+      if (kbdComposing) return; // composition handles its own keys
       ev.preventDefault();
-      send({ type: "key", key: ev.key, code: ev.code || ev.key });
-      // Enter submits a single-line field (search box): dismiss the
-      // keyboard like a real browser. In a multi-line field Enter is
-      // a newline and the keyboard stays.
-      if (ev.key === "Enter" && kbdField !== "TEXTAREA"
-          && kbdField !== "EDITABLE") kbd.blur();
+      send({ type: "key", key: key, code: ev.code || key });
+      return;
+    }
+    if (key === "Enter" || key === "Escape" || key === "Tab"
+        || key === "Home" || key === "End"
+        || key === "PageUp" || key === "PageDown"
+        || key.indexOf("Arrow") === 0) {
+      if (key === "Enter") commitKbdComposition();
+      ev.preventDefault();
+      send({ type: "key", key: key, code: ev.code || key });
+      if (key === "ArrowLeft" || key === "ArrowRight") {
+        // Keep the mirror cursor where the page cursor went.
+        var cur = kbdSelection();
+        var next = key === "ArrowLeft"
+          ? Math.max(0, cur[0] - 1)
+          : Math.min(kbd.value.length, cur[1] + 1);
+        try { kbd.setSelectionRange(next, next); } catch (err) {}
+        kbdSelStart = next;
+        kbdSelEnd = next;
+      } else if (key !== "Enter" && key !== "Escape") {
+        // Up/Down/Home/End/Tab move the page cursor (or focus)
+        // somewhere the
+        // mirror cannot predict: drop to cursor-relative edits.
+        kbd.value = "";
+        kbdPrev = "";
+        kbdSelStart = 0;
+        kbdSelEnd = 0;
+        kbdSyncKnown = false;
+      }
+      // Enter submits a single-line field (search box): dismiss
+      // the keyboard like a real browser. In a multi-line field
+      // Enter is a newline and the keyboard stays. The mirror
+      // gains the newline so later diffs stay exact.
+      if (key === "Enter") {
+        if (kbdField !== "TEXTAREA" && kbdField !== "EDITABLE") {
+          kbd.blur();
+        } else {
+          var at = kbdSelection();
+          kbd.value = kbd.value.slice(0, at[0]) + "\n"
+            + kbd.value.slice(at[1]);
+          try {
+            kbd.setSelectionRange(at[0] + 1, at[0] + 1);
+          } catch (err) {}
+          rememberKbd();
+          kbdSelStart = at[0] + 1;
+          kbdSelEnd = at[0] + 1;
+        }
+      }
     }
   });
   document.addEventListener("keydown", function (ev) {

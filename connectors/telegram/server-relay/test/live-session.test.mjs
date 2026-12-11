@@ -357,6 +357,80 @@ test("a tap elsewhere tells the phone to hide the keyboard", async () => {
   ws.close();
 });
 
+// Row 75: show-keyboard carries the field's value + selection
+// (password value withheld), edits replace exact ranges, and
+// composition streams provisional text then commits once. The
+// fake field is read back after each step — the live garbling
+// (mid-text edit -> "Xcd", paste wiping the field) must not
+// recur.
+test("row 75: seeded mirror edits and composition land exactly", async () => {
+  fake.setFieldState({ value: "abcd",
+    selectionStart: 2, selectionEnd: 2 });
+  const created = await createSession(BASE_A, "https://example.com");
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
+    points: [{ id: 1, x: 640, y: 300 }] }));
+  ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
+    points: [{ id: 1, x: 640, y: 300 }] }));
+  const show = await waitFor(
+    () => messages.find((m) => m.type === "show-keyboard"));
+  assert.equal(show.value, "abcd");
+  assert.equal(show.selectionStart, 2);
+  // Mid-text insertion.
+  ws.send(JSON.stringify({ type: "edit", start: 2, end: 2,
+    text: "X", expectedLength: 4, deleteBefore: 0,
+    deleteAfter: 0 }));
+  await waitFor(() => fake.getFieldState().value === "abXcd");
+  // Paste over a selection.
+  fake.setFieldState({ value: "abcd",
+    selectionStart: 1, selectionEnd: 3 });
+  ws.send(JSON.stringify({ type: "edit", start: 1, end: 3,
+    text: "XYZ", expectedLength: 4, deleteBefore: 0,
+    deleteAfter: 0 }));
+  await waitFor(() => fake.getFieldState().value === "aXYZd");
+  // Stale mirror (length mismatch): cursor-relative fallback.
+  fake.setFieldState({ value: "hello world",
+    selectionStart: 5, selectionEnd: 5 });
+  ws.send(JSON.stringify({ type: "edit", start: 0, end: 0,
+    text: "!", expectedLength: 4, deleteBefore: 0,
+    deleteAfter: 0 }));
+  await waitFor(() => fake.getFieldState().value === "hello! world");
+  // Composition: provisional text visible before commit.
+  fake.setFieldState({ value: "ab",
+    selectionStart: 2, selectionEnd: 2 });
+  ws.send(JSON.stringify({ type: "composition", phase: "update",
+    text: "سلا", start: 2, end: 2,
+    selectionStart: 3, selectionEnd: 3, expectedLength: 2 }));
+  await waitFor(() => fake.getFieldState().value === "abسلا");
+  ws.send(JSON.stringify({ type: "composition", phase: "update",
+    text: "سلام", start: 2, end: 2,
+    selectionStart: 4, selectionEnd: 4, expectedLength: 2 }));
+  await waitFor(() => fake.getFieldState().value === "abسلام");
+  ws.send(JSON.stringify({ type: "composition", phase: "commit",
+    text: "سلام", start: 2, end: 2, expectedLength: 2,
+    deleteBefore: 0, deleteAfter: 0 }));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fake.getFieldState().value, "abسلام",
+    "commit must not duplicate the composition");
+  // Password: value never leaves the page.
+  fake.setFieldState({ value: "secret", password: true,
+    inputType: "password", selectionStart: 6, selectionEnd: 6 });
+  messages.length = 0;
+  ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
+    points: [{ id: 1, x: 640, y: 300 }] }));
+  ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
+    points: [{ id: 1, x: 640, y: 300 }] }));
+  const pwShow = await waitFor(
+    () => messages.find((m) => m.type === "show-keyboard"));
+  assert.equal(pwShow.value, null);
+  assert.equal(pwShow.valueLength, 6);
+  assert.equal(pwShow.password, true);
+  fake.setFieldState(null);
+  ws.close();
+});
+
 // A link tapped on the page navigates Chrome directly, not through
 // the relay's navigate action: the address bar and the back button
 // must still update, without waiting for a refresh.
@@ -830,7 +904,7 @@ test("tabs: screencast frames come only from the active tab", async () => {
   ws.close();
 });
 
-test("row 74: screencast is 896x630 q65, ack-paced (maxFramesInFlight 1)", async () => {
+test("row 75: screencast is 1024x720 q65, ack-paced (maxFramesInFlight 1)", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession(BASE_A, "https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
@@ -841,8 +915,8 @@ test("row 74: screencast is 896x630 q65, ack-paced (maxFramesInFlight 1)", async
     c.method === "Page.startScreencast" && c.target === tabId));
   assert.equal(start.params.everyNthFrame, 1);
   assert.equal(start.params.quality, 65);
-  assert.equal(start.params.maxWidth, 896);
-  assert.equal(start.params.maxHeight, 630);
+  assert.equal(start.params.maxWidth, 1024);
+  assert.equal(start.params.maxHeight, 720);
   assert.equal(start.params.maxFramesInFlight, 1);
   ws.close();
 });

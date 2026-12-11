@@ -1,12 +1,12 @@
-// Client-side keyboard tests for public/app.js: the hidden input
-// is a mirror of what was already sent (kbdPrev) — only the diff
-// goes to the page, so a composition (Gboard / a Persian keyboard
-// building a word) is not sent half-built and then re-sent, which
-// duplicated characters ('96' after '@'). While a composition is
-// open nothing is sent; on compositionend the committed text goes
-// as one diff. Backspace is sent by keydown only when the mirror
-// is empty — when it holds text the input event's diff sends the
-// deletion. The mirror is cleared on blur.
+// Client-side keyboard tests for public/app.js (row 75): the
+// hidden input mirrors the PAGE field — seeded with its real
+// value + selection on show-keyboard — and every change goes as
+// one explicit edit (replace [start, end) with text), so
+// mid-text insertion, autocorrect and paste-over-selection hit
+// exactly the right range. Composition streams provisional
+// updates at once and commits once. Backspace is sent by keydown
+// only at the mirror's edge; inside the mirror the input edit
+// carries the deletion.
 // app.js runs in a browser, so this file loads it in a vm context
 // with a minimal DOM stub.
 import { test } from "node:test";
@@ -40,8 +40,14 @@ function makeElement(id) {
     dispatch(type, ev) {
       for (const fn of listeners.get(type) || []) fn(ev);
     },
+    selectionStart: 0,
+    selectionEnd: 0,
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
     focus() {},
-    blur() {},
+    blur() { this.dispatch("blur", {}); },
     select() {},
     setPointerCapture() {},
     naturalWidth: 0,
@@ -105,87 +111,162 @@ function sent(ws) {
   return ws.sent.map((s) => JSON.parse(s));
 }
 
-// Fake IME (Gboard): compositionstart, then input events with
-// composing text (nothing sent), then compositionend with the
-// committed text — exactly ONE text message, the full string.
-// The input event that follows compositionend sends nothing
-// (the diff is already empty).
-test("fake IME: a composition sends exactly one text, the committed string", () => {
+function seed(ws, state) {
+  ws.onmessage({ data: JSON.stringify(
+    { type: "show-keyboard", field: "INPUT", ...state }) });
+}
+function type(kbd, value, selStart, selEnd) {
+  kbd.value = value;
+  kbd.selectionStart = selStart;
+  kbd.selectionEnd = selEnd ?? selStart;
+  kbd.dispatch("input", { isComposing: false });
+}
+
+// Fake IME (Gboard): composition streams provisional updates to
+// the page as the word is built (no waiting for commit — that
+// was the typing delay), then commits exactly once. The input
+// event after compositionend sends nothing.
+test("fake IME: composition streams updates, commits once", () => {
   const { elements, ws } = loadApp();
   const kbd = elements.kbd;
+  seed(ws, { value: "", valueLength: 0,
+    selectionStart: 0, selectionEnd: 0 });
   kbd.dispatch("compositionstart", {});
   kbd.value = "d96@gm";
+  kbd.selectionStart = kbd.selectionEnd = 6;
   kbd.dispatch("input", { isComposing: true });
   kbd.value = "d96@gmail.com";
+  kbd.selectionStart = kbd.selectionEnd = 13;
   kbd.dispatch("input", { isComposing: true });
-  assert.deepEqual(sent(ws).filter((m) => m.type === "text"), [],
-    "nothing may be sent while composing");
-  kbd.dispatch("compositionend", {});
-  // The input event that follows compositionend (same value).
+  const updates = sent(ws).filter((m) => m.type === "composition"
+    && m.phase === "update");
+  assert.deepEqual(updates.map((m) => m.text),
+    ["d96@gm", "d96@gmail.com"],
+    "provisional text must stream immediately");
+  kbd.dispatch("compositionend", { data: "d96@gmail.com" });
   kbd.dispatch("input", { isComposing: false });
-  const texts = sent(ws).filter((m) => m.type === "text");
-  assert.equal(texts.length, 1,
-    `want exactly one text message, got ${texts.length}`);
-  assert.equal(texts[0].text, "d96@gmail.com");
+  const commits = sent(ws).filter((m) => m.type === "composition"
+    && m.phase === "commit");
+  assert.equal(commits.length, 1);
+  assert.equal(commits[0].text, "d96@gmail.com");
+  assert.equal(sent(ws).filter((m) => m.type === "edit").length, 0,
+    "no duplicate edit after commit");
 });
 
-// Plain typing (no composition) sends only the diff of each
-// keystroke, and a Backspace in the mirror is sent once — by the
-// input event's diff, not by keydown as well.
-test("plain typing sends only the diff, and Backspace once", () => {
+// Plain typing sends one edit per keystroke at the real cursor;
+// Backspace inside the mirror is one edit, not a key as well.
+test("plain typing edits at the cursor, Backspace once", () => {
   const { elements, ws } = loadApp();
   const kbd = elements.kbd;
-  kbd.value = "a";
-  kbd.dispatch("input", { isComposing: false });
-  kbd.value = "ab";
-  kbd.dispatch("input", { isComposing: false });
-  kbd.value = "abc";
-  kbd.dispatch("input", { isComposing: false });
+  seed(ws, { value: "", valueLength: 0,
+    selectionStart: 0, selectionEnd: 0 });
+  type(kbd, "a", 1);
+  type(kbd, "ab", 2);
+  type(kbd, "abc", 3);
   assert.deepEqual(
-    sent(ws).filter((m) => m.type === "text").map((m) => m.text),
-    ["a", "b", "c"]);
-  // Backspace with text in the mirror: keydown must NOT send it
-  // (the input event's diff will), or the page deletes two chars.
+    sent(ws).filter((m) => m.type === "edit")
+      .map((m) => [m.start, m.end, m.text]),
+    [[0, 0, "a"], [1, 1, "b"], [2, 2, "c"]]);
   kbd.dispatch("keydown", { key: "Backspace", code: "Backspace",
     preventDefault() {} });
-  assert.equal(
-    sent(ws).filter((m) => m.type === "key").length, 0,
-    "keydown Backspace with text in the mirror must not send");
-  kbd.value = "ab";
-  kbd.dispatch("input", { isComposing: false });
-  const keys = sent(ws).filter((m) => m.type === "key");
-  assert.equal(keys.length, 1);
-  assert.equal(keys[0].key, "Backspace");
-  // Backspace with an empty mirror: there is no input event, so
-  // keydown sends it.
-  kbd.value = "";
+  assert.equal(sent(ws).filter((m) => m.type === "key").length, 0,
+    "keydown Backspace inside the mirror must not send");
+  type(kbd, "ab", 2);
+  const edits = sent(ws).filter((m) => m.type === "edit");
+  assert.deepEqual([edits[3].start, edits[3].end, edits[3].text],
+    [2, 3, ""]);
+  // Backspace with an empty mirror: no input event, key sends.
   kbd.dispatch("blur", {});
   kbd.dispatch("keydown", { key: "Backspace", code: "Backspace",
     preventDefault() {} });
-  assert.equal(
-    sent(ws).filter((m) => m.type === "key").length, 2);
+  assert.equal(sent(ws).filter((m) => m.type === "key").length, 1);
+});
+
+// Row 75 core: the mirror is seeded from the page, so inserting
+// in the middle edits the middle — the old append-only diff
+// deleted the wrong characters here.
+test("mid-text insertion edits the real cursor range", () => {
+  const { elements, ws } = loadApp();
+  const kbd = elements.kbd;
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 2, selectionEnd: 2 });
+  assert.equal(kbd.value, "abcd");
+  type(kbd, "abXcd", 3);
+  const edits = sent(ws).filter((m) => m.type === "edit");
+  assert.equal(edits.length, 1);
+  assert.deepEqual(
+    [edits[0].start, edits[0].end, edits[0].text,
+      edits[0].expectedLength],
+    [2, 2, "X", 4]);
+});
+
+// Autocorrect replacing a word mid-text: replace exactly the
+// word range, nothing else.
+test("autocorrect replacement replaces only its range", () => {
+  const { elements, ws } = loadApp();
+  const kbd = elements.kbd;
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 2, selectionEnd: 2 });
+  type(kbd, "aXcd", 2);
+  const edits = sent(ws).filter((m) => m.type === "edit");
+  assert.deepEqual([edits[0].start, edits[0].end, edits[0].text],
+    [1, 2, "X"]);
+});
+
+// Paste over a selection replaces the selection — even when the
+// pasted text equals the selected text.
+test("paste replaces the selection", () => {
+  const { elements, ws } = loadApp();
+  const kbd = elements.kbd;
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 1, selectionEnd: 3 });
+  kbd.dispatch("beforeinput",
+    { inputType: "insertFromPaste", data: "XYZ" });
+  type(kbd, "aXYZd", 4);
+  let edits = sent(ws).filter((m) => m.type === "edit");
+  assert.deepEqual([edits[0].start, edits[0].end, edits[0].text],
+    [1, 3, "XYZ"]);
+  // Same-text paste: value unchanged, selection collapses; the
+  // edit must still go out so the page selection collapses too.
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 1, selectionEnd: 3 });
+  kbd.dispatch("beforeinput",
+    { inputType: "insertFromPaste", data: "bc" });
+  type(kbd, "abcd", 3);
+  edits = sent(ws).filter((m) => m.type === "edit");
+  assert.deepEqual([edits[1].start, edits[1].end, edits[1].text],
+    [1, 3, "bc"]);
+});
+
+// A password field mirrors bullets; typed text still edits at
+// the right range and bullets never go back as text.
+test("password mirror is bullets, edits stay exact", () => {
+  const { elements, ws } = loadApp();
+  const kbd = elements.kbd;
+  seed(ws, { value: null, valueLength: 4, password: true,
+    selectionStart: 4, selectionEnd: 4 });
+  assert.equal(kbd.value, "••••");
+  type(kbd, "••••x", 5);
+  const edits = sent(ws).filter((m) => m.type === "edit");
+  assert.deepEqual([edits[0].start, edits[0].end, edits[0].text],
+    [4, 4, "x"]);
 });
 
 // Blur clears the mirror: text typed after the keyboard reopens
-// is sent as new text, not diffed against stale text (which
-// would send spurious Backspaces for the old value).
+// is sent as new text, not diffed against stale text.
 test("blur clears the keyboard mirror", () => {
   const { elements, ws } = loadApp();
   const kbd = elements.kbd;
-  kbd.value = "ab";
-  kbd.dispatch("input", { isComposing: false });
-  assert.deepEqual(
-    sent(ws).filter((m) => m.type === "text").map((m) => m.text), ["ab"]);
+  seed(ws, { value: "", valueLength: 0,
+    selectionStart: 0, selectionEnd: 0 });
+  type(kbd, "ab", 2);
   kbd.dispatch("blur", {});
   assert.equal(kbd.value, "");
-  kbd.value = "c";
-  kbd.dispatch("input", { isComposing: false });
-  assert.deepEqual(
-    sent(ws).filter((m) => m.type === "text").map((m) => m.text),
-    ["ab", "c"]);
-  assert.equal(
-    sent(ws).filter((m) => m.type === "key").length, 0,
-    "no Backspace may be sent for the cleared mirror");
+  type(kbd, "c", 1);
+  const edits = sent(ws).filter((m) => m.type === "edit");
+  assert.deepEqual(edits.map((m) => m.text), ["ab", "c"]);
+  assert.equal(edits[1].expectedLength, undefined,
+    "unseeded mirror edits cursor-relative");
 });
 
 // The address bar goes back to the start on blur, so the host

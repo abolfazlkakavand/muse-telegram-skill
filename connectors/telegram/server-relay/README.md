@@ -44,10 +44,11 @@ defaults: 5 failures in 5 min lock an IP out for 15 min),
 binding — only the HMAC-SHA256("WebAppData", bot token) value, never
 the token itself),
 `SCREENCAST_QUALITY` / `SCREENCAST_MAX_WIDTH` /
-`SCREENCAST_MAX_HEIGHT` (live frame JPEG, defaults 65 and 896x630 —
-sharper text than the old 720x506 q60), `SCREENCAST_MAX_FPS` /
+`SCREENCAST_MAX_HEIGHT` (live frame JPEG, defaults 65 and
+1024x720 — closer to the native 1280x900 viewport, so unzoomed
+text is clearer), `SCREENCAST_MAX_FPS` /
 `SCREENCAST_IDLE_FPS` (frame-generation caps while interacting /
-reading, defaults 20 / 12, `0` = uncapped; ack pacing enforces
+reading, defaults 15 / 9, `0` = uncapped; ack pacing enforces
 them so a repainting page cannot make Chrome encode at display
 rate on a small server),
 `WS_HEARTBEAT_MS` (default 30000), `NOTTE_KEEPALIVE_MS` (default
