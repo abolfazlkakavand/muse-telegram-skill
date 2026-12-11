@@ -650,33 +650,145 @@ function newToken() {
 // captcha, and a failure here must never break session creation.
 const FALLBACK_CHROME_VERSION = "158.0.0.0";
 
-function desktopUserAgent(version) {
+function chromeVersionParts(version) {
   const m = String(version || "").match(/(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
-  const v = m
-    ? `${m[1]}.${m[2]}.${m[3] || "0"}.${m[4] || "0"}`
-    : FALLBACK_CHROME_VERSION;
-  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v} Safari/537.36`;
+  if (!m) return { major: "158", full: FALLBACK_CHROME_VERSION };
+  return {
+    major: m[1],
+    full: `${m[1]}.${m[2]}.${m[3] || "0"}.${m[4] || "0"}`,
+  };
 }
+
+function desktopUserAgent(version) {
+  const { full } = chromeVersionParts(version);
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${full} Safari/537.36`;
+}
+
+// Row 55: a real desktop Chrome's plugin set. Headless Chrome ships
+// zero plugins; an empty navigator.plugins is a headless tell, so
+// present the desktop set (PDF viewer + Native Client) with the
+// PluginArray / Plugin / MimeType shape a page expects (length, item,
+// namedItem, indexed access, enabledPlugin back-links).
+const STEALTH_PLUGINS_SOURCE = `(() => {
+  function mime(type, suffixes, description) {
+    return { type, suffixes, description, enabledPlugin: null };
+  }
+  function plugin(name, filename, description, mimes) {
+    const p = { name, filename, description, length: mimes.length };
+    mimes.forEach((m, i) => { p[i] = m; m.enabledPlugin = p; });
+    p.item = function (i) { return this[i] != null ? this[i] : null; };
+    p.namedItem = function (t) {
+      for (let i = 0; i < this.length; i++) {
+        if (this[i].type === t) return this[i];
+      }
+      return null;
+    };
+    return p;
+  }
+  function pluginArray(plugins) {
+    const a = { length: plugins.length, refresh: function () {} };
+    plugins.forEach((p, i) => { a[i] = p; });
+    a.item = function (i) { return this[i] != null ? this[i] : null; };
+    a.namedItem = function (n) {
+      for (let i = 0; i < this.length; i++) {
+        if (this[i].name === n) return this[i];
+      }
+      return null;
+    };
+    return a;
+  }
+  const pdf = (type) => mime(type, "pdf", "Portable Document Format");
+  const plugins = pluginArray([
+    plugin("Chrome PDF Viewer", "internal-pdf-viewer",
+      "Portable Document Format", [pdf("application/pdf")]),
+    plugin("Chromium PDF Viewer", "internal-pdf-viewer",
+      "Portable Document Format", [pdf("application/pdf")]),
+    plugin("Microsoft Edge PDF Viewer", "internal-pdf-viewer",
+      "Portable Document Format", [pdf("application/pdf")]),
+    plugin("PDF Viewer", "mhjfbmdgcfjbbpaeojofohoefgiehjai",
+      "Portable Document Format", [pdf("application/pdf")]),
+    plugin("Native Client", "internal-nacl-plugin", "", [
+      mime("application/x-nacl", "", "Native Client Executable"),
+      mime("application/x-pnacl", "", "Portable Native Client Executable"),
+    ]),
+  ]);
+  Object.defineProperty(Object.getPrototypeOf(navigator), "plugins",
+    { get: () => plugins, configurable: true });
+})();`;
+
+// Row 55: headless Chrome's GPU is SwiftShader — a dead giveaway in
+// the WebGL unmasked renderer. Only the two UNMASKED_* params are
+// spoofed (to a Linux/Mesa Intel renderer, consistent with the Linux
+// desktop UA above); every other getParameter call passes through to
+// the real implementation, so pages that use WebGL keep working.
+const STEALTH_WEBGL_SOURCE = `(() => {
+  const RENDERER = "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)";
+  const VENDOR = "Google Inc. (Intel)";
+  ["WebGLRenderingContext", "WebGL2RenderingContext"].forEach((name) => {
+    const Ctx = typeof globalThis !== "undefined" ? globalThis[name] : null;
+    if (!Ctx || !Ctx.prototype
+        || typeof Ctx.prototype.getParameter !== "function") return;
+    const orig = Ctx.prototype.getParameter;
+    Object.defineProperty(Ctx.prototype, "getParameter", {
+      value: function (p) {
+        if (p === 37445) return RENDERER; // UNMASKED_RENDERER_WEBGL
+        if (p === 37446) return VENDOR; // UNMASKED_VENDOR_WEBGL
+        return orig.call(this, p);
+      },
+      configurable: true,
+      writable: true,
+    });
+  });
+})();`;
 
 async function applyStealth(cdp) {
   const info = await chromeVersion();
   const browser = info && typeof info.Browser === "string" ? info.Browser : "";
-  await cdp.send("Emulation.setUserAgentOverride",
-    { userAgent: desktopUserAgent(browser) });
-  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "Object.defineProperty(navigator, 'webdriver', { get: () => false });",
+  const { major, full } = chromeVersionParts(browser);
+  await cdp.send("Emulation.setUserAgentOverride", {
+    userAgent: desktopUserAgent(browser),
+    // Row 55: navigator.userAgentData (Client Hints) is a separate
+    // surface from the UA string — without metadata it still reports
+    // the real headless browser's brands. Keep it consistent with
+    // the desktop UA above (same major version, Linux, not mobile).
+    userAgentMetadata: {
+      brands: [
+        { brand: "Chromium", version: major },
+        { brand: "Google Chrome", version: major },
+        { brand: "Not-A.Brand", version: "99" },
+      ],
+      fullVersion: full,
+      platform: "Linux",
+      platformVersion: "6.8.0",
+      architecture: "x86",
+      bitness: "64",
+      model: "",
+      mobile: false,
+    },
   });
-  // Two more properties a real desktop Chrome has and headless Chrome
-  // lacks: a window.chrome object and a languages list. Both are
-  // plain desktop-Chrome facts (consistent with the desktop UA above),
-  // so no page should break on them — and like the webdriver hide
-  // they only lower the odds of a bot flag, never promise no captcha:
-  // a shared proxy IP's reputation is decided by the IP, not by these.
+  // Row 55: the hides below are defined on Navigator.prototype —
+  // where the real getters live — not as own properties on navigator.
+  // An own-property defineProperty hide is itself detectable (a
+  // detector checks Object.getOwnPropertyDescriptor(navigator,
+  // "webdriver")); on the prototype there is no own property to find,
+  // exactly like real Chrome.
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "Object.defineProperty(window, 'chrome', { get: () => ({ runtime: {} }) });",
+    source: "Object.defineProperty(Object.getPrototypeOf(navigator), 'webdriver', { get: () => false, configurable: true });",
+  });
+  // window.chrome as a data property (a value), like real Chrome —
+  // not an accessor getter — with the top-level members a desktop
+  // Chrome has (runtime, app, webstore), not just runtime.
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: "Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false }, webstore: {} }, writable: true, configurable: true, enumerable: true });",
   });
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });",
+    source: "Object.defineProperty(Object.getPrototypeOf(navigator), 'languages', { get: () => ['en-US', 'en'], configurable: true });",
+  });
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: STEALTH_PLUGINS_SOURCE,
+  });
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: STEALTH_WEBGL_SOURCE,
   });
 }
 
