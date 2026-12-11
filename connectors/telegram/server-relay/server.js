@@ -1263,9 +1263,14 @@ async function finishTab(session, targetId, cdp, url) {
     // A new page loads at scale 1: the pinch baseline (and any
     // remembered scale) is stale from here on. Row 66: the confirmed
     // scale resets too, so the next gesture's factor is relative to
-    // 1, not to a scale the old page had. (zoomGesture is NOT reset
-    // here: an in-flight gesture clears itself via try/finally, and
-    // it will read the new page's scale when it lands.)
+    // 1, not to a scale the old page had. A QUEUED zoom target is
+    // stale too (row 69): a drag's trailing zoom can still be
+    // pending when the navigation lands, and if it fires afterwards
+    // it re-zooms the NEW page to the OLD page's target — the
+    // slider then shows 0 while the page sits zoomed (the e2e
+    // navigation flake). Drop the pending target here; the
+    // in-flight gesture is NOT cancelled (it clears itself via
+    // try/finally and reads the new page's scale when it lands).
     // Row 67: the reset is only a starting guess — a back/forward
     // restore (bfcache) keeps the page's old zoom, so the real scale
     // is re-read below (resyncScale) instead of assuming 1, and the
@@ -1273,6 +1278,8 @@ async function finishTab(session, targetId, cdp, url) {
     session.lastPageScale = 1;
     session.confirmedScale = 1;
     session.pinch = null;
+    session.navSeq = (session.navSeq || 0) + 1;
+    if (session.zoomGesture) session.zoomGesture.pending = null;
     // A new page is a fresh stream: no frame has arrived for it
     // yet, so the stall watchdog must not treat the old page's
     // last frame as this page's (and the one-shot watch re-arms
@@ -1885,7 +1892,19 @@ async function refreshHistory(tab) {
 
 // The page's current zoom, from the page itself. Best-effort:
 // any failure returns null and the caller decides what to do
-// without it.
+// without it. Only the scale is read — NOT the visual viewport
+// offset (pageLeft/pageTop). CDP touch points are CSS pixels
+// relative to the VISUAL viewport's corner (protocol: "relative
+// to the main frame's viewport in CSS pixels"; Browsentic's
+// Android-phone browser: "Points are CSS pixels from the visual
+// viewport's corner, never scaled by the pinch zoom"), so a frame
+// point (ax, ay) maps to a CDP point (ax/scale, ay/scale) and
+// Chrome adds the visual offset itself. Adding pageLeft/pageTop
+// (the row-69 first attempt) turns the point into a PAGE
+// coordinate: Chrome reads it as visual-viewport-relative, so
+// the pinch lands off-screen / clamped whenever the view is
+// panned — the "zoom goes top-left" the user reported. The
+// offset is therefore deliberately NOT read here.
 async function readPageScale(tab) {
   try {
     const res = await tab.cdp.send("Runtime.evaluate", {
@@ -2036,6 +2055,57 @@ function withTimeout(promise, ms, fallback) {
   });
 }
 
+// Row 69: zoom with REAL two-finger touch events, not
+// Input.synthesizePinchGesture. Live proof (2026-12-11, real Chrome
+// 158 on the owner's relay): the synthetic pinch zooms IN but NEVER
+// zooms out — a factor < 1 (even a small step, e.g. 0.92) leaves the
+// page scale unchanged on Google AND on example.com, so the slider
+// drag back to 5 left the page at 97's zoom and the reconciler could
+// only report the (correct) stuck scale, never fix it. Real touch
+// events do zoom out: a two-finger pinch-in via dispatchTouchEvent
+// took Google 2.90 -> 1.0 and example.com 2.41 -> 1.0, and a
+// pinch-out took 2.90 -> 4.0. Chrome's own pinch handling anchors
+// at the fingers' midpoint and pans the visual viewport, so the
+// anchor stays fixed on both axes — the same reason row 65 chose
+// the native pinch in the first place. The relay therefore drives
+// every zoom (slider, live finger pinch, release correction) with
+// real touch events; the synthetic gesture is not used for zoom.
+// The touch points are CSS pixels relative to the VISUAL
+// viewport's corner (CDP: "relative to the main frame's viewport
+// in CSS pixels"): a frame point (ax, ay) maps to a CDP point
+// (ax/scale, ay/scale), and Chrome adds the visual offset itself.
+// The visual viewport is 1280/scale x 900/scale CSS px, so the
+// points are clamped to that, not to the 1280x900 frame.
+const TOUCH_PINCH_START_PX = 200; // starting finger distance, CSS px
+const TOUCH_PINCH_MIN_PX = 30; // keep the end distance above the
+// ~27.5-dip minimum scaling span so Chrome still recognises a pinch.
+// 30 (not 40): a 200-frame-px pinch at scale 3 is only ~67 CSS px,
+// so halving it to ~33 must not be clamped up — clamping distorts
+// the ratio and the zoom lands short of its target (row 69).
+const TOUCH_PINCH_MAX_PX = 600;
+const TOUCH_PINCH_STEPS = 1; // touchMove steps interpolating the
+// distance: exactly ONE. A multi-move pinch with fixed CDP points
+// drifts its anchor in real Chrome — the points are read relative
+// to the CURRENT visual viewport, so once move 1 changes the scale,
+// move 2's same CDP midpoint maps to a different frame point
+// (midX * newScale instead of midX * oldScale) and the zoom
+// anchors there instead of at the frame point (row 69). One move,
+// computed at the pre-pinch scale, keeps the anchor exact; the
+// correction loop below closes any residual the single move
+// undershoots (Chrome's per-move factor is not exactly the
+// distance ratio).
+const TOUCH_PINCH_STEP_MS = 16;
+const TOUCH_PINCH_IDS = [9001, 9002]; // fresh ids for a relay-made
+// pinch, far from the client's finger ids, so a slider zoom never
+// collides with a real finger already down.
+const ZOOM_NO_PROGRESS_MAX = 2; // bail-out (row 69, perf): if the
+// scale does not move at all for this many consecutive attempts at
+// the same target, stop retrying it — a zoom that cannot land must
+// not spin the gesture + settle + correction loop forever and
+// saturate the shared CDP connection (the lag / low-frame-rate the
+// user reported). The true scale is broadcast instead, so the
+// slider still agrees with the page.
+
 async function gestureZoom(session, tab, target, ax, ay) {
   if (!session || session.closed || !tab) return;
   if (!Number.isFinite(target) || target <= 0) return;
@@ -2050,7 +2120,10 @@ async function gestureZoom(session, tab, target, ax, ay) {
   // gesture may still move the scale, so dropping it here could
   // strand the page at the wrong zoom.
   if (g.inFlight) {
-    g.pending = { target, ax, ay };
+    // Row 69: stamp the queued zoom with the navigation generation
+    // it belongs to — a drag's trailing zoom queued on the old page
+    // must not fire after a navigation and re-zoom the new page.
+    g.pending = { target, ax, ay, navSeq: session.navSeq || 0 };
     return;
   }
   // The scale Chrome actually has (confirmed by a read), not the
@@ -2059,27 +2132,108 @@ async function gestureZoom(session, tab, target, ax, ay) {
   // confirmed scale can be stale (a failed read leaves it at the
   // previous value), and returning early on a stale comparison would
   // drop a zoom the page still needs — the row-66 freeze shape. A
-  // gesture whose factor is 1 is a harmless no-op, so always
-  // attempting it is safe.
+  // ratio-1 pinch for a target we are already at is a harmless
+  // no-op, so always attempting it is safe.
   const confirmed = Number.isFinite(session.confirmedScale)
     && session.confirmedScale > 0
     ? session.confirmedScale : (session.lastPageScale || 1);
   g.inFlight = true;
   // Optimistic: keep the slider + coordinate division in sync while
   // the gesture is in flight. Only a display/tracking value — the
-  // factor above uses the confirmed scale, and a failed read reverts
+  // ratio above uses the confirmed scale, and a failed read reverts
   // this to the confirmed scale below.
   session.lastPageScale = target;
   let failed = false;
   try {
-    const sendGesture = async (factor) => withTimeout(
-      tab.cdp.send("Input.synthesizePinchGesture", {
-        x: Math.max(0, Math.min(1280, ax)),
-        y: Math.max(0, Math.min(900, ay)),
-        scaleFactor: factor,
-        relativeSpeed: 2000,
-      }).then(() => true, () => false),
-      GESTURE_TIMEOUT_MS, false);
+    // Send one real two-finger pinch with the given ratio (target /
+    // scale-before) around the frame point (ax, ay). Two modes:
+    // - Live finger pinch (session.pinch holds the two real fingers
+    //   from the client's touchStart): move THOSE points (same ids)
+    //   to the new distance — no new touchStart/touchEnd, so Chrome
+    //   sees one continuous gesture. The points' current positions
+    //   are kept on the pinch record and updated after each move.
+    // - Standalone (slider zoom, release correction): no fingers
+    //   down — a complete pinch: touchStart (fresh ids), moves,
+    //   touchEnd.
+    // Returns true when the dispatches were sent.
+    //
+    // COORDINATES (row 69, corrected): CDP touch points are CSS
+    // pixels relative to the VISUAL viewport's corner — NOT page
+    // coordinates. A frame point (ax, ay) maps to a CDP point
+    // (ax/scale, ay/scale); Chrome adds the visual offset itself.
+    // So the pinch is centred on (ax/scaleBefore, ay/scaleBefore)
+    // with distances in visual-viewport CSS px, and the points are
+    // clamped to the VISUAL viewport (1280/scale x 900/scale), not
+    // the 1280x900 frame. Adding pageLeft/pageTop (the first row-69
+    // attempt) sends a page coordinate that Chrome reads as
+    // visual-viewport-relative — off-screen whenever the view is
+    // panned, so the pinch anchors at the wrong place (the user's
+    // "zoom goes top-left"). The live mode's stored points are
+    // already CDP points (the client's touch handler divides by the
+    // scale), so the same centred-on-(ax/scale) anchor applies.
+    const sendTouchPinch = async (ratio, px, py) => {
+      if (!Number.isFinite(ratio) || ratio <= 0) return false;
+      const liveScale = await withTimeout(
+        readPageScale(tab), GESTURE_READ_TIMEOUT_MS, null);
+      const scaleBefore = liveScale && liveScale > 0
+        ? liveScale : confirmed;
+      const anchorX = px / scaleBefore;
+      const anchorY = py / scaleBefore;
+      // The visual viewport in CSS px — the bounds the CDP points
+      // must stay inside, so the pinch registers on-screen.
+      const vw = 1280 / scaleBefore;
+      const vh = 900 / scaleBefore;
+      const live = session.pinch && Array.isArray(session.pinch.points)
+        && session.pinch.points.length === 2;
+      const dispatch = (type, pts) => tab.cdp.send(
+        "Input.dispatchTouchEvent", { type, touchPoints: pts });
+      try {
+        if (live) {
+          const pts = session.pinch.points;
+          const curD = Math.hypot(
+            pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 0;
+          if (curD <= 0) return false;
+          const wantD = Math.max(TOUCH_PINCH_MIN_PX,
+            Math.min(TOUCH_PINCH_MAX_PX, curD * ratio));
+          const dx = (pts[1].x - pts[0].x) / curD;
+          const dy = (pts[1].y - pts[0].y) / curD;
+          const moved = [
+            { x: anchorX - dx * wantD / 2, y: anchorY - dy * wantD / 2, id: pts[0].id },
+            { x: anchorX + dx * wantD / 2, y: anchorY + dy * wantD / 2, id: pts[1].id },
+          ];
+          await dispatch("touchMove", moved);
+          session.pinch.points = moved;
+          return true;
+        }
+        // Standalone: start distance fits inside the visual
+        // viewport around the anchor; the end distance follows
+        // the ratio.
+        const room = Math.max(TOUCH_PINCH_MIN_PX,
+          Math.min(anchorX, vw - anchorX) * 2);
+        const d0 = Math.min(TOUCH_PINCH_START_PX, room);
+        const d1 = Math.max(TOUCH_PINCH_MIN_PX,
+          Math.min(TOUCH_PINCH_MAX_PX, d0 * ratio));
+        const clampPt = (x, y) => ({
+          x: Math.max(0, Math.min(vw, x)),
+          y: Math.max(0, Math.min(vh, y)),
+        });
+        const at = (d) => [
+          { ...clampPt(anchorX - d / 2, anchorY), id: TOUCH_PINCH_IDS[0] },
+          { ...clampPt(anchorX + d / 2, anchorY), id: TOUCH_PINCH_IDS[1] },
+        ];
+        await dispatch("touchStart", at(d0));
+        for (let i = 1; i <= TOUCH_PINCH_STEPS; i++) {
+          await new Promise((r) => setTimeout(r, TOUCH_PINCH_STEP_MS));
+          if (session.closed) return false;
+          dispatch("touchMove", at(d0 + (d1 - d0) * i / TOUCH_PINCH_STEPS))
+            .catch(() => {});
+        }
+        await dispatch("touchEnd", []);
+        return true;
+      } catch { return false; }
+    };
+    const sendGesture = (factor) => withTimeout(
+      sendTouchPinch(factor, ax, ay), GESTURE_TIMEOUT_MS, false);
     const readScale = () => withTimeout(
       readPageScale(tab), GESTURE_READ_TIMEOUT_MS, null);
     // Read the scale AFTER a gesture, waiting for it to settle.
@@ -2114,6 +2268,29 @@ async function gestureZoom(session, tab, target, ax, ay) {
       failed = true;
       actual = confirmed;
     }
+    // Row 69 bail-out: if the scale did not move at all AND is
+    // still far from the target, this target is not landing. Count
+    // consecutive no-progress attempts at the same target; once it
+    // hits the cap, skip the correction and drop a pending retry
+    // for the same target — retrying a target that provably does
+    // not move only saturates the shared CDP connection (the lag /
+    // low frame rate). The true scale is broadcast below, so the
+    // slider still agrees with the page. Any movement resets it.
+    const moved = Math.abs(actual - confirmed) > 0.001;
+    const farFromTarget = Math.abs(actual - target) / target
+      > GESTURE_CORRECTION_TOLERANCE;
+    if (!moved && farFromTarget) {
+      const np = session.zoomNoProgress;
+      if (np && np.target === target) np.count += 1;
+      else session.zoomNoProgress = { target, count: 1 };
+      if (session.zoomNoProgress.count >= ZOOM_NO_PROGRESS_MAX) {
+        failed = true;
+        if (g.pending && g.pending.target === target) g.pending = null;
+        session.zoomNoProgress = null;
+      }
+    } else {
+      session.zoomNoProgress = null;
+    }
     // Landing correction: if the gesture undershot/overshot the
     // target, close the gap with one correction gesture at the same
     // anchor, relative to the scale just read. Without it a factor
@@ -2121,7 +2298,7 @@ async function gestureZoom(session, tab, target, ax, ay) {
     // target and the anchor drifts across a drag. Only when the
     // first gesture + read both succeeded; otherwise the pending
     // target retries after this call.
-    if (!failed && Math.abs(actual - target) / target > GESTURE_CORRECTION_TOLERANCE) {
+    if (!failed && farFromTarget) {
       if (session.closed) return;
       if (await sendGesture(target / actual)) {
         if (session.closed) return;
@@ -2146,7 +2323,13 @@ async function gestureZoom(session, tab, target, ax, ay) {
     // A gesture that did not land (or a read that never came back)
     // may have left Chrome's touch state stuck (a phantom finger),
     // which takes touch down with the zoom. Clear it the way the
-    // reconnect freeze-recovery does: one empty touchCancel.
+    // reconnect freeze-recovery does: one empty touchCancel. The
+    // pinch record goes with it (row 69): the fingers are no longer
+    // down in Chrome, so a later zoom must start a fresh standalone
+    // pinch — if the record stayed, the next zoom would move the
+    // cancelled fingers (live mode) and Chrome would ignore it,
+    // stranding the zoom after a freeze.
+    session.pinch = null;
     try {
       await tab.cdp.send("Input.dispatchTouchEvent", {
         type: "touchCancel", touchPoints: [],
@@ -2163,8 +2346,15 @@ async function gestureZoom(session, tab, target, ax, ay) {
   // it equals the confirmed scale — the confirmed scale can be stale
   // (a failed read leaves it at the previous value), and skipping
   // would strand the page at the wrong zoom. A factor-1 gesture for
-  // a target we are already at is a harmless no-op.
-  if (pending && Number.isFinite(pending.target) && pending.target > 0) {
+  // a target we are already at is a harmless no-op. EXCEPT a pending
+  // zoom queued before a navigation (row 69): its target belongs to
+  // the old page, and running it now would re-zoom the new page —
+  // drop it (the navigation handler already cleared pending, but a
+  // pending queued just before the navigation can be dequeued here
+  // after it, so check the generation too).
+  if (pending && Number.isFinite(pending.target) && pending.target > 0
+      && (pending.navSeq === undefined
+        || pending.navSeq === (session.navSeq || 0))) {
     void gestureZoom(session, tab, pending.target, pending.ax, pending.ay);
   }
 }
@@ -2198,17 +2388,19 @@ async function correctPinchScale(session, tab, pinch, ratio) {
   const needsSet = baselineRead
     || Math.abs(actual - clamped) / clamped > 0.05;
   if (needsSet) {
-    // Row 65: correct with a synthesised pinch gesture, not a bare
-    // setPageScaleFactor — the set anchors at the scroll offset
-    // (top-left) and would undo the gesture's anchor work. The
-    // gesture keeps the fingers' midpoint (or the centre, when no
-    // midpoint was ever sent) fixed while it lands the scale. The
-    // gesture's factor is relative to the scale Chrome actually
-    // reached (just read), not to lastPageScale — a replay move
-    // already changed the scale without updating lastPageScale —
-    // so sync both the tracking scale and the confirmed scale to
-    // the read scale first (row 66: gestureZoom's factor uses the
-    // confirmed one).
+    // Row 69: correct with a real two-finger touch pinch (see
+    // gestureZoom), not a bare setPageScaleFactor — the set anchors
+    // at the scroll offset (top-left) and would undo the gesture's
+    // anchor work, and not a synthesised pinch gesture either: the
+    // synthetic pinch cannot zoom out on real Chrome (row 69). The
+    // real-touch pinch keeps the fingers' midpoint (or the centre,
+    // when no midpoint was ever sent) fixed while it lands the
+    // scale. The gesture's ratio is relative to the scale Chrome
+    // actually reached (just read), not to lastPageScale — a replay
+    // move already changed the scale without updating
+    // lastPageScale — so sync both the tracking scale and the
+    // confirmed scale to the read scale first (row 66:
+    // gestureZoom's ratio uses the confirmed one).
     const ax = Number.isFinite(pinch.midX) ? pinch.midX : 640;
     const ay = Number.isFinite(pinch.midY) ? pinch.midY : 450;
     session.lastPageScale = actual;
@@ -3146,9 +3338,28 @@ wss.on("connection", async (ws, req) => {
                 || session.lastPageScale || 1,
               // Row 65: the fingers' midpoint at the pinch start
               // (the release correction anchors there); the live
-              // pinchZoom messages keep it current.
-              midX: (touchPoints[0].x + touchPoints[1].x) / 2,
-              midY: (touchPoints[0].y + touchPoints[1].y) / 2,
+              // pinchZoom messages keep it current. FRAME coords
+              // (the client's own points, before the scale
+              // division) — the correction passes them to
+              // gestureZoom as a frame point, and pinchZoom stores
+              // frame coords too, so the record must be frame
+              // throughout. Storing the divided CDP points here
+              // double-divides in the correction (row 69).
+              midX: (points[0].x + points[1].x) / 2,
+              midY: (points[0].y + points[1].y) / 2,
+              // Row 69: the two live fingers (CSS coords + ids), so
+              // a live pinchZoom can move THESE points instead of
+              // starting a new pinch — Chrome sees one continuous
+              // two-finger gesture. startDistance is the finger
+              // distance at the pinch start (CSS px); a pinchZoom
+              // ratio is relative to it.
+              points: [
+                { x: touchPoints[0].x, y: touchPoints[0].y, id: touchPoints[0].id },
+                { x: touchPoints[1].x, y: touchPoints[1].y, id: touchPoints[1].id },
+              ],
+              startDistance: Math.hypot(
+                touchPoints[1].x - touchPoints[0].x,
+                touchPoints[1].y - touchPoints[0].y),
             };
           }
           // else: the release's touchStart re-starts the SAME pinch
@@ -3216,30 +3427,52 @@ wss.on("connection", async (ws, req) => {
         // Live pinch zoom (round 4 stage 2, rows 57-58): during a
         // pinch the client sends the current finger-distance ratio
         // (throttled to ~30/sec) instead of a CSS preview. The
-        // relay zooms with a synthesised pinch gesture (row 65):
+        // relay zooms with a REAL two-finger touch pinch (row 69):
         // Chrome's own pinch scales around the fingers' midpoint
         // and pans the visual viewport, so the midpoint stays fixed
         // on both axes on any page — the old setPageScaleFactor +
         // scrollBy could not fix the anchor where the page cannot
         // scroll (horizontally almost never; either axis on a
-        // short page). The live scale is the pinch-start scale
-        // times the ratio, so the page follows the fingers. No
-        // touchMove is sent during a pinch (Chrome's pinch scale
-        // accumulates per move event), so this gesture IS the live
-        // feedback — and the CSS shrink-preview is gone (row 57).
+        // short page), and the synthesised pinch gesture cannot
+        // zoom out at all on real Chrome (row 69). The live scale
+        // is the pinch-start scale times the ratio, so the page
+        // follows the fingers. No touchMove is sent during a pinch
+        // (Chrome's pinch scale accumulates per move event), so
+        // this gesture IS the live feedback — and the CSS
+        // shrink-preview is gone (row 57).
         // The pinch record (claimed at the two-finger touchStart)
-        // holds the start scale (fallback); without a record there
-        // is no pinch in progress and the message is ignored. The
-        // gesture is coalesced inside gestureZoom (one in flight,
-        // the latest target pending), so a fast drag does not queue
-        // gestures behind a slow remote Chrome. The anchor is the
-        // fingers' midpoint (frame coords, sent by the client —
-        // row 60); an older client sends no midpoint, so fall back
-        // to the viewport centre. The midpoint is kept on the pinch
+        // holds the start scale; without a record there is no pinch
+        // in progress and the message is ignored. The gesture is
+        // coalesced inside gestureZoom (one in flight, the latest
+        // target pending), so a fast drag does not queue gestures
+        // behind a slow remote Chrome. The anchor is the fingers'
+        // midpoint (frame coords, sent by the client — row 60); an
+        // older client sends no midpoint, so fall back to the
+        // viewport centre. The midpoint is kept on the pinch
         // record so the release correction anchors there too.
+        //
+        // The start scale is the record's BASELINE — the live scale
+        // read when the second finger went down — not the fallback
+        // (row 69 race): the fallback is the confirmed scale, which
+        // can still be stale at touchStart (a zoom's async scale
+        // read has not landed yet, so confirmedScale is the
+        // pre-zoom value and the target comes out wrong — e.g. a
+        // pinch-out from scale 3 computed from a stale 1, landing
+        // at 1.0 instead of 1.5 and never converging because the
+        // minimum-distance clamp then pins every correction to the
+        // same distance). The baseline promise is created once at
+        // touchStart and cached, so awaiting it here is cheap after
+        // the first message; it falls back to the fallback only if
+        // the read never resolves.
         const ratio = Number(msg.ratio);
         if (!session.pinch || !Number.isFinite(ratio) || ratio <= 0) return;
-        const from = session.pinch.fallback;
+        const baseline = await Promise.race([
+          session.pinch.baseline,
+          sleep(500).then(() => null),
+        ]);
+        const from = (baseline !== null && baseline !== undefined
+          && Number.isFinite(baseline) && baseline > 0)
+          ? baseline : session.pinch.fallback;
         if (!Number.isFinite(from) || from <= 0) return;
         const target = Math.max(1, from * ratio);
         const mx = Number(msg.midX);

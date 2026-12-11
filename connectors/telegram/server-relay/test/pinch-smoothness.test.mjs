@@ -355,12 +355,16 @@ test("pinch: the relay corrects a dead-zone pinch to the exact scale", async () 
   send({ type: "touch", kind: "touchMove", points: two(216) });
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.08 });
   await new Promise((r) => setTimeout(r, 800));
+  // Row 69: the correction is a REAL two-finger touch pinch, not a
+  // synthesised gesture (the synthetic one cannot zoom out on real
+  // Chrome). A 2-point touchStart after the release is the
+  // correction pinch.
   const corrections = fake.calls.filter((c) =>
-    c.method === "Input.synthesizePinchGesture" && c.target === tabId);
-  assert.ok(corrections.length >= 1, "no correction gesture was sent");
-  assert.ok(Math.abs(
-    corrections[corrections.length - 1].params.scaleFactor - 1.08) < 0.01,
-    `correction factor is ${corrections[corrections.length - 1].params.scaleFactor}, want ~1.08`);
+    c.method === "Input.dispatchTouchEvent" && c.target === tabId
+    && c.params && c.params.type === "touchStart"
+    && Array.isArray(c.params.touchPoints)
+    && c.params.touchPoints.length === 2);
+  assert.ok(corrections.length >= 1, "no correction pinch was sent");
   assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.08) <= 0.01,
     `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.08`);
   ws.close();
@@ -493,12 +497,14 @@ test("pinch: the release re-uses the gesture-start baseline, no re-read", async 
     .slice(releaseStart, ratioEnd + 1).filter(isScaleRead);
   assert.equal(readsBetween.length, 0,
     "the release's touchStart must not re-read the baseline");
-  // Exactly three scale reads overall: the gesture-start baseline,
-  // the correction's post-move read, and the correction gesture's
-  // landing read (row 65: gestureZoom reads the real scale after
-  // the gesture lands, so lastPageScale follows the real scale).
-  assert.equal(slice.filter(isScaleRead).length, 3,
-    `scale reads: ${slice.filter(isScaleRead).length}, want 3`);
+  // Exactly four scale reads overall: the gesture-start baseline,
+  // the correction's post-move read, the correction gesture's anchor
+  // pre-read (row 69: sendTouchPinch reads the scale to centre the
+  // CDP pinch on frame/scale), and the correction gesture's landing
+  // read (row 65: gestureZoom reads the real scale after the gesture
+  // lands, so lastPageScale follows the real scale).
+  assert.equal(slice.filter(isScaleRead).length, 4,
+    `scale reads: ${slice.filter(isScaleRead).length}, want 4`);
   assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.5) <= 0.01,
     `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.5`);
   // A fresh frame follows the correction, so the view does not sit

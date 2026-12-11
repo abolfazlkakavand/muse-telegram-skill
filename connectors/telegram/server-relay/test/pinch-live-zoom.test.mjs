@@ -130,9 +130,9 @@ after(async () => {
 });
 
 // (a) The scale is applied LIVE during the pinch, before any
-// release: a pinchZoom zooms via a synthesised pinch gesture, with
-// no touchMove at all. Before the fix the scale stayed at 1 until
-// the release move.
+// release: a pinchZoom zooms with a REAL two-finger touchMove (row
+// 69 — the synthesised pinch gesture cannot zoom out on real
+// Chrome). Before the fix the scale stayed at 1 until the release.
 test("during a pinch the scale is applied live, before release", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
@@ -146,19 +146,22 @@ test("during a pinch the scale is applied live, before release", async () => {
   await waitFor(() => fake.touchEvents.slice(mark).find(
     (e) => e.type === "touchStart"), 5000);
   assert.equal(pageScaleOf(tabId), 1, "scale is 1 at the pinch start");
-  // The live zoom: ratio 1.5, no move, no release yet.
+  // The live zoom: ratio 1.5, no release yet.
+  const moveMark = fake.touchEvents.length;
   send({ type: "pinchZoom", ratio: 1.5 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 1.5) < 0.01, 5000);
   assert.equal(pageScaleOf(tabId), 1.5,
     "the live zoom must set the scale before release");
-  // No touchMove reached Chrome — the zoom came from the
-  // synthesised pinch gesture, not from a raw gesture.
-  assert.equal(
-    fake.touchEvents.filter((e) => e.type === "touchMove").length, 0,
-    "no touchMove may be sent during a live pinch");
-  assert.ok(fake.calls.some((c) =>
+  // The live zoom IS a real two-finger touchMove (row 69) — the
+  // fingers the client put down, moved to the new distance.
+  const moves = fake.touchEvents.slice(moveMark).filter(
+    (e) => e.type === "touchMove" && e.touchPoints.length === 2);
+  assert.ok(moves.length >= 1,
+    "a real two-finger touchMove must carry the live pinch zoom");
+  // And no synthesised pinch gesture is used for zoom any more.
+  assert.ok(!fake.calls.some((c) =>
     c.method === "Input.synthesizePinchGesture" && c.target === tabId),
-    "a synthesised pinch gesture must carry the live zoom");
+    "no synthesised pinch gesture may be used for zoom (row 69)");
   // And the slider follows live: a state carrying the new scale.
   assert.ok(messages.find((m) => m.type === "state"
     && Math.abs(m.pageScale - 1.5) < 0.01),

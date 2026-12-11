@@ -91,9 +91,30 @@ function screenshotCount() {
   return fake.calls.filter((c) => c.method === "Page.captureScreenshot").length;
 }
 
+// Row 69: the relay zooms with REAL two-finger touch events, so a
+// "gesture" is a dispatchTouchEvent with 2 touch points in the
+// fake's CDP call log — a touchStart with 2 fresh points (a
+// standalone slider zoom) or a touchMove with 2 points (a live
+// finger pinch, moving the fingers the client put down). Returns
+// the 2-point touch events since mark (a fake.calls index), each
+// as {type, midX, midY, dist}: the midpoint and finger distance
+// in CSS px. The midpoint is in layout CSS coordinates, so it is
+// compared against the layout point under the frame point
+// (anchorOf), not against the frame coordinates themselves.
 function gestureCallsSince(mark) {
   return fake.calls.slice(mark).filter((c) =>
-    c.method === "Input.synthesizePinchGesture");
+    c.method === "Input.dispatchTouchEvent"
+    && Array.isArray(c.params.touchPoints)
+    && c.params.touchPoints.length === 2)
+    .map((c) => {
+      const tp = c.params.touchPoints;
+      return {
+        type: c.params.type,
+        midX: (tp[0].x + tp[1].x) / 2,
+        midY: (tp[0].y + tp[1].y) / 2,
+        dist: Math.hypot(tp[1].x - tp[0].x, tp[1].y - tp[0].y),
+      };
+    });
 }
 
 function scrollByCallsSince(mark) {
@@ -158,10 +179,11 @@ test("slider zoom sets the scale without a screenshot per move", async () => {
   const mark = messages.length;
   send({ type: "zoom", value: 100 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
-  // And the state carries the scale back (the slider sync).
-  assert.ok(messages.slice(mark).some((m) => m.type === "state"
-    && Math.abs(m.pageScale - 3) < 0.001),
-    "a state with pageScale 3 must follow the zoom");
+  // And the state carries the scale back (the slider sync). The
+  // broadcast follows the gesture's settle read, so it lands just
+  // after the scale — wait for it, do not assert it arrived already.
+  await waitFor(() => messages.slice(mark).some((m) => m.type === "state"
+    && Math.abs(m.pageScale - 3) < 0.001), 5000);
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(screenshotCount(), before,
     `no screenshot may be captured for a slider zoom (was ${before}, now ${screenshotCount()})`);
@@ -186,14 +208,17 @@ test("row 65: slider zoom to 3 keeps the centre fixed on a page that cannot scro
   assert.ok(Math.abs(before.x - 640) < 0.01 && Math.abs(before.y - 450) < 0.01,
     `centre anchor before the zoom must be (640, 450), got (${before.x}, ${before.y})`);
   const mark = fake.calls.length;
+  const s0 = pageScaleOf(tabId);
   send({ type: "zoom", value: 100 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
   const gestures = gestureCallsSince(mark);
   assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom");
-  assert.equal(gestures[0].params.x, 640, "the gesture must centre on x=640");
-  assert.equal(gestures[0].params.y, 450, "the gesture must centre on y=450");
-  assert.ok(Math.abs(gestures[0].params.scaleFactor - 3) < 0.01,
-    `the gesture scaleFactor must be ~3, got ${gestures[0].params.scaleFactor}`);
+  // CDP points are visual-viewport-relative: the midpoint for a
+  // frame anchor (640, 450) at scale s0 is (640/s0, 450/s0).
+  assert.ok(Math.abs(gestures[0].midX - 640 / s0) < 1,
+    `the pinch CDP midpoint x must be 640/${s0}, got ${gestures[0].midX}`);
+  assert.ok(Math.abs(gestures[0].midY - 450 / s0) < 1,
+    `the pinch CDP midpoint y must be 450/${s0}, got ${gestures[0].midY}`);
   assert.equal(scrollByCallsSince(mark).length, 0,
     "no scrollBy may be sent: the anchor must not rely on scrolling");
   const after = anchorOf(tabId, 640, 450);
@@ -251,8 +276,8 @@ test("slider zoom out keeps the centre fixed", async () => {
     `centre anchor y after zoom out must be 450, got ${after.y}`);
   const gestures = gestureCallsSince(mark);
   assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom out");
-  assert.ok(Math.abs(gestures[0].params.scaleFactor - 1 / 3) < 0.01,
-    `the zoom-out gesture scaleFactor must be ~1/3, got ${gestures[0].params.scaleFactor}`);
+  assert.ok(Math.min(...gestures.map((g) => g.dist)) < 200,
+    `the zoom-out pinch must bring the fingers together, got dists ${gestures.map((g) => g.dist).join(", ")}`);
   ws.close();
 });
 
@@ -289,14 +314,17 @@ test("row 65 (a): zoom button while already zoomed into a corner keeps that corn
   assert.ok(Math.abs(before.y - 450) > 100,
     `the corner view's centre y must differ from the page centre, got ${before.y}`);
   const mark = fake.calls.length;
+  const s0 = pageScaleOf(tabId);
   send({ type: "zoom", value: 100 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
   const gestures = gestureCallsSince(mark);
   assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom");
-  assert.equal(gestures[0].params.x, 640,
-    "the gesture must centre on the viewport centre x=640");
-  assert.equal(gestures[0].params.y, 450,
-    "the gesture must centre on the viewport centre y=450");
+  // CDP points are visual-viewport-relative: the midpoint for a
+  // frame anchor (640, 450) at scale s0 is (640/s0, 450/s0).
+  assert.ok(Math.abs(gestures[0].midX - 640 / s0) < 1,
+    `the pinch CDP midpoint x must be 640/${s0}, got ${gestures[0].midX}`);
+  assert.ok(Math.abs(gestures[0].midY - 450 / s0) < 1,
+    `the pinch CDP midpoint y must be 450/${s0}, got ${gestures[0].midY}`);
   const after = anchorOf(tabId, 640, 450);
   assert.ok(Math.abs(after.x - before.x) < 0.01,
     `the corner view's centre must not jump: x was ${before.x}, now ${after.x}`);
@@ -329,14 +357,15 @@ test("row 65 (b): button zoom-out from a corner pulls back and ends with the pag
   // Pull back to an intermediate scale (value 63 -> scale ~2):
   // the corner view's centre stays fixed.
   let mark = fake.calls.length;
+  const s0 = pageScaleOf(tabId);
   send({ type: "zoom", value: 63 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 2) < 0.02, 5000);
   let gestures = gestureCallsSince(mark);
   assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the pull-back");
-  assert.equal(gestures[0].params.x, 640,
-    "the pull-back gesture must centre on the viewport centre x=640");
-  assert.equal(gestures[0].params.y, 450,
-    "the pull-back gesture must centre on the viewport centre y=450");
+  assert.ok(Math.abs(gestures[0].midX - 640 / s0) < 1,
+    `the pull-back pinch CDP midpoint x must be 640/${s0}, got ${gestures[0].midX}`);
+  assert.ok(Math.abs(gestures[0].midY - 450 / s0) < 1,
+    `the pull-back pinch CDP midpoint y must be 450/${s0}, got ${gestures[0].midY}`);
   let after = anchorOf(tabId, 640, 450);
   assert.ok(Math.abs(after.x - before.x) < 0.05,
     `the corner view's centre must stay fixed while pulling back: x was ${before.x}, now ${after.x}`);
@@ -374,14 +403,15 @@ test("row 65: zooming out to scale 1 returns to the main page centre", async () 
   tab.scrollY = 600;
   const before = anchorOf(tabId, 640, 450);
   const mark = fake.calls.length;
+  const s0 = pageScaleOf(tabId);
   send({ type: "zoom", value: 0 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 1) < 0.001, 5000);
   const gestures = gestureCallsSince(mark);
   assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom out");
-  assert.equal(gestures[0].params.x, 640,
-    "the zoom-out gesture must centre on the viewport centre x=640");
-  assert.equal(gestures[0].params.y, 450,
-    "the zoom-out gesture must centre on the viewport centre y=450");
+  assert.ok(Math.abs(gestures[0].midX - 640 / s0) < 1,
+    `the zoom-out pinch CDP midpoint x must be 640/${s0}, got ${gestures[0].midX}`);
+  assert.ok(Math.abs(gestures[0].midY - 450 / s0) < 1,
+    `the zoom-out pinch CDP midpoint y must be 450/${s0}, got ${gestures[0].midY}`);
   const after = anchorOf(tabId, 640, 450);
   assert.ok(Math.abs(after.x - before.x) < 0.01,
     `the centre anchor must stay fixed while zooming out: x was ${before.x}, now ${after.x}`);
@@ -419,10 +449,12 @@ test("row 65: pinch zoom keeps the fingers' midpoint fixed on a page that cannot
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 2) < 0.01, 5000);
   const gestures = gestureCallsSince(callMark);
   assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the pinch");
-  assert.equal(gestures[0].params.x, 320, "the gesture must centre on the midpoint x=320");
-  assert.equal(gestures[0].params.y, 225, "the gesture must centre on the midpoint y=225");
-  assert.ok(Math.abs(gestures[0].params.scaleFactor - 2) < 0.01,
-    `the gesture scaleFactor must be ~2, got ${gestures[0].params.scaleFactor}`);
+  assert.ok(Math.abs(gestures[0].midX - before.x) < 1,
+    `the pinch must centre on the midpoint x=${before.x}, got ${gestures[0].midX}`);
+  assert.ok(Math.abs(gestures[0].midY - before.y) < 1,
+    `the pinch must centre on the midpoint y=${before.y}, got ${gestures[0].midY}`);
+  assert.ok(Math.abs(gestures[0].dist - 400) < 1,
+    `the pinch-out move must spread the fingers to dist 400, got ${gestures[0].dist}`);
   assert.equal(scrollByCallsSince(callMark).length, 0,
     "no scrollBy may be sent: the anchor must not rely on scrolling");
   const after = anchorOf(tabId, 320, 225);
@@ -454,8 +486,10 @@ test("pinch zoom without a midpoint falls back to the centre", async () => {
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 2) < 0.01, 5000);
   const gestures = gestureCallsSince(callMark);
   assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the pinch");
-  assert.equal(gestures[0].params.x, 640, "the fallback gesture must centre on x=640");
-  assert.equal(gestures[0].params.y, 450, "the fallback gesture must centre on y=450");
+  assert.ok(Math.abs(gestures[0].midX - 640) < 1,
+    `the fallback pinch must centre on x=640, got ${gestures[0].midX}`);
+  assert.ok(Math.abs(gestures[0].midY - 450) < 1,
+    `the fallback pinch must centre on y=450, got ${gestures[0].midY}`);
   const after = anchorOf(tabId, 640, 450);
   assert.ok(Math.abs(after.x - 640) < 0.01,
     `centre anchor x must stay 640, got ${after.x}`);
@@ -494,10 +528,12 @@ test("row 65 (c): pinch out follows the fingers' midpoint", async () => {
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 1.5) < 0.01, 5000);
   const gestures = gestureCallsSince(callMark);
   assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the pinch out");
-  assert.equal(gestures[0].params.x, 320, "the gesture must centre on the midpoint x=320");
-  assert.equal(gestures[0].params.y, 225, "the gesture must centre on the midpoint y=225");
-  assert.ok(Math.abs(gestures[0].params.scaleFactor - 0.5) < 0.01,
-    `the gesture scaleFactor must be ~0.5, got ${gestures[0].params.scaleFactor}`);
+  assert.ok(Math.abs(gestures[0].midX - 320 / 3) < 1,
+    `the pinch CDP midpoint x must be 320/3, got ${gestures[0].midX}`);
+  assert.ok(Math.abs(gestures[0].midY - 225 / 3) < 1,
+    `the pinch CDP midpoint y must be 225/3, got ${gestures[0].midY}`);
+  assert.ok(Math.abs(gestures[0].dist - 100 / 3) < 1,
+    `the pinch-in move must bring the fingers to CDP dist 33.3, got ${gestures[0].dist}`);
   const after = anchorOf(tabId, 320, 225);
   assert.ok(Math.abs(after.x - before.x) < 0.01,
     `midpoint anchor x must stay ${before.x}, got ${after.x}`);
