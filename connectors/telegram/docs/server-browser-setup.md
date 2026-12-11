@@ -33,6 +33,23 @@ google-chrome --version   # check: prints a version like 158.x
 # Chrome ("This browser or app may not be secure"). Without xvfb
 # the relay falls back to headless and sign-in stays blocked.
 sudo apt install -y xvfb
+# Mesa: headed Chrome under Xvfb has no GPU, and Chrome no longer
+# falls back to SwiftShader WebGL by itself — without Mesa, pages
+# see NO WebGL context at all, which no real desktop does. Mesa's
+# llvmpipe gives a real software GL stack (the relay launches
+# Chrome with --use-angle=gl). Do NOT use
+# --enable-unsafe-swiftshader instead: it lowers Chrome's security
+# for untrusted content, and this browser signs in to accounts.
+sudo apt install -y libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libvulkan1
+# Fonts: a bare server ships ~20 fonts; a desktop ships hundreds.
+# The font list is a fingerprint signal, and missing fonts also
+# break Persian/Arabic/emoji rendering. Install a normal
+# Ubuntu-desktop-like set:
+sudo apt install -y fonts-dejavu-core fonts-dejavu-mono \
+  fonts-liberation fonts-noto-core fonts-noto-color-emoji \
+  fonts-noto-mono fonts-ubuntu fonts-freefont-ttf \
+  fonts-opensymbol fonts-urw-base35
+# Optional, large: fonts-noto-cjk (Chinese/Japanese/Korean).
 ```
 
 ## 2. Node.js 22 (the relay needs Node 22 or newer; Ubuntu 24 ships 18)
@@ -139,6 +156,13 @@ Environment=RELAY_SECRET=PASTE_THE_SECRET_HERE
 Environment=RELAY_TLS_CERT=/etc/ssl/browser-relay/fullchain.pem
 Environment=RELAY_TLS_KEY=/etc/ssl/browser-relay/privkey.pem
 Environment=CHROME_BIN=google-chrome
+# Timezone MUST match the SERVER/IP location, not your home:
+# detectors flag browser-timezone vs IP-timezone mismatch as
+# proxy/VPN evidence. America/New_York fits a US-East/Ohio
+# server; change it to your server's zone if it is elsewhere
+# (e.g. Europe/Berlin). This is also the relay's default when
+# unset; CHROME_TIMEZONE=off disables it (not recommended).
+Environment=CHROME_TIMEZONE=America/New_York
 ExecStart=/usr/bin/node server.js
 Restart=on-failure
 RestartSec=5

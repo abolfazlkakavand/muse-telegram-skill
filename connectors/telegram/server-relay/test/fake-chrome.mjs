@@ -103,6 +103,28 @@ export async function startFakeChrome(opts = {}) {
   let failNextNavigate = false;
   let failNavigateCount = 0;
   let activeElementIsTextField = false;
+  // Row 73: what the relay's fresh-tab probe sees. Default is the
+  // headless shape (HeadlessChrome UA, webdriver true, no plugins,
+  // no window.chrome, 800x600 screen, outer == inner), so the
+  // row-55 stealth fallback runs exactly as before. Tests can
+  // switch it to the headed/real-desktop shape live-measured
+  // 2026-12-11 and assert the relay then sends NO lies.
+  const HEADLESS_PROBE = {
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      + "(KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+    webdriver: true, plugins: 0, chromeRuntime: false,
+    languages: ["en-US"],
+  };
+  const HEADLESS_GEOMETRY = {
+    innerWidth: 1280, innerHeight: 900,
+    outerWidth: 1280, outerHeight: 900,
+    screenWidth: 800, screenHeight: 600,
+    availWidth: 800, availHeight: 600, devicePixelRatio: 1,
+  };
+  let probeTemplate = { ...HEADLESS_PROBE };
+  let geometryTemplate = { ...HEADLESS_GEOMETRY };
+  let windowResizeStuck = false;
+  let lastWindowTargetId = null;
   // Row 66: hang the next N synthesised pinch gestures (no reply,
   // no scale change) — a gesture Chrome never answers, so the
   // relay's gesture timeout must fire and the zoom must recover.
@@ -162,7 +184,7 @@ export async function startFakeChrome(opts = {}) {
   // relay that calls one fails loudly in tests instead of silently
   // doing nothing.
   const KNOWN_METHODS = new Set([
-    "Page.enable", "Runtime.enable",
+    "Page.enable",
     "Page.navigate", "Page.reload", "Page.captureScreenshot",
     "Page.startScreencast", "Page.stopScreencast", "Page.screencastFrameAck",
     "Page.getNavigationHistory", "Page.navigateToHistoryEntry",
@@ -173,6 +195,7 @@ export async function startFakeChrome(opts = {}) {
     "Input.synthesizePinchGesture",
     "Emulation.setUserAgentOverride",
     "Emulation.setDeviceMetricsOverride",
+    "Emulation.setTimezoneOverride",
     "Emulation.setPageScaleFactor",
     "Fetch.enable", "Fetch.continueRequest", "Fetch.failRequest",
   ]);
@@ -311,7 +334,12 @@ export async function startFakeChrome(opts = {}) {
       }
     } else if (method === "Runtime.evaluate") {
       const expr = (params && params.expression) || "";
-      if (expr.includes("activeElement")) {
+      if (expr.includes("museBrowserProbe")) {
+        result = { result: { value: {
+          ...probeTemplate,
+          ...(target.geometry || HEADLESS_GEOMETRY),
+        } } };
+      } else if (expr.includes("activeElement")) {
         result = { result: { value: activeElementIsTextField } };
       } else if (expr.includes("visualViewport")) {
         // The relay reads only the scale (readPageScale). The
@@ -659,7 +687,34 @@ export async function startFakeChrome(opts = {}) {
       params: params || {}, sessionId: null });
     let result = {};
     let error = null;
-    if (method === "Target.createTarget") {
+    if (method === "Browser.getWindowForTarget") {
+      const t = targets.get(params && params.targetId);
+      if (!t) {
+        error = { code: -32602, message: "No target with the given id" };
+      } else {
+        lastWindowTargetId = t.id;
+        const g = t.geometry || HEADLESS_GEOMETRY;
+        result = { windowId: 1, bounds: {
+          left: 0, top: 0, width: g.outerWidth, height: g.outerHeight,
+          windowState: "normal",
+        } };
+      }
+    } else if (method === "Browser.setWindowBounds") {
+      const t = targets.get(lastWindowTargetId);
+      const b = (params && params.bounds) || {};
+      if (t && Number.isFinite(b.width) && Number.isFinite(b.height)) {
+        const g = t.geometry || (t.geometry = { ...HEADLESS_GEOMETRY });
+        const chromeW = g.outerWidth - g.innerWidth;
+        const chromeH = g.outerHeight - g.innerHeight;
+        g.outerWidth = b.width;
+        g.outerHeight = b.height;
+        if (!windowResizeStuck) {
+          g.innerWidth = b.width - chromeW;
+          g.innerHeight = b.height - chromeH;
+        }
+      }
+      result = {};
+    } else if (method === "Target.createTarget") {
       createTargetCalls++;
       // Like the local PUT quirk, the URL in the call is ignored: the
       // target starts blank and the relay navigates it with CDP.
@@ -672,6 +727,7 @@ export async function startFakeChrome(opts = {}) {
         maxScrollX: Infinity, maxScrollY: Infinity,
         readyState: initialReadyState(),
         history: [newHistoryEntry("about:blank")], historyIndex: 0,
+        geometry: { ...geometryTemplate },
       };
       targets.set(targetId, target);
       armReadyState(target);
@@ -740,6 +796,7 @@ export async function startFakeChrome(opts = {}) {
       maxScrollX: Infinity, maxScrollY: Infinity,
       readyState: "complete",
       history: [newHistoryEntry("about:blank")], historyIndex: 0,
+      geometry: { ...geometryTemplate },
     });
     const targetInfo = {
       targetId: id, type: "page", title: titleFor(url), url,
@@ -861,6 +918,7 @@ export async function startFakeChrome(opts = {}) {
           // so back from the first real page must skip it, not land
           // on it.
           history: [newHistoryEntry("about:blank")], historyIndex: 0,
+          geometry: { ...geometryTemplate },
         });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
@@ -967,6 +1025,15 @@ export async function startFakeChrome(opts = {}) {
     hangNextPinchGesture(n = 1) { hangPinchGestureCount += n; },
     failNextScaleRead(n = 1) { failScaleReadCount += n; },
     setActiveElementIsTextField(v) { activeElementIsTextField = Boolean(v); },
+    // Row 73: switch the fresh-tab probe / geometry shape.
+    setBrowserProbe(v) { probeTemplate = { ...HEADLESS_PROBE, ...v }; },
+    setGeometry(v) { geometryTemplate = { ...HEADLESS_GEOMETRY, ...v }; },
+    setWindowResizeStuck(v) { windowResizeStuck = Boolean(v); },
+    resetProbeAndGeometry() {
+      probeTemplate = { ...HEADLESS_PROBE };
+      geometryTemplate = { ...HEADLESS_GEOMETRY };
+      windowResizeStuck = false;
+    },
     emitInPageRequest,
     emitFrame,
     emitFrameToAll,
