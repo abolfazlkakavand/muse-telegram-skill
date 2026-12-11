@@ -53,9 +53,9 @@
 //                    already set, that display is used as-is.
 //   CHROME_XVFB_BIN  default Xvfb
 //   CHROME_DISPLAY   default :99 (the virtual display to spawn)
-//   CHROME_ANGLE     headed ANGLE backend: gl (default), gl-egl
-//                    (WebGL A/B when GLX fails under Xvfb/Mesa),
-//                    vulkan, or default (omit the flag)
+//   CHROME_ANGLE     headed ANGLE backend: default (omit the flag;
+//                    performance-first row 78), or gl / gl-egl /
+//                    vulkan only for an explicit WebGL A/B
 //   RELAY_FETCH_DEBUG  "1" logs SSRF fetch-check hostname +
 //                    duration + outcome only (no path/query)
 //   CHROME_TIMEZONE  IANA zone reported to pages. It MUST match
@@ -108,16 +108,16 @@
 //                    time out and retry (row 25).
 //   SCREENCAST_QUALITY / SCREENCAST_MAX_WIDTH / SCREENCAST_MAX_HEIGHT
 //                    live-frame JPEG quality and size (defaults
-//                    65, 1024x720 — row 75 unzoomed clarity).
-//   SCREENCAST_MOTION_WIDTH / SCREENCAST_MOTION_HEIGHT
-//                    frame size while scrolling/dragging
-//                    (defaults 896x630, row 77 adaptive: full
-//                    clarity settled, lighter frames in motion
-//                    so a 2-vCPU server stays smooth).
+//                    60, 896x630 — row 78 readable base).
+//   SCREENCAST_MOTION_WIDTH / SCREENCAST_MOTION_HEIGHT /
+//   SCREENCAST_MOTION_QUALITY
+//                    frame size/quality while scrolling, dragging
+//                    or zooming (defaults 640x450 q50; the settled
+//                    screenshot remains full-viewport). 
 //                    SCREENCAST_ADAPTIVE=0 disables stepping.
 //   SCREENCAST_MAX_FPS / SCREENCAST_IDLE_FPS
 //                    frame-generation caps while interacting /
-//                    while only reading (defaults 15 / 9; 0 =
+//                    while only reading (defaults 18 / 8; 0 =
 //                    uncapped). Ack pacing enforces them so a
 //                    repainting page cannot make Chrome encode at
 //                    display rate on a small server.
@@ -155,16 +155,16 @@ const CHROME_PROFILE = process.env.CHROME_PROFILE
 // when no display can be started keeps a server without the xvfb
 // package working exactly as before.
 const CHROME_HEADED = process.env.CHROME_HEADED !== "0";
-// Row 76: ANGLE backend for headed WebGL. "gl" (desktop GLX) is
-// the default, but live 2026-12-11 WebGL was STILL unavailable
-// with --use-angle=gl + LIBGL_ALWAYS_SOFTWARE=1 on the reference
-// server, so the backend is operator-tunable for a one-variable
-// A/B (gl-egl uses EGL instead of GLX, which some GPU-less
-// Xvfb/Mesa stacks accept where GLX fails; "default" omits the
-// flag). Allowlisted so a typo cannot inject arbitrary flags.
-const CHROME_ANGLE_RAW = (process.env.CHROME_ANGLE || "gl").trim().toLowerCase();
+// Row 78: performance over the WebGL experiment. Live WebGL stayed
+// unavailable even with --use-angle=gl + Mesa llvmpipe, while the
+// owner reported the headed/Mesa stack heavy and laggy. Default is
+// therefore stock headed Chrome: no ANGLE flag and no Mesa env pin.
+// CHROME_ANGLE=gl/gl-egl/vulkan remains an explicit one-variable
+// WebGL A/B (and only then are the Mesa pins injected below).
+// Allowlisted so a typo cannot inject arbitrary flags.
+const CHROME_ANGLE_RAW = (process.env.CHROME_ANGLE || "default").trim().toLowerCase();
 const CHROME_ANGLE = ["gl", "gl-egl", "vulkan", "default"].includes(CHROME_ANGLE_RAW)
-  ? CHROME_ANGLE_RAW : "gl";
+  ? CHROME_ANGLE_RAW : "default";
 // Row 76: opt-in Fetch-interception timing. Logs hostname,
 // duration and outcome ONLY — never path/query/headers/cookies —
 // so a slow page can be attributed to the SSRF check vs Chrome
@@ -190,68 +190,54 @@ const CHROME_TIMEZONE = CHROME_TIMEZONE_RAW.toLowerCase() === "off"
 const TLS_CERT = process.env.RELAY_TLS_CERT || "";
 const TLS_KEY = process.env.RELAY_TLS_KEY || "";
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000);
-// Frame tuning (row 74, rebalanced row 75). The old 720x506 q60
-// frame is downscaled 1.78x from the 1280x900 viewport and then
-// upscaled again on a 1080px-wide phone — text softness came
-// mostly from that downscale, not JPEG quality. Row 74 set
-// 896x630 q65 (recompressing live 1280x900 screenshots:
-// ~65-70KB/frame vs ~46KB at 720x506 q60) with ack pacing at
-// 20fps interacting / 12fps reading (live 2026-12-11 the
-// uncapped stream generated 32.9fps on a repainting page,
-// ~15.8Mbit/s of base64 frames). The owner then clarified the
-// UNZOOMED view is the blurry one (zoomed regions fill the
-// frame and look sharp) and asked for resolution toward native
-// without raising server pressure or data much. Candidates at
-// q65, pacing set so encode pixel rate stays at row 74's
-// 11.3M px/s interacting / 6.8M reading:
-//   896x630  (0.56Mpx) 20/12fps  frame ~67KB   (row 74)
-//   1024x720 (0.74Mpx) 15/9fps   frame ~88KB   data ~flat
-//   1152x810 (0.93Mpx) 12/7fps   frame ~111KB  data ~flat
-//   1280x900 (1.15Mpx) 10/6fps   frame ~137KB  data ~flat
-// 1024x720 is the sweet spot: downscale 1.43x -> 1.25x (the
-// unzoomed clarity lever), encode 11.1M/6.6M px/s (no rise),
-// data rate about unchanged in both modes; the cost is a lower
-// frame cap while a page repaints continuously, offset for
-// typing/taps by ack-flush on input (see flushFrameAck). All
-// tunable per server; values are clamped so a typo cannot ask
-// Chrome for an absurd frame.
+// Frame tuning, row 78 performance-first. The owner explicitly
+// flipped priority after rows 75-77: lower quality, remove lag and
+// server pressure. Live separate-session measurement 2026-12-11 on
+// his 2-vCPU relay (Wikipedia): scroll at the row-77 motion size
+// 896x630 q65 delivered 11.2fps, ~75KB/frame, p95 gap 320ms; slider
+// zoom at full 1024x720 q65 delivered 9.4fps in / ~6fps out with
+// 80-86KB frames. That is encode/raster saturation, not a pacing
+// cap problem. Defaults therefore use 896x630 q60 settled (the readability floor) and
+// 640x450 q50 in motion (scroll/drag/zoom): motion pixels fall 49%
+// vs 896x630 and 61% vs 1024x720 before the quality cut. Pacing
+// rises to 18fps interacting because each frame is much cheaper;
+// idle stays low at 8fps and the stream still pauses when reading
+// a static page. The one-shot settled screenshot remains
+// full-viewport, so stopped text is sharper than the live stream.
+// Every value stays env-tunable for a stronger server.
 function envIntClamped(name, fallback, min, max) {
   const v = Number(process.env[name]);
   if (!Number.isFinite(v) || process.env[name] === undefined
       || process.env[name] === "") return fallback;
   return Math.max(min, Math.min(max, Math.round(v)));
 }
-const SCREENCAST_QUALITY = envIntClamped("SCREENCAST_QUALITY", 65, 1, 95);
-const SCREENCAST_MAX_WIDTH = envIntClamped("SCREENCAST_MAX_WIDTH", 1024, 320, 1280);
-const SCREENCAST_MAX_HEIGHT = envIntClamped("SCREENCAST_MAX_HEIGHT", 720, 180, 900);
-const SCREENCAST_MAX_FPS = envIntClamped("SCREENCAST_MAX_FPS", 15, 0, 60);
-const SCREENCAST_IDLE_FPS = envIntClamped("SCREENCAST_IDLE_FPS", 9, 0, 60);
-// Row 77 adaptive resolution: live 2026-12-11 scroll on the
-// owner's 2-vCPU server delivered only 11.9fps at 1024x720
-// (105KB frames, p95 gap 332ms) — encode saturates and the
-// stream feels heavy/steppy, while settled clarity at
-// 1024x720 is what the owner asked to keep. So: full size
-// settled/reading/typing, 896x630 (-24% pixels) only while
-// the page is actually moving, back to full 800ms after it
-// settles. Text is unreadable mid-scroll anyway; the settled
-// frame is sharp.
+const SCREENCAST_QUALITY = envIntClamped("SCREENCAST_QUALITY", 60, 1, 95);
+const SCREENCAST_MAX_WIDTH = envIntClamped("SCREENCAST_MAX_WIDTH", 896, 320, 1280);
+const SCREENCAST_MAX_HEIGHT = envIntClamped("SCREENCAST_MAX_HEIGHT", 630, 180, 900);
+const SCREENCAST_MAX_FPS = envIntClamped("SCREENCAST_MAX_FPS", 18, 0, 60);
+const SCREENCAST_IDLE_FPS = envIntClamped("SCREENCAST_IDLE_FPS", 8, 0, 60);
+// Row 77 adaptive resolution, row 78 sizes: light frames only
+// while the page is moving; base size returns after the settle
+// timer and a full-viewport settled screenshot follows.
 const SCREENCAST_MOTION_WIDTH =
-  envIntClamped("SCREENCAST_MOTION_WIDTH", 896, 320, 1280);
+  envIntClamped("SCREENCAST_MOTION_WIDTH", 640, 320, 1280);
 const SCREENCAST_MOTION_HEIGHT =
-  envIntClamped("SCREENCAST_MOTION_HEIGHT", 630, 180, 900);
+  envIntClamped("SCREENCAST_MOTION_HEIGHT", 450, 180, 900);
+const SCREENCAST_MOTION_QUALITY =
+  envIntClamped("SCREENCAST_MOTION_QUALITY", 50, 1, 95);
 const SCREENCAST_ADAPTIVE = process.env.SCREENCAST_ADAPTIVE !== "0";
 const SCREENCAST_MOTION_SETTLE_MS =
-  envIntClamped("SCREENCAST_MOTION_SETTLE_MS", 800, 200, 5000);
+  envIntClamped("SCREENCAST_MOTION_SETTLE_MS", 600, 200, 5000);
 // A viewer that connects while the screencast is on but receives no
 // frame within this long is looking at a stuck stream (Chrome stopped
 // painting or the CDP session died): the screencast is restarted once.
 const SCREENCAST_STALL_MS = Number(process.env.SCREENCAST_STALL_MS || 5000);
 // Bytes a viewer may have queued before the relay drops a frame for
 // it instead of queueing a stale one behind it (see the screencast
-// handler). 256KB is ~2 frames at 1024x720 quality 65 (base64):
-// enough to ride out a hiccup, small enough that the page does not
-// lag the finger on a slow connection.
-const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 262144);
+// handler). Row 78: 128KB is roughly 3-4 light motion frames
+// (base64) instead of a deep stale queue; dropping sooner keeps
+// the page following the finger on a slow connection.
+const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 131072);
 // Adaptive frame rate: when a viewer cannot drain the stream, the
 // relay used to only drop whole frames for it — bursts of nothing,
 // then a burst of stale frames. Instead, after enough drops in a
@@ -521,12 +507,11 @@ async function chromeVersion() {
 
 // Row 72: make sure a display exists for headed Chrome. An existing
 // DISPLAY (desktop session, xvfb-run wrapper) is used as-is;
-// otherwise the relay spawns its own Xvfb. Row 74: 1680x1050
-// (a common 16:10 desktop monitor) instead of 1920x1080 — still
-// comfortably larger than the 1280x987 window (headless reported
-// an 800x600 screen smaller than its own window, a plain
-// automation tell), with ~15% fewer framebuffer pixels for Xvfb
-// and the compositor to move on a 2GB server. Returns the
+// otherwise the relay spawns its own Xvfb. Row 78: 1366x1024
+// (a plausible desktop resolution) instead of 1680x1050 — still
+// larger than the 1280x987 window (headless reported an 800x600
+// screen smaller than its own window, a plain automation tell),
+// with 21% fewer framebuffer pixels for Xvfb/compositing. Returns the
 // DISPLAY value, or null when no display could be started (no xvfb
 // package, display taken, ...) — the caller then falls back to
 // headless instead of failing session creation.
@@ -538,7 +523,7 @@ async function ensureDisplay() {
   let failed = false;
   try {
     xvfbProc = spawn(CHROME_XVFB_BIN,
-      [CHROME_DISPLAY, "-screen", "0", "1680x1050x24", "-nolisten", "tcp"],
+      [CHROME_DISPLAY, "-screen", "0", "1366x1024x24", "-nolisten", "tcp"],
       { stdio: "ignore" });
   } catch {
     return null;
@@ -589,25 +574,14 @@ async function ensureChrome() {
     ...(headed
       ? ["--window-position=0,0", "--no-first-run",
          "--no-default-browser-check", "--hide-crash-restore-bubble",
-         // Row 73: headed under Xvfb had NO WebGL context at all
-         // (live 2026-12-11: browserleaks WebGL/WebGL2 both
-         // "supported, but disabled or unavailable") — Chrome no
-         // longer falls back to SwiftShader automatically. ANGLE
-         // on desktop GL lets Mesa llvmpipe provide a real
-         // (software) GL stack when the Mesa packages are
-         // installed (see the setup guide). Deliberately NOT
-         // --enable-unsafe-swiftshader: Chromium warns that flag
-         // lowers security for untrusted content, and this
-         // browser signs in to real accounts.
+         // Row 78: no ANGLE/Mesa graphics stack by default. It
+         // never produced WebGL live and the owner ordered the
+         // pressure removed. An explicit CHROME_ANGLE A/B still
+         // adds exactly that backend; never unsafe-swiftshader.
          ...(CHROME_ANGLE === "default" ? [] : [`--use-angle=${CHROME_ANGLE}`]),
-         // Row 74: WebGL stays available through Mesa, but page
-         // compositing does not go through llvmpipe GL — on a
-         // GPU-less 2GB server GL compositing is CPU work with
-         // extra copies/readbacks, and the owner reported lag
-         // after headed+Mesa. Software compositing is the
-         // cheaper path for 2D pages/scrolling here; WebGL
-         // contexts still work (unlike --disable-gpu, which
-         // would kill them again).
+         // Keep page compositing off any GL/llvmpipe path: on a
+         // GPU-less 2-vCPU server software compositing is the
+         // cheaper predictable path for 2D pages and scrolling.
          "--disable-gpu-compositing"]
       : ["--hide-scrollbars"]),
     // Row 74: cap raster threads so Chrome + Mesa + JPEG encode do
@@ -640,19 +614,20 @@ async function ensureChrome() {
         ...process.env,
         ...(headed ? { DISPLAY: display } : {}),
         ...(CHROME_TIMEZONE ? { TZ: CHROME_TIMEZONE } : {}),
-        // Row 74: --use-angle=gl alone did NOT give WebGL live
-        // (2026-12-11, after the Mesa/font install: browserleaks
-        // WebGL/WebGL2 still "disabled or unavailable", CreepJS
-        // WebGL blocked). Mesa must be pinned to its software
+        // Row 78: Mesa pins only for an explicit CHROME_ANGLE
+        // WebGL A/B. By default neither pin is injected. When
+        // that A/B is chosen, Mesa must be pinned to its software
         // driver or ANGLE's GL surface finds no usable GLX
         // config under Xvfb. LIBGL_ALWAYS_SOFTWARE=1 is the
         // documented pin for GPU-less servers; LP_NUM_THREADS
         // caps llvmpipe's worker threads at the server's core
         // count so a WebGL page cannot starve the relay/encode.
         // Operator-set values win.
-        ...(headed && process.env.LIBGL_ALWAYS_SOFTWARE === undefined
+        ...(headed && CHROME_ANGLE !== "default"
+            && process.env.LIBGL_ALWAYS_SOFTWARE === undefined
           ? { LIBGL_ALWAYS_SOFTWARE: "1" } : {}),
-        ...(headed && process.env.LP_NUM_THREADS === undefined
+        ...(headed && CHROME_ANGLE !== "default"
+            && process.env.LP_NUM_THREADS === undefined
           ? { LP_NUM_THREADS: "2" } : {}),
       },
     });
@@ -1615,10 +1590,9 @@ async function finishTab(session, targetId, cdp, url) {
       // Row 72: without these, screen.* stays the real display —
       // headless reported 800x600, a screen SMALLER than its own
       // 1280x900 window (live 2026-12-11), which no real desktop
-      // does. Row 74: 1680x1050 matches the Xvfb screen headed
-      // mode now uses, so fallback and natural geometry report
-      // the same monitor.
-      screenWidth: 1680, screenHeight: 1050,
+      // does. Row 78: 1366x1024 matches the Xvfb screen, so
+      // fallback and natural geometry report the same monitor.
+      screenWidth: 1366, screenHeight: 1024,
     });
   } catch (err) {
     log(`viewport override failed: ${err.message || err}`);
@@ -2183,7 +2157,7 @@ function scheduleFrameAck(session, tab, sessionId) {
 
 async function startScreencast(tab) {
   if (tab.screencastOn) return;
-  // 1024x720 q65 frames (see the constants) with ack pacing
+  // Light performance-first frames (see constants) with ack pacing
   // capping generation. everyNthFrame follows tab.frameSkip: the
   // adaptive rate (see the screencast frame handler) halves it
   // under backlog pressure and steps it back when the viewer
@@ -2192,7 +2166,8 @@ async function startScreencast(tab) {
   // run ahead of the pacer).
   const motion = SCREENCAST_ADAPTIVE && tab.castMotion;
   await tab.cdp.send("Page.startScreencast", {
-    format: "jpeg", quality: SCREENCAST_QUALITY,
+    format: "jpeg",
+    quality: motion ? SCREENCAST_MOTION_QUALITY : SCREENCAST_QUALITY,
     maxWidth: motion ? SCREENCAST_MOTION_WIDTH : SCREENCAST_MAX_WIDTH,
     maxHeight: motion ? SCREENCAST_MOTION_HEIGHT
       : SCREENCAST_MAX_HEIGHT,
@@ -2291,6 +2266,11 @@ async function setCastMotion(session, tab, on) {
   if (session.viewers.size === 0) return;
   if (!!tab.castMotion === on) return;
   tab.castMotion = on;
+  // If an operator configured identical base/motion frames, a
+  // restart would only create a gap; keep the running stream.
+  if (SCREENCAST_MOTION_WIDTH === SCREENCAST_MAX_WIDTH
+      && SCREENCAST_MOTION_HEIGHT === SCREENCAST_MAX_HEIGHT
+      && SCREENCAST_MOTION_QUALITY === SCREENCAST_QUALITY) return;
   try {
     await stopScreencast(tab);
     await startScreencast(tab);
@@ -4117,8 +4097,7 @@ async function handleApi(req, res) {
         return;
       }
       if (req.method === "POST" && action === "screenshot") {
-        // Same quality 60 as the screencast: the fallback screenshot
-        // used to be 70, a bigger download for the same frame.
+        // Same quality as the settled screencast frame.
         const shot = await tab.cdp.send("Page.captureScreenshot",
           { format: "jpeg", quality: SCREENCAST_QUALITY });
         sendJson(res, 200, { session_id: session.id, data: shot.data || "" });
@@ -4354,7 +4333,7 @@ wss.on("connection", async (ws, req) => {
           || msg.type === "touch" || msg.type === "action"
           || msg.type === "navigate" || msg.type === "tab-new"
           || msg.type === "tab-activate" || msg.type === "tab-close"
-          || msg.type === "zoom") {
+          || msg.type === "zoom" || msg.type === "pinchZoom") {
         if (session.control !== "user") {
           session.control = "user";
           broadcastState(session);
@@ -4367,13 +4346,16 @@ wss.on("connection", async (ws, req) => {
         void noteViewerInput(session, {
           flushAck: msg.type === "key" || msg.type === "text"
             || msg.type === "edit" || msg.type === "composition"
+            || msg.type === "zoom" || msg.type === "pinchZoom"
             || (msg.type === "touch" && msg.kind === "touchEnd"),
-          // Zoom is not motion here: stepping resolution (and
-          // the settled sharp frame) during a zoom would blur
-          // it and add a screenshot per gesture.
+          // Row 78: zoom IS motion. Keeping full-size frames
+          // through slider/pinch zoom was a measured lag source;
+          // light frames follow the gesture and the settled
+          // full-viewport screenshot restores sharpness after.
           motion: (msg.type === "touch" && msg.kind === "touchMove")
-            || msg.type === "wheel",
-        });
+            || msg.type === "wheel" || msg.type === "zoom"
+            || msg.type === "pinchZoom",
+        }).catch(() => {});
       }
       // Input payloads are validated before they reach CDP: unknown
       // mouse kinds and out-of-range values are dropped, coordinates
@@ -4613,6 +4595,7 @@ wss.on("connection", async (ws, req) => {
           // scale Chrome reached to the scale the fingers asked
           // for (see correctPinchScale).
           if (pinchToCorrect) {
+            void noteViewerInput(session, { motion: true, flushAck: true }).catch(() => {});
             void correctPinchScale(session, tab,
               pinchToCorrect.pinch, pinchToCorrect.ratio,
               pinchToCorrect.userSeq)

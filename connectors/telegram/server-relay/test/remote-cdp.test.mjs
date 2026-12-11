@@ -206,7 +206,7 @@ test("remote session creation drives a Notte-style browser, not local Chrome", a
   // screen.*, not headless's 800x600).
   assert.deepEqual(metrics.params,
     { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
-      screenWidth: 1680, screenHeight: 1050 });
+      screenWidth: 1366, screenHeight: 1024 });
   const firstNav = calls.findIndex((c) => c.method === "Page.navigate");
   assert.ok(calls.findIndex((c) =>
     c.method === "Emulation.setUserAgentOverride") < firstNav);

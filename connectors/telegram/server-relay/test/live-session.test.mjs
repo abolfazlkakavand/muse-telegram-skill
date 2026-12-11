@@ -939,7 +939,7 @@ test("tabs: screencast frames come only from the active tab", async () => {
   ws.close();
 });
 
-test("row 75: screencast is 1024x720 q65, ack-paced (maxFramesInFlight 1)", async () => {
+test("row 78: screencast is 896x630 q60, ack-paced (maxFramesInFlight 1)", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession(BASE_A, "https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
@@ -949,12 +949,12 @@ test("row 75: screencast is 1024x720 q65, ack-paced (maxFramesInFlight 1)", asyn
   const start = await waitFor(() => fake.calls.find((c) =>
     c.method === "Page.startScreencast" && c.target === tabId));
   assert.equal(start.params.everyNthFrame, 1);
-  assert.equal(start.params.quality, 65);
-  assert.equal(start.params.maxWidth, 1024);
-  assert.equal(start.params.maxHeight, 720);
+  assert.equal(start.params.quality, 60);
+  assert.equal(start.params.maxWidth, 896);
+  assert.equal(start.params.maxHeight, 630);
   assert.equal(start.params.maxFramesInFlight, 1);
-  // Row 77 adaptive: scrolling steps frames down to 896x630
-  // (encode pressure), settling steps back to full clarity.
+  // Row 78 adaptive: scrolling steps frames down to 640x450 q50
+  // (encode pressure), settling steps back to the base size.
   const startsBefore = fake.calls.filter((c) =>
     c.method === "Page.startScreencast" && c.target === tabId).length;
   ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
@@ -964,14 +964,27 @@ test("row 75: screencast is 1024x720 q65, ack-paced (maxFramesInFlight 1)", asyn
   const motion = await waitFor(() => fake.calls.filter((c) =>
     c.method === "Page.startScreencast" && c.target === tabId)
     .slice(startsBefore)
-    .find((c) => c.params.maxWidth === 896));
-  assert.equal(motion.params.maxHeight, 630);
+    .find((c) => c.params.maxWidth === 640));
+  assert.equal(motion.params.maxHeight, 450);
+  assert.equal(motion.params.quality, 50);
   ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
     points: [] }));
   await waitFor(() => fake.calls.filter((c) =>
     c.method === "Page.startScreencast" && c.target === tabId)
     .slice(startsBefore)
-    .some((c) => c.params.maxWidth === 1024), 4000);
+    .some((c) => c.params.maxWidth === 896), 4000);
+  // Row 78: slider zoom is motion too — light frames while zooming,
+  // not the full base size that lagged live.
+  const zoomStartsBefore = fake.calls.filter((c) =>
+    c.method === "Page.startScreencast" && c.target === tabId).length;
+  ws.send(JSON.stringify({ type: "zoom", value: 60 }));
+  const zoomMotion = await waitFor(() => fake.calls.filter((c) =>
+    c.method === "Page.startScreencast" && c.target === tabId)
+    .slice(zoomStartsBefore)
+    .find((c) => c.params.maxWidth === 640));
+  assert.equal(zoomMotion.params.maxHeight, 450);
+  assert.equal(zoomMotion.params.quality, 50);
+  ws.send(JSON.stringify({ type: "zoom", value: 0 }));
   ws.close();
 });
 

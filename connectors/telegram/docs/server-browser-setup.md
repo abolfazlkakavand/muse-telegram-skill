@@ -43,16 +43,15 @@ google-chrome --version   # check: prints the current stable version
 # everything here is correct. That is Google's policy decision,
 # not a relay bug; use your phone's Chrome for Google accounts.
 sudo apt install -y xvfb
-# Mesa: headed Chrome under Xvfb has no GPU, and Chrome no longer
-# falls back to SwiftShader WebGL by itself — without Mesa, pages
-# see NO WebGL context at all, which no real desktop does. Mesa's
-# llvmpipe gives a real software GL stack (the relay launches
-# Chrome with --use-angle=gl and LIBGL_ALWAYS_SOFTWARE=1 — the
-# flag alone gave no WebGL context live; the env pin is required).
-# Do NOT use
-# --enable-unsafe-swiftshader instead: it lowers Chrome's security
-# for untrusted content, and this browser signs in to accounts.
-sudo apt install -y libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libvulkan1
+# Mesa is OPTIONAL now: performance-first defaults launch stock
+# headed Chrome with no ANGLE flag and no Mesa env pins (the
+# Mesa/WebGL stack never produced WebGL on the reference server
+# and pressured its 2 vCPUs). Install Mesa only if you explicitly
+# want the CHROME_ANGLE=gl/gl-egl WebGL A/B in Day-to-day:
+#   sudo apt install -y libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libvulkan1
+# Do NOT use --enable-unsafe-swiftshader: it lowers Chrome's
+# security for untrusted content, and this browser signs in to
+# accounts.
 # Fonts: a bare server ships ~20 fonts; a desktop ships hundreds.
 # The font list is a fingerprint signal, and missing fonts also
 # break Persian/Arabic/emoji rendering. Install a normal
@@ -371,16 +370,16 @@ sudo journalctl -u muse-browser-relay -n 50  # recent logs
   `sudo apt update && sudo apt install -y --only-upgrade google-chrome-stable && google-chrome --version`,
   then `sudo systemctl restart muse-browser-relay && pkill -x chrome`
   so the next browser session launches the new binary.
-- WebGL still unavailable? Check `https://browserleaks.com/webgl`
-  in the browser. If it says "disabled or unavailable" despite
-  the Mesa packages, diagnose one variable at a time:
+- WebGL is not part of the performance-first default (stock
+  headed Chrome, no ANGLE/Mesa pins). To A/B it explicitly,
+  install the Mesa packages from step 1, set
+  `Environment=CHROME_ANGLE=gl` (or `gl-egl`), restart the relay,
+  `pkill -x chrome`, then check `https://browserleaks.com/webgl`.
+  If it still says "disabled or unavailable", diagnose one
+  variable at a time:
   `sudo apt install -y mesa-utils && DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 glxinfo -B`
   (renderer should be llvmpipe), and open `chrome://gpu` in the
-  WebApp for Chrome's own graphics status. If Mesa works but
-  Chrome has no WebGL, try the EGL ANGLE backend: add
-  `Environment=CHROME_ANGLE=gl-egl` to the service (or a systemd
-  drop-in), restart the relay, `pkill -x chrome`, open a fresh
-  browser and re-check browserleaks. Change one thing per test;
+  WebApp for Chrome's own graphics status. Change one thing per test;
   never use `--enable-unsafe-swiftshader` or `--no-sandbox` to
   force it — both lower security for a browser that signs in to
   real accounts.
