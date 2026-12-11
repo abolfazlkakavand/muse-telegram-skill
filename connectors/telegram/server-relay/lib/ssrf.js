@@ -142,34 +142,65 @@ export function isBlockedIp(ip) {
 // private/metadata address is still blocked.
 // dnsServers (["127.0.0.1:5353"]) overrides the system servers for
 // one call; otherwise SSRF_DNS_SERVERS (comma-separated) applies.
+// Row 64 (follow-up): a transient DNS failure must not block a
+// legitimate page. The Continue step of the AWS signup flow
+// (us-east-1.signin.aws) was still failing the Fetch interceptor
+// even after the per-family settle: the navigate endpoint (which
+// awaits the check with no timeout) allowed the same hostname, but
+// the Fetch interceptor (5 s race) failed it — the relay's DNS
+// lookup is intermittent/slow (CNAME chain to an ELB, 60 s TTL),
+// and a single glitch blocked the page. A real browser does no
+// per-request DNS guard. One retry when a lookup returns no
+// addresses quickly rescues a fast transient glitch. (No DNS
+// verdict caching: caching would let the guard return a stale
+// public verdict after DNS flips to a private address — the row-9
+// TOCTOU hole. A hostname that DOES resolve to a private/metadata
+// address is still blocked (definitive verdict); only "cannot
+// resolve host" (we could not determine anything) is left for the
+// caller to fail open on — see handleFetchPaused.
+const DNS_RETRY_DELAY_MS = 250;
+const DNS_RETRY_FAST_MS = 1500;
+
 const DNS_TIMEOUT_MS = 4000;
 export async function resolveHost(host, { dnsServers } = {}) {
-  const resolver = new dns.Resolver();
-  const servers = dnsServers
-    || (process.env.SSRF_DNS_SERVERS || "").split(",").map((s) => s.trim()).filter(Boolean);
-  if (servers.length > 0) resolver.setServers(servers);
-  const settleFamily = (promise) => {
-    const settled = promise.then(
-      (addrs) => (Array.isArray(addrs) ? addrs : []),
-      () => [],
-    );
-    let timer = null;
-    const timeout = new Promise((resolve) => {
-      timer = setTimeout(() => resolve([]), DNS_TIMEOUT_MS);
-      if (typeof timer.unref === "function") timer.unref();
-    });
-    return Promise.race([settled, timeout]).finally(() => {
-      if (timer) clearTimeout(timer);
-    });
+  const lookup = async () => {
+    const resolver = new dns.Resolver();
+    const servers = dnsServers
+      || (process.env.SSRF_DNS_SERVERS || "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (servers.length > 0) resolver.setServers(servers);
+    const settleFamily = (promise) => {
+      const settled = promise.then(
+        (addrs) => (Array.isArray(addrs) ? addrs : []),
+        () => [],
+      );
+      let timer = null;
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve([]), DNS_TIMEOUT_MS);
+        if (typeof timer.unref === "function") timer.unref();
+      });
+      return Promise.race([settled, timeout]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    };
+    const [v4, v6] = await Promise.all([
+      settleFamily(resolver.resolve4(host)),
+      settleFamily(resolver.resolve6(host)),
+    ]);
+    return [
+      ...v4.map((address) => ({ address, family: 4 })),
+      ...v6.map((address) => ({ address, family: 6 })),
+    ];
   };
-  const [v4, v6] = await Promise.all([
-    settleFamily(resolver.resolve4(host)),
-    settleFamily(resolver.resolve6(host)),
-  ]);
-  return [
-    ...v4.map((address) => ({ address, family: 4 })),
-    ...v6.map((address) => ({ address, family: 6 })),
-  ];
+  const t0 = Date.now();
+  let addrs = await lookup();
+  // A fast empty answer is usually a transient glitch (a slow
+  // timeout is not retried: it would blow the Fetch race). One
+  // retry, then the caller decides (fail open on unresolvable).
+  if (addrs.length === 0 && Date.now() - t0 < DNS_RETRY_FAST_MS) {
+    await new Promise((resolve) => setTimeout(resolve, DNS_RETRY_DELAY_MS));
+    addrs = await lookup();
+  }
+  return addrs;
 }
 
 // A dns.lookup-compatible function that answers with the addresses
@@ -204,6 +235,20 @@ export function pinnedLookupFor(host, addresses) {
 
 // Throws when the URL must not be opened in the browser. blockedHosts
 // are hostnames to refuse (e.g. the relay's own public host).
+// The thrown error carries a code so callers can tell a DEFINITIVE
+// block from a transient DNS failure: "blocked" (the hostname or a
+// resolved address is on the blocklist — always fail closed) vs
+// "unresolvable" (DNS could not resolve the hostname at all — the
+// caller may fail open, because Chrome uses the same system DNS and
+// cannot connect to an address it cannot resolve either; see
+// handleFetchPaused). "bad url" / "only http(s)" carry no code and
+// are always fail-closed.
+function ssrfError(message, code) {
+  const err = new Error(message);
+  if (code) err.code = code;
+  return err;
+}
+
 export async function assertSafeNavigationUrl(urlString, { blockedHosts = [], dnsServers } = {}) {
   if (typeof urlString !== "string" || urlString.length === 0
       || urlString.length > 2048) {
@@ -225,24 +270,24 @@ export async function assertSafeNavigationUrl(urlString, { blockedHosts = [], dn
   const host = rawHost.startsWith("[") && rawHost.endsWith("]")
     ? rawHost.slice(1, -1) : rawHost;
   if (host === "localhost" || host.endsWith(".localhost")) {
-    throw new Error("blocked host");
+    throw ssrfError("blocked host", "blocked");
   }
   for (const b of blockedHosts) {
-    if (host === String(b).toLowerCase()) throw new Error("blocked host");
+    if (host === String(b).toLowerCase()) throw ssrfError("blocked host", "blocked");
   }
   if (net.isIP(host)) {
-    if (isBlockedIp(host)) throw new Error("blocked address");
+    if (isBlockedIp(host)) throw ssrfError("blocked address", "blocked");
     return u;
   }
   let addrs;
   try {
     addrs = await resolveHost(host, { dnsServers });
   } catch {
-    throw new Error("cannot resolve host");
+    throw ssrfError("cannot resolve host", "unresolvable");
   }
-  if (!addrs || addrs.length === 0) throw new Error("cannot resolve host");
+  if (!addrs || addrs.length === 0) throw ssrfError("cannot resolve host", "unresolvable");
   for (const a of addrs) {
-    if (isBlockedIp(a.address)) throw new Error("blocked address");
+    if (isBlockedIp(a.address)) throw ssrfError("blocked address", "blocked");
   }
   return u;
 }

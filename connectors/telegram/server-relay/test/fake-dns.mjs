@@ -63,7 +63,11 @@ export function startFakeDns(answers = {}) {
             const n = (aCounts.get(name) || 0) + 1;
             aCounts.set(name, n);
             const list = Array.isArray(aEntry) ? aEntry : [aEntry];
-            addrs = [list[Math.min(n - 1, list.length - 1)]];
+            // A null/undefined element means "no A answer on this
+            // query" (row 64 follow-up: a transient DNS failure the
+            // guard retries). It is skipped, not sent as an address.
+            const picked = list[Math.min(n - 1, list.length - 1)];
+            if (picked !== null && picked !== undefined) addrs = [picked];
           }
         } else if (qtype === 28 && typeof entry === "object"
             && !Array.isArray(entry) && Number.isFinite(entry.aaaaRcode)) {
