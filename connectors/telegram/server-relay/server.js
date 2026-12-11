@@ -53,6 +53,11 @@
 //                    already set, that display is used as-is.
 //   CHROME_XVFB_BIN  default Xvfb
 //   CHROME_DISPLAY   default :99 (the virtual display to spawn)
+//   CHROME_ANGLE     headed ANGLE backend: gl (default), gl-egl
+//                    (WebGL A/B when GLX fails under Xvfb/Mesa),
+//                    vulkan, or default (omit the flag)
+//   RELAY_FETCH_DEBUG  "1" logs SSRF fetch-check hostname +
+//                    duration + outcome only (no path/query)
 //   CHROME_TIMEZONE  IANA zone reported to pages. It MUST match
 //                    the server/IP location (e.g. America/New_York
 //                    for a US-East/Ohio server), not the owner's
@@ -145,6 +150,21 @@ const CHROME_PROFILE = process.env.CHROME_PROFILE
 // when no display can be started keeps a server without the xvfb
 // package working exactly as before.
 const CHROME_HEADED = process.env.CHROME_HEADED !== "0";
+// Row 76: ANGLE backend for headed WebGL. "gl" (desktop GLX) is
+// the default, but live 2026-12-11 WebGL was STILL unavailable
+// with --use-angle=gl + LIBGL_ALWAYS_SOFTWARE=1 on the reference
+// server, so the backend is operator-tunable for a one-variable
+// A/B (gl-egl uses EGL instead of GLX, which some GPU-less
+// Xvfb/Mesa stacks accept where GLX fails; "default" omits the
+// flag). Allowlisted so a typo cannot inject arbitrary flags.
+const CHROME_ANGLE_RAW = (process.env.CHROME_ANGLE || "gl").trim().toLowerCase();
+const CHROME_ANGLE = ["gl", "gl-egl", "vulkan", "default"].includes(CHROME_ANGLE_RAW)
+  ? CHROME_ANGLE_RAW : "gl";
+// Row 76: opt-in Fetch-interception timing. Logs hostname,
+// duration and outcome ONLY — never path/query/headers/cookies —
+// so a slow page can be attributed to the SSRF check vs Chrome
+// itself without leaking what was browsed.
+const RELAY_FETCH_DEBUG = process.env.RELAY_FETCH_DEBUG === "1";
 const CHROME_XVFB_BIN = process.env.CHROME_XVFB_BIN || "Xvfb";
 const CHROME_DISPLAY = process.env.CHROME_DISPLAY || ":99";
 // Row 73: timezone must cohere with the IP location. The old
@@ -422,6 +442,7 @@ async function handleFetchPaused(cdp, params) {
     // slow, Chrome resolves it in its own time instead of the page
     // dying with ERR_BLOCKED_BY_CLIENT. A hostname that DOES
     // resolve to a private/metadata address is still blocked.
+    const fetchStartedAt = RELAY_FETCH_DEBUG ? Date.now() : 0;
     const verdict = await Promise.race([
       assertSafeNavigationUrl(url, SSRF_OPTS).then(
         () => ({ allowed: true }),
@@ -434,6 +455,14 @@ async function handleFetchPaused(cdp, params) {
         allowed: false, unresolvable: true, timedOut: true,
       })),
     ]);
+    if (RELAY_FETCH_DEBUG) {
+      let host = "?";
+      try { host = new URL(url).hostname; } catch { /* keep ? */ }
+      const outcome = verdict.allowed ? "allowed"
+        : verdict.timedOut ? "timeout-continued"
+        : verdict.unresolvable ? "unresolvable-continued" : "blocked";
+      log(`fetch-check host=${host} ms=${Date.now() - fetchStartedAt} ${outcome}`);
+    }
     if (verdict.allowed || verdict.unresolvable) await cont();
     else await fail();
   } catch {
@@ -549,7 +578,7 @@ async function ensureChrome() {
          // --enable-unsafe-swiftshader: Chromium warns that flag
          // lowers security for untrusted content, and this
          // browser signs in to real accounts.
-         "--use-angle=gl",
+         ...(CHROME_ANGLE === "default" ? [] : [`--use-angle=${CHROME_ANGLE}`]),
          // Row 74: WebGL stays available through Mesa, but page
          // compositing does not go through llvmpipe GL — on a
          // GPU-less 2GB server GL compositing is CPU work with
@@ -564,7 +593,15 @@ async function ensureChrome() {
     // not oversubscribe a 2-vCPU server (thread thrash reads as
     // frame drops). Two threads still raster in parallel.
     "--num-raster-threads=2",
-    "--disable-blink-features=AutomationControlled",
+    // Row 76: AutomationControlled only in the headless fallback.
+    // Headed Chrome already reports navigator.webdriver === false
+    // (live detector 2026-12-11: hasWebdriverTrue false, isBot
+    // false) — --remote-debugging-port alone does not set it — so
+    // in headed mode the flag was a gratuitous extra change from
+    // a stock Chrome launch, exactly the kind of deviation this
+    // browser should not carry. Headless keeps it: there it is
+    // what stops webdriver reporting true.
+    ...(headed ? [] : ["--disable-blink-features=AutomationControlled"]),
     "about:blank",
   ];
   let spawnError = null;

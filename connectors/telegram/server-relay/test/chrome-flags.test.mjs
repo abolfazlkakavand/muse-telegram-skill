@@ -197,6 +197,10 @@ test("row 72: headed by default — Xvfb spawned, no --headless, DISPLAY set", a
   assert.match(argv, /LP_NUM_THREADS=2/);
   assert.match(argv, /--disable-gpu-compositing/);
   assert.match(argv, /--num-raster-threads=2/);
+  // Row 76: headed Chrome reports webdriver=false by itself, so
+  // the AutomationControlled flag is NOT passed headed (stock
+  // launch); the headless fallback keeps it (asserted below).
+  assert.doesNotMatch(argv, /AutomationControlled/);
   // Row 74: Xvfb is 1680x1050 (common desktop, fewer pixels than
   // 1920x1080, still larger than the 1280x987 window).
   const xvfbArgv = await waitForFile(xvfbArgvFile);
@@ -216,8 +220,34 @@ test("row 72: missing Xvfb falls back to headless, browser still launches", asyn
   fireSessionCreate(base);
   const argv = await waitForFile(argvFile);
   assert.match(argv, /--headless=new/);
+  // Row 76: headless fallback keeps AutomationControlled (there
+  // it is what stops navigator.webdriver reporting true).
+  assert.match(argv, /--disable-blink-features=AutomationControlled/);
 });
 
+// Row 76: CHROME_ANGLE is the one-variable WebGL A/B knob
+// (gl default; gl-egl where GLX fails under Xvfb/Mesa).
+test("row 76: CHROME_ANGLE=gl-egl reaches Chrome headed", async () => {
+  const port = 18778;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-angle-"));
+  const fakeXvfb = path.join(dir, "Xvfb");
+  fs.writeFileSync(fakeXvfb,
+    `#!/bin/sh\nmkdir -p /tmp/.X11-unix\ntouch /tmp/.X11-unix/X189\nsleep 30\n`);
+  fs.chmodSync(fakeXvfb, 0o755);
+  const argvFile = spawnRelay(port, 18998, {
+    CHROME_HEADED: "1",
+    CHROME_XVFB_BIN: fakeXvfb,
+    CHROME_DISPLAY: ":189",
+    CHROME_ANGLE: "gl-egl",
+  });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHealth(base);
+  fireSessionCreate(base);
+  const argv = await waitForFile(argvFile);
+  assert.match(argv, /--use-angle=gl-egl/);
+  assert.doesNotMatch(argv, /AutomationControlled/);
+  try { fs.unlinkSync("/tmp/.X11-unix/X189"); } catch { /* ignore */ }
+});
 
 // Row 73: CHROME_TIMEZONE=off is the explicit escape hatch —
 // Chrome inherits the server's own zone (no TZ injected).

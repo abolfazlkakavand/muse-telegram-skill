@@ -32,7 +32,13 @@ Environment (see `server.js` header for the full list): `RELAY_SECRET`
 localhost only), `CHROME_PROFILE` (default `./chrome-profile`),
 `CHROME_HEADED` (default on: headed under Xvfb 1680x1050,
 `--use-angle=gl` + `LIBGL_ALWAYS_SOFTWARE=1` for Mesa WebGL,
-software compositing; `0` forces headless), `CHROME_TIMEZONE` (IANA zone
+software compositing; `0` forces headless), `CHROME_ANGLE`
+(headed ANGLE backend: `gl` default, `gl-egl` if WebGL stays
+unavailable under Xvfb/Mesa — see the setup guide's WebGL
+troubleshooting; `vulkan`, or `default` to omit the flag),
+`RELAY_FETCH_DEBUG` (`1` logs SSRF fetch-check hostname +
+duration + outcome only — never path/query/headers — for
+attributing slow pages), `CHROME_TIMEZONE` (IANA zone
 matching the **server/IP location**, e.g. `America/New_York` for
 US-East — the default when unset; `off` disables; local tabs only,
 never forced on remote/Notte tabs),

@@ -245,11 +245,16 @@ test("session creation hides headless automation signals", async () => {
     c.method === "Page.addScriptToEvaluateOnNewDocument") < firstNav);
 });
 
-test("the Chrome launch disables the AutomationControlled blink feature", async () => {
+test("row 76: AutomationControlled is headless-only in the launch", async () => {
   const src = fs.readFileSync(
     path.join(RELAY_DIR, "server.js"), "utf8");
+  // Exactly one launch site, gated on NOT headed: headed Chrome
+  // reports webdriver=false by itself, so the flag there was a
+  // gratuitous deviation from a stock launch.
   assert.equal(
     src.split("--disable-blink-features=AutomationControlled").length - 1, 1);
+  assert.match(src,
+    /headed \? \[\] : \["--disable-blink-features=AutomationControlled"\]/);
 });
 
 // Item 2: a mouse drag does not scroll a page on a phone — touch

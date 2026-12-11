@@ -27,11 +27,21 @@ What you need before you start:
 sudo apt update && sudo apt install -y wget gnupg
 wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 sudo apt install -y ./google-chrome-stable_current_amd64.deb
-google-chrome --version   # check: prints a version like 158.x
+google-chrome --version   # check: prints the current stable version
+# Keep Chrome on the current stable (Google ships a new major
+# roughly monthly and sign-in checks reject old versions):
+#   sudo apt update && sudo apt install -y --only-upgrade google-chrome-stable
+# then restart the relay and kill Chrome so the new binary runs
+# (see Day-to-day). Check the version again after upgrading.
 # Xvfb: Chrome runs HEADED under this virtual display so it looks
 # like a normal desktop browser — Google sign-in refuses headless
 # Chrome ("This browser or app may not be secure"). Without xvfb
-# the relay falls back to headless and sign-in stays blocked.
+# the relay falls back to headless. Honest limit: headed mode is
+# necessary but NOT sufficient for Google sign-in — Google also
+# refuses browsers it judges automation-controlled and datacenter
+# IPs, so sign-in may still be refused in this relay even when
+# everything here is correct. That is Google's policy decision,
+# not a relay bug; use your phone's Chrome for Google accounts.
 sudo apt install -y xvfb
 # Mesa: headed Chrome under Xvfb has no GPU, and Chrome no longer
 # falls back to SwiftShader WebGL by itself — without Mesa, pages
@@ -356,6 +366,24 @@ sudo journalctl -u muse-browser-relay -n 50  # recent logs
 - Updating the relay: `cd ~/browser-relay && git pull && cd
   connectors/telegram/server-relay && npm install && sudo systemctl
   restart muse-browser-relay`.
+- Updating Chrome (do this regularly — a stale Chrome is both a
+  security risk and a sign-in refusal reason):
+  `sudo apt update && sudo apt install -y --only-upgrade google-chrome-stable && google-chrome --version`,
+  then `sudo systemctl restart muse-browser-relay && pkill -x chrome`
+  so the next browser session launches the new binary.
+- WebGL still unavailable? Check `https://browserleaks.com/webgl`
+  in the browser. If it says "disabled or unavailable" despite
+  the Mesa packages, diagnose one variable at a time:
+  `sudo apt install -y mesa-utils && DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 glxinfo -B`
+  (renderer should be llvmpipe), and open `chrome://gpu` in the
+  WebApp for Chrome's own graphics status. If Mesa works but
+  Chrome has no WebGL, try the EGL ANGLE backend: add
+  `Environment=CHROME_ANGLE=gl-egl` to the service (or a systemd
+  drop-in), restart the relay, `pkill -x chrome`, open a fresh
+  browser and re-check browserleaks. Change one thing per test;
+  never use `--enable-unsafe-swiftshader` or `--no-sandbox` to
+  force it — both lower security for a browser that signs in to
+  real accounts.
 - The Chrome profile (logins) lives in `chrome-profile/` next to
   `server.js`; it survives relay restarts.
 - A relay restart loses open sessions (in-memory) and stops Chrome
