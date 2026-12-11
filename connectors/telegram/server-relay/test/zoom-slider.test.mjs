@@ -107,9 +107,13 @@ after(async () => {
   if (fake) await fake.close();
 });
 
-// The slider sets the exact scale: 0 -> 1, 50 -> 3^0.5 (~1.73),
-// 100 -> 3 (the cap). The scale is set directly, not by a gesture.
-test("zoom slider 0/50/100 sets scale 1/1.73/3.0 exactly", async () => {
+// The slider sets the scale: 0 -> 1, 50 -> 3^0.5 (~1.73),
+// 100 -> 3 (the cap). Row 71: a real pinch cannot land a scale
+// exactly (dead zone + undershoot/overshoot), so the relay
+// converges to within its 2% tolerance and broadcasts the true
+// scale; scale 1.0 is exact (the clamp). Assert the band, not
+// exact equality.
+test("zoom slider 0/50/100 sets scale 1/1.73/3.0 within tolerance", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
@@ -118,18 +122,19 @@ test("zoom slider 0/50/100 sets scale 1/1.73/3.0 exactly", async () => {
   const send = (o) => ws.send(JSON.stringify(o));
   const mark = messages.length;
   send({ type: "zoom", value: 50 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - Math.sqrt(3)) < 0.001);
-  assert.ok(Math.abs(pageScaleOf(tabId) - 1.7320508) < 0.001,
+  await waitFor(() => messages.slice(mark).some((m) => m.type === "state"
+    && Math.abs(m.pageScale - Math.sqrt(3)) / Math.sqrt(3) <= 0.02), 10000);
+  assert.ok(Math.abs(pageScaleOf(tabId) - 1.7320508) / 1.7320508 <= 0.02,
     `scale after 50 is ${pageScaleOf(tabId)}, want ~1.732`);
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001);
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) / 3 <= 0.02, 10000);
   send({ type: "zoom", value: 0 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 1) < 0.001);
   // And the state message carries the scale back (the slider sync).
   const states = messages.slice(mark).filter((m) => m.type === "state");
   assert.ok(states.length > 0, "a state must follow the zoom");
-  assert.ok(states.some((m) => Math.abs(m.pageScale - 3) < 0.001),
-    "a state must carry pageScale 3 after zoom 100");
+  assert.ok(states.some((m) => Math.abs(m.pageScale - 3) / 3 <= 0.02),
+    "a state must carry pageScale ~3 after zoom 100");
   assert.ok(states.some((m) => Math.abs(m.pageScale - 1) < 0.001),
     "a state must carry pageScale 1 after zoom 0");
   ws.close();
@@ -145,7 +150,7 @@ test("zoom clamps out-of-range values and drops non-numbers", async () => {
   await waitFor(() => messages.find((m) => m.type === "state"));
   const send = (o) => ws.send(JSON.stringify(o));
   send({ type: "zoom", value: 250 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001);
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) / 3 <= 0.02, 10000);
   send({ type: "zoom", value: -40 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 1) < 0.001);
   const before = pageScaleOf(tabId);
@@ -197,7 +202,7 @@ test("a navigation resets pageScale to 1 in state", async () => {
   const send = (o) => ws.send(JSON.stringify(o));
   send({ type: "zoom", value: 100 });
   await waitFor(() => messages.some(
-    (m) => m.type === "state" && Math.abs(m.pageScale - 3) < 0.001));
+    (m) => m.type === "state" && Math.abs(m.pageScale - 3) / 3 <= 0.02), 10000);
   const mark = messages.length;
   fake.emitNavigation(tabId, "https://www.google.com");
   const state = await waitFor(() => messages.slice(mark).find(

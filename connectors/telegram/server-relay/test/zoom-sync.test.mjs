@@ -89,6 +89,25 @@ function pageScaleOf(tabId) {
   return t ? t.pageScale : null;
 }
 
+// Row 71: a zoom converges to within 2% of its target, not
+// exactly onto it (real Chrome pinch dead zone/overshoot), and
+// corrections keep moving the scale after it first enters the
+// band. Wait for rest (stable scale) inside the band.
+async function waitRestBand(tabId, target, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let prev = pageScaleOf(tabId);
+  let stableSince = Date.now();
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+    const cur = pageScaleOf(tabId);
+    if (cur !== prev) { prev = cur; stableSince = Date.now(); }
+    if (Date.now() - stableSince >= 500
+        && Math.abs(cur - target) / target <= 0.02) return cur;
+  }
+  throw new Error(`scale did not rest within 2% of ${target}; last ${pageScaleOf(tabId)}`);
+}
+
+
 // The slider value the client shows is the last broadcast pageScale
 // (the client mirrors the relay's state message when not dragging).
 function lastBroadcastScale(messages) {
@@ -155,7 +174,7 @@ async function newSession() {
 test("row 67: slider drag to a value then back to 0 lands the page at scale 1", async () => {
   const { tabId, ws, messages, send } = await newSession();
   send({ type: "zoom", value: 50 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - zoomScale(50)) < 0.01, 5000);
+  await waitRestBand(tabId, zoomScale(50));
   send({ type: "zoom", value: 0 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 1) < 0.001, 5000);
   assert.equal(pageScaleOf(tabId), 1, "dragging back to 0 must land at scale 1");
@@ -175,7 +194,7 @@ test("row 67: slider drag to a value then back to 0 lands the page at scale 1", 
 test("row 67: fresh navigation resets both the page scale and the slider to 0/1", async () => {
   const { tabId, ws, messages, send } = await newSession();
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  await waitRestBand(tabId, 3);
   const stateMark = messages.length;
   send({ type: "navigate", url: "https://www.google.com" });
   // Page.navigate resets the fake page to scale 1; the frameNavigated
@@ -199,7 +218,7 @@ test("row 67: back-navigation restores the slider to the page's actual restored 
   const { tabId, ws, messages, send } = await newSession();
   // Zoom the first page (Google, the session's start page) to 3.
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  await waitRestBand(tabId, 3);
   // Navigate to a second page (fresh, scale 1).
   let mark = messages.length;
   send({ type: "navigate", url: "https://www.google.com" });
@@ -210,14 +229,14 @@ test("row 67: back-navigation restores the slider to the page's actual restored 
   // Back: the first page comes back from bfcache still zoomed at 3.
   mark = messages.length;
   send({ type: "action", action: "back" });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 8000);
-  assert.equal(pageScaleOf(tabId), 3,
+  await waitRestBand(tabId, 3);
+  assert.ok(Math.abs(pageScaleOf(tabId) - 3) / 3 <= 0.02,
     "back-navigation must restore the page at its old scale 3 (bfcache)");
   await waitFor(() => {
     const b = lastBroadcastScale(messages.slice(mark));
-    return b !== null && Math.abs(b - 3) < 0.001;
+    return b !== null && Math.abs(b - 3) / 3 <= 0.02;
   }, 8000);
-  assert.ok(Math.abs(lastBroadcastScale(messages) - 3) < 0.001,
+  assert.ok(Math.abs(lastBroadcastScale(messages) - 3) / 3 <= 0.02,
     `the slider must show the restored scale 3, got broadcast ${lastBroadcastScale(messages)}`);
   ws.close();
 });
@@ -229,7 +248,7 @@ test("row 67: back-navigation restores the slider to the page's actual restored 
 test("row 67: a failed zoom leaves the slider showing the actual scale, not the unreached target", async () => {
   const { tabId, ws, messages, send } = await newSession();
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  await waitRestBand(tabId, 3);
   fake.hangNextPinchGesture(1);
   const mark = messages.length;
   send({ type: "zoom", value: 0 });
@@ -237,15 +256,15 @@ test("row 67: a failed zoom leaves the slider showing the actual scale, not the 
   // stays at 3; the failure broadcast must carry the actual 3.
   await waitFor(() => {
     const b = lastBroadcastScale(messages.slice(mark));
-    return b !== null && Math.abs(b - 3) < 0.001;
+    return b !== null && Math.abs(b - 3) / 3 <= 0.02;
   }, 8000);
-  assert.equal(pageScaleOf(tabId), 3, "a failed zoom-out must leave the page at 3");
-  assert.ok(Math.abs(lastBroadcastScale(messages) - 3) < 0.001,
+  assert.ok(Math.abs(pageScaleOf(tabId) - 3) / 3 <= 0.02, "a failed zoom-out must leave the page at 3");
+  assert.ok(Math.abs(lastBroadcastScale(messages) - 3) / 3 <= 0.02,
     `the slider must snap back to the actual scale 3, got broadcast ${lastBroadcastScale(messages)}`);
   // And a later zoom still applies.
   send({ type: "zoom", value: 50 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - zoomScale(50)) < 0.01, 5000);
-  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(50)) < 0.01,
+  await waitRestBand(tabId, zoomScale(50));
+  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(50)) / zoomScale(50) <= 0.02,
     `a later zoom must still land, got ${pageScaleOf(tabId)}`);
   ws.close();
 });
@@ -258,10 +277,10 @@ test("row 67: a failed zoom leaves the slider showing the actual scale, not the 
 test("row 67: the reconciler corrects stale tracking and broadcasts the true scale", async () => {
   const { tabId, ws, messages, send } = await newSession();
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  await waitRestBand(tabId, 3);
   await waitFor(() => {
     const b = lastBroadcastScale(messages);
-    return b !== null && Math.abs(b - 3) < 0.001;
+    return b !== null && Math.abs(b - 3) / 3 <= 0.02;
   }, 5000);
   // The page's scale changes without the relay knowing (external
   // reset): the relay's tracking is now stale at 3.
@@ -277,8 +296,8 @@ test("row 67: the reconciler corrects stale tracking and broadcasts the true sca
     `the reconciler must broadcast the true scale 1, got ${lastBroadcastScale(messages)}`);
   // A later zoom still applies from the corrected scale.
   send({ type: "zoom", value: 50 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - zoomScale(50)) < 0.01, 5000);
-  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(50)) < 0.01,
+  await waitRestBand(tabId, zoomScale(50));
+  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(50)) / zoomScale(50) <= 0.02,
     `a later zoom must land from the corrected scale, got ${pageScaleOf(tabId)}`);
   ws.close();
 });

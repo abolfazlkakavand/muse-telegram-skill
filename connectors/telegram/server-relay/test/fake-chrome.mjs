@@ -32,13 +32,42 @@ export async function startFakeChrome(opts = {}) {
   const taps = [];
   const TAP_SLOP_PX = 8;
   // Row 70: model a Chrome whose pinch undershoots — each move
-  // applies only this fraction of the distance ratio (1 = exact,
-  // as the fake used to model). Real Chrome undershoots badly on
-  // a short pinch (live: a 0.85 ratio moved the scale by only
-  // ~0.97), so the relay's converge loop + dead-zone push must
-  // iterate to land the target; a test with undershoot < 1 proves
-  // the loop converges instead of stalling.
+  // applies only this fraction of the distance ratio (1 = exact).
+  // DEPRECATED by row 71: the linear 0.8 model was far more
+  // optimistic than real Chrome (it has no real dead zone), which
+  // is why the row-70 fix passed its tests and stalled live.
+  // Kept only so older tests keep their meaning; new zoom tests
+  // use pinchModel: "real" below.
   const pinchUndershoot = Number(opts.pinchUndershoot ?? 1);
+  // Row 71: pinchModel "real" — the response curve measured live
+  // on real Chrome 158 (2026-12-11, the owner's relay, Google).
+  // A pinch lands only a fraction k of its finger-distance ratio,
+  // and k depends on the finger TRAVEL (frame px) and the move
+  // count, with a hard dead zone at small travel:
+  // - ratio 0.87 from scale 1.13, start distance 200: factor
+  //   1.000 (nothing) at 1, 4 and 8 moves; at start distance 400:
+  //   0.932 (4 moves), 0.913 (8 moves).
+  // - ratio 1.15 from scale 1.0: 1.000 (d0=200), 1.070 (d0=400),
+  //   1.120 (d0=600), 4 moves.
+  // - ratio 1.30 from scale 1.0, d0=200: 1.130 (1 move), 1.160
+  //   (8), 1.239 (20); d0=400, 4 moves: 1.282.
+  // - ratio 1.93 from scale 1.0, d0=200: 1.678 (1), 2.029 (4),
+  //   2.261 (8) — large ratios land at/past the request.
+  // - ratio 0.80 from scale ~3.4, d0=200, 4 moves: factor 0.816;
+  //   from scale 1.13: 0.917 (the dead zone is worse near 1,
+  //   which frame-px travel captures: same CDP distance is less
+  //   travel at low scale).
+  // k(travel, moves) below is a rough fit to those points — good
+  // enough that the row-70 single-move converge stalls in the
+  // fake exactly as it did live (~scale 1.13 at slider 0), and
+  // the row-71 multi-move + compensation + converge lands.
+  const pinchModel = opts.pinchModel || "exact";
+  function pinchResponseK(frameTravel, moves) {
+    const base = frameTravel <= 25 ? 0
+      : Math.min(1.1, (frameTravel - 25) / 85);
+    const moveFactor = Math.min(1.35, 0.75 + (moves - 1) * 0.07);
+    return base * moveFactor;
+  }
   // Touch-protocol violations: a touchEnd/touchCancel that carries
   // points, or a touchStart/touchMove that carries none. Real Chrome
   // rejects these (the CDP contract is touchPoints: [] for an end
@@ -502,25 +531,70 @@ export async function startFakeChrome(opts = {}) {
             startScale: target.pageScale,
             startDist: Math.hypot(
               tp[0].x - tp[1].x, tp[0].y - tp[1].y),
+            // Row 71 ("real" model): move count (response grows
+            // with moves) and the pinch-start anchor (visual
+            // offset + midpoint), so a fixed CDP midpoint keeps
+            // the anchored page point at the same frame position
+            // across moves — as real Chrome does (live screenshots:
+            // multi-move fixed-midpoint zoom-in kept the centre
+            // content centred). The per-move accumulation formula
+            // below (exact model) drifts that anchor across moves,
+            // which real Chrome does not.
+            moves: 0,
+            startVisX: target.visX || 0,
+            startVisY: target.visY || 0,
+            startMidX: (tp[0].x + tp[1].x) / 2,
+            startMidY: (tp[0].y + tp[1].y) / 2,
           };
         } else if (type === "touchMove" && tp.length === 2 && target.pinch
             && target.pinch.startDist > 0) {
           const d = Math.hypot(tp[0].x - tp[1].x, tp[0].y - tp[1].y);
           const r = d / target.pinch.startDist;
           const old = target.pageScale;
+          target.pinch.moves += 1;
           // Row 69: snap a scale within float noise of 1 to exactly
           // 1 (see the synthetic gesture above) — otherwise the
           // exact-1 visual-offset reset below never fires and the
           // view is left panned at scale 1.
-          const rawNext = Math.max(1,
-            target.pinch.startScale * pinchScaleFor(r));
+          let rawNext;
+          if (pinchModel === "real") {
+            // Row 71: landed factor = 1 + (ratio - 1) * k, with k
+            // from the live-measured response (dead zone at small
+            // finger travel, accumulation across moves).
+            const frameTravel = Math.abs(d - target.pinch.startDist)
+              * target.pinch.startScale;
+            const k = pinchResponseK(frameTravel, target.pinch.moves);
+            rawNext = Math.max(1,
+              target.pinch.startScale * (1 + (r - 1) * k));
+          } else {
+            rawNext = Math.max(1,
+              target.pinch.startScale * pinchScaleFor(r));
+          }
           const next = Math.abs(rawNext - 1) < 1e-9 ? 1 : rawNext;
           const midX = (tp[0].x + tp[1].x) / 2;
           const midY = (tp[0].y + tp[1].y) / 2;
           const fx = midX * old;
           const fy = midY * old;
+          const pinchRec = target.pinch;
           const applyTouchPinch = () => {
-            if (next !== old) {
+            if (pinchModel === "real"
+                || (Math.abs(midX - pinchRec.startMidX) < 0.001
+                  && Math.abs(midY - pinchRec.startMidY) < 0.001)) {
+              // Anchor the page point that was under the midpoint
+              // at pinch start at the same frame position
+              // (startMid * startScale): vis = startVis + startMid
+              // - mid * startScale / next. For a fixed midpoint
+              // this keeps the centre content centred across all
+              // moves, matching real Chrome (live screenshots,
+              // row 71); the per-move accumulation below drifts
+              // that anchor across moves, so it is kept only for
+              // a moving midpoint (live finger pinch, where the
+              // anchor follows the fingers).
+              target.visX = pinchRec.startVisX + pinchRec.startMidX
+                - midX * pinchRec.startScale / next;
+              target.visY = pinchRec.startVisY + pinchRec.startMidY
+                - midY * pinchRec.startScale / next;
+            } else if (next !== old) {
               target.visX = (target.visX || 0) + fx * (1 / old - 1 / next);
               target.visY = (target.visY || 0) + fy * (1 / old - 1 / next);
             }

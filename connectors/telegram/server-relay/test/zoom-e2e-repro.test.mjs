@@ -71,6 +71,24 @@ function pageScaleOf(tabId) {
   return t ? t.pageScale : null;
 }
 
+// Row 71: a zoom/correction converges to within 2% of its target,
+// not exactly onto it (real Chrome pinch dead zone/overshoot).
+// Wait for rest (stable scale) inside the band.
+async function waitRestBand(tabId, target, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let prev = fake.targets.get(tabId).pageScale;
+  let stableSince = Date.now();
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+    const cur = fake.targets.get(tabId).pageScale;
+    if (cur !== prev) { prev = cur; stableSince = Date.now(); }
+    if (Date.now() - stableSince >= 500
+        && Math.abs(cur - target) / target <= 0.02) return cur;
+  }
+  throw new Error(`scale did not rest within 2% of ${target}; last ${fake.targets.get(tabId).pageScale}`);
+}
+
+
 const zoomScale = (v) => Math.pow(3, v / 100);
 
 // --- minimal DOM stub (from app-zoom.test.mjs) ---
@@ -263,20 +281,23 @@ test("e2e row 67 follow-up: slider 97 then 5 lands the page at ~1.05 and the sli
   const { tabId, client } = await newClientSession();
   const { elements, received } = client;
   dragSlider(elements, 0, 97);
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - zoomScale(97)) < 0.01, 5000);
-  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(97)) < 0.01,
-    `after drag to 97 the page must be at ${zoomScale(97)}, got ${pageScaleOf(tabId)}`);
+  await waitRestBand(tabId, zoomScale(97));
+  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(97)) / zoomScale(97) <= 0.02,
+    `after drag to 97 the page must be at ~${zoomScale(97)}, got ${pageScaleOf(tabId)}`);
   dragSlider(elements, 97, 5);
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - zoomScale(5)) < 0.02, 8000);
-  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(5)) < 0.02,
+  await waitRestBand(tabId, zoomScale(5));
+  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(5)) / zoomScale(5) <= 0.02,
     `after drag back to 5 the page must be at ~${zoomScale(5)}, got ${pageScaleOf(tabId)}`);
   // Let the reconciler + broadcasts settle, then the client's slider
   // must agree with the page (not stay on a value the page never
   // reached, and not snap back to the old zoom).
   await new Promise((r) => setTimeout(r, 1200));
-  assert.equal(clientSliderValue(elements), 5,
-    `the client slider must show 5, got ${clientSliderValue(elements)} (broadcast ${lastBroadcastScale(received)})`);
-  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(5)) < 0.02,
+  // Row 71: rest is within 2% of the target scale, so the slider
+  // shows the value for the true scale (5 give or take the band),
+  // not stuck at 97.
+  assert.ok(Math.abs(clientSliderValue(elements) - 5) <= 2,
+    `the client slider must show ~5, got ${clientSliderValue(elements)} (broadcast ${lastBroadcastScale(received)})`);
+  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(5)) / zoomScale(5) <= 0.02,
     `the page must still be at ~${zoomScale(5)}, got ${pageScaleOf(tabId)}`);
 });
 
@@ -286,7 +307,7 @@ test("e2e row 67 follow-up: fresh navigation and back-navigation leave the slide
   const { tabId, client, created } = await newClientSession();
   const { elements, received } = client;
   dragSlider(elements, 0, 69);
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - zoomScale(69)) < 0.01, 5000);
+  await waitRestBand(tabId, zoomScale(69));
   // Fresh navigation (address bar): the page resets to 1 and the
   // slider must reset to 0. The HTTP navigate needs Muse control.
   await fetch(`${BASE}/sessions/${created.session_id}/control`, {
