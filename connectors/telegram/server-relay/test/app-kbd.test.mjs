@@ -1,12 +1,15 @@
-// Client-side keyboard tests for public/app.js (row 75): the
-// hidden input mirrors the PAGE field — seeded with its real
-// value + selection on show-keyboard — and every change goes as
-// one explicit edit (replace [start, end) with text), so
-// mid-text insertion, autocorrect and paste-over-selection hit
-// exactly the right range. Composition streams provisional
-// updates at once and commits once. Backspace is sent by keydown
-// only at the mirror's edge; inside the mirror the input edit
-// carries the deletion.
+// Client-side keyboard tests for public/app.js (rows 75+77):
+// the hidden input mirrors the PAGE field — seeded with its
+// real value + selection on show-keyboard — and every change
+// goes as one explicit edit (replace [start, end) with text),
+// so mid-text insertion, autocorrect and paste-over-selection
+// hit exactly the right range. Composition diffs like plain
+// typing (row 77: no page IME composition, no yellow
+// highlight, a suggestion pick applies exactly once in either
+// Gboard event order). Backspace is sent by keydown only at
+// the mirror's edge; inside the mirror the input edit carries
+// the deletion. Seeds never rewrite an unchanged mirror, and
+// edits typed between a tap and its re-seed are held.
 // app.js runs in a browser, so this file loads it in a vm context
 // with a minimal DOM stub.
 import { test } from "node:test";
@@ -22,7 +25,7 @@ const APP_JS = fs.readFileSync(
 const INDEX_HTML = fs.readFileSync(
   path.join(__dirname, "..", "public", "index.html"), "utf8");
 
-function makeElement(id) {
+function makeElement(id, doc) {
   const listeners = new Map();
   return {
     id,
@@ -46,8 +49,11 @@ function makeElement(id) {
       this.selectionStart = start;
       this.selectionEnd = end;
     },
-    focus() {},
-    blur() { this.dispatch("blur", {}); },
+    focus() { if (doc) doc.activeElement = this; },
+    blur() {
+      if (doc && doc.activeElement === this) doc.activeElement = null;
+      this.dispatch("blur", {});
+    },
     select() {},
     setPointerCapture() {},
     naturalWidth: 0,
@@ -62,7 +68,7 @@ function loadApp() {
   const elements = {};
   const documentStub = {
     getElementById(id) {
-      if (!elements[id]) elements[id] = makeElement(id);
+      if (!elements[id]) elements[id] = makeElement(id, documentStub);
       return elements[id];
     },
     addEventListener() {},
@@ -122,11 +128,10 @@ function type(kbd, value, selStart, selEnd) {
   kbd.dispatch("input", { isComposing: false });
 }
 
-// Fake IME (Gboard): composition streams provisional updates to
-// the page as the word is built (no waiting for commit — that
-// was the typing delay), then commits exactly once. The input
-// event after compositionend sends nothing.
-test("fake IME: composition streams updates, commits once", () => {
+// Fake IME (Gboard): provisional text diffs into the page at
+// once as plain edits (no composition messages, no page IME
+// highlight), and the final text lands exactly once.
+test("fake IME: composition diffs at once, lands once", () => {
   const { elements, ws } = loadApp();
   const kbd = elements.kbd;
   seed(ws, { value: "", valueLength: 0,
@@ -138,19 +143,134 @@ test("fake IME: composition streams updates, commits once", () => {
   kbd.value = "d96@gmail.com";
   kbd.selectionStart = kbd.selectionEnd = 13;
   kbd.dispatch("input", { isComposing: true });
-  const updates = sent(ws).filter((m) => m.type === "composition"
-    && m.phase === "update");
-  assert.deepEqual(updates.map((m) => m.text),
-    ["d96@gm", "d96@gmail.com"],
-    "provisional text must stream immediately");
+  assert.deepEqual(
+    sent(ws).filter((m) => m.type === "edit")
+      .map((m) => [m.start, m.end, m.text]),
+    [[0, 0, "d96@gm"], [6, 6, "ail.com"]],
+    "provisional text must appear immediately as edits");
   kbd.dispatch("compositionend", { data: "d96@gmail.com" });
   kbd.dispatch("input", { isComposing: false });
-  const commits = sent(ws).filter((m) => m.type === "composition"
-    && m.phase === "commit");
-  assert.equal(commits.length, 1);
-  assert.equal(commits[0].text, "d96@gmail.com");
+  assert.equal(sent(ws).filter((m) => m.type === "edit").length, 2,
+    "no duplicate edit after compositionend");
+  assert.equal(
+    sent(ws).filter((m) => m.type === "composition").length, 0,
+    "the page never holds a composition (no yellow highlight)");
+});
+
+// Row 77 regression: a Gboard suggestion pick. Both event
+// orders must replace the typed prefix exactly once — row 75
+// committed on compositionend and then diffed the following
+// input against the stale mirror, duplicating live
+// ("sala" -> "salam m", "سسلام").
+test("suggestion pick replaces prefix once, both orders", () => {
+  for (const endFirst of [false, true]) {
+    const { elements, ws } = loadApp();
+    const kbd = elements.kbd;
+    seed(ws, { value: "", valueLength: 0,
+      selectionStart: 0, selectionEnd: 0 });
+    kbd.dispatch("compositionstart", {});
+    kbd.value = "sala";
+    kbd.selectionStart = kbd.selectionEnd = 4;
+    kbd.dispatch("input", { isComposing: true });
+    if (endFirst) {
+      kbd.dispatch("compositionend", { data: "سلام " });
+      kbd.value = "سلام ";
+      kbd.selectionStart = kbd.selectionEnd = 5;
+      kbd.dispatch("input",
+        { isComposing: false, inputType: "insertCompositionText" });
+    } else {
+      kbd.value = "سلام ";
+      kbd.selectionStart = kbd.selectionEnd = 5;
+      kbd.dispatch("input", { isComposing: true });
+      kbd.dispatch("compositionend", { data: "سلام " });
+      kbd.dispatch("input",
+        { isComposing: false, inputType: "insertCompositionText" });
+    }
+    assert.deepEqual(
+      sent(ws).filter((m) => m.type === "edit")
+        .map((m) => [m.start, m.end, m.text]),
+      [[0, 0, "sala"], [0, 4, "سلام "]],
+      `endFirst=${endFirst}: suggestion replaces prefix once`);
+  }
+});
+
+// insertReplacementText with a target range: trust the range
+// the browser reports, not the ambiguous character diff.
+test("replacement text uses the target range", () => {
+  const { elements, ws } = loadApp();
+  const kbd = elements.kbd;
+  seed(ws, { value: "aa teh bb", valueLength: 9,
+    selectionStart: 6, selectionEnd: 6 });
+  kbd.dispatch("beforeinput", {
+    inputType: "insertReplacementText", data: "the",
+    getTargetRanges: () => [{ startOffset: 3, endOffset: 6 }],
+  });
+  kbd.value = "aa the bb";
+  kbd.selectionStart = kbd.selectionEnd = 6;
+  kbd.dispatch("input", { inputType: "insertReplacementText" });
+  const edits = sent(ws).filter((m) => m.type === "edit");
+  assert.deepEqual([edits[0].start, edits[0].end, edits[0].text],
+    [3, 6, "the"]);
+});
+
+// Row 77 seed discipline: the relay seeds twice per tap; an
+// unchanged seed must not rewrite the mirror (that reset
+// Gboard's suggestion state), and a mid-text tap moves only
+// the mirror cursor. Typing/backspace then edit mid-text.
+test("seed no-op, selection-only move, mid-text edit", () => {
+  const { elements, ws } = loadApp();
+  const kbd = elements.kbd;
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 4, selectionEnd: 4 });
+  let writes = 0;
+  let value = kbd.value;
+  Object.defineProperty(kbd, "value", {
+    get: () => value,
+    set: (v) => { writes++; value = v; },
+  });
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 4, selectionEnd: 4 });
+  assert.equal(writes, 0, "unchanged seed must not rewrite mirror");
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 2, selectionEnd: 2 });
+  assert.equal(writes, 0, "cursor-only seed must not rewrite mirror");
+  assert.equal(kbd.selectionStart, 2);
+  // Type mid-text, then backspace mid-text.
+  kbd.value = "abXcd";
+  kbd.selectionStart = kbd.selectionEnd = 3;
+  kbd.dispatch("input", { isComposing: false });
+  kbd.value = "abcd";
+  kbd.selectionStart = kbd.selectionEnd = 2;
+  kbd.dispatch("input", { isComposing: false });
+  assert.deepEqual(
+    sent(ws).filter((m) => m.type === "edit")
+      .map((m) => [m.start, m.end, m.text]),
+    [[2, 2, "X"], [2, 3, ""]]);
+});
+
+// Row 77: edits typed between a tap and its re-seed are held
+// until the seed lands, so they edit at the tap's cursor —
+// not the pre-tap line start/end.
+test("edits held between tap and re-seed", () => {
+  const { elements, ws } = loadApp();
+  const kbd = elements.kbd;
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 4, selectionEnd: 4 });
+  elements.view.dispatch("pointerdown", {
+    pointerType: "touch", pointerId: 1,
+    clientX: 100, clientY: 100, preventDefault() {},
+  });
+  // Typed before the re-seed arrives: mirror still at old
+  // cursor in this stub; the edit must not go out yet.
+  kbd.value = "abcdX";
+  kbd.selectionStart = kbd.selectionEnd = 5;
+  kbd.dispatch("input", { isComposing: false });
   assert.equal(sent(ws).filter((m) => m.type === "edit").length, 0,
-    "no duplicate edit after commit");
+    "edit held until re-seed");
+  seed(ws, { value: "abcd", valueLength: 4,
+    selectionStart: 2, selectionEnd: 2 });
+  const edits = sent(ws).filter((m) => m.type === "edit");
+  assert.equal(edits.length, 1, "held edit released after seed");
 });
 
 // Plain typing sends one edit per keystroke at the real cursor;
