@@ -266,3 +266,27 @@ test("an incoming state does not fight an ongoing slider drag", () => {
   stateMessage(ws, 1.73); // after the drag, sync resumes
   assert.equal(value.textContent, "50");
 });
+
+// Row 67 follow-up: if the slider's pointer capture is lost
+// without a pointerup/pointercancel (the browser takes the gesture,
+// an interruption, the finger lifts outside the slider),
+// zoomDragging must reset — otherwise the state handler ignores
+// every broadcast forever and the slider never shows the page's
+// true scale (a persistent desync even when the relay is correct).
+test("lostpointercapture on the slider resumes state sync", () => {
+  const { elements, ws } = loadApp();
+  const slider = elements["zoom-slider"];
+  const value = elements["zoom-value"];
+  slider.dispatch("pointerdown", sliderEvent(253)); // drag to 50
+  assert.equal(value.textContent, "50");
+  stateMessage(ws, 1); // ignored mid-drag
+  assert.equal(value.textContent, "50");
+  // Capture lost, no pointerup ever arrives.
+  slider.dispatch("lostpointercapture", { pointerId: 1 });
+  // Sync must resume: the next state moves the slider.
+  stateMessage(ws, 1);
+  assert.equal(value.textContent, "0",
+    "after lostpointercapture the slider must follow broadcasts again");
+  stateMessage(ws, 3);
+  assert.equal(value.textContent, "100");
+});
