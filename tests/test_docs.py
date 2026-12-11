@@ -45,7 +45,8 @@ class TestDocs(unittest.TestCase):
         block = text.split("## Files", 1)[1].split("\n## ", 1)[0]
         files = re.findall(r"^- (\S+)$", block, re.M)
         self.assertEqual(sorted(files),
-                         ["SKILL.md", "bin/telegram.py", "hooks/watchman-watchdog.sh"])
+                         ["SKILL.md", "bin/telegram.py", "data/countries.json",
+                          "hooks/watchman-watchdog.sh"])
         for name in files:
             self.assertTrue(os.path.isfile(os.path.join(SKILL_DIR, name)), name)
 
