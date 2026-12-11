@@ -57,6 +57,10 @@ text is clearer), `SCREENCAST_MAX_FPS` /
 reading, defaults 15 / 9, `0` = uncapped; ack pacing enforces
 them so a repainting page cannot make Chrome encode at display
 rate on a small server),
+`SCREENCAST_MOTION_WIDTH` / `SCREENCAST_MOTION_HEIGHT` /
+`SCREENCAST_ADAPTIVE` (frame size while scrolling/dragging,
+defaults 896x630; full clarity returns when the page settles,
+`SCREENCAST_ADAPTIVE=0` disables stepping),
 `WS_HEARTBEAT_MS` (default 30000), `NOTTE_KEEPALIVE_MS` (default
 60000, remote sessions only — see below), `ALLOW_LOCAL_CDP_URL`
 (test-only: `"1"` lets a remote session use a loopback `ws://` CDP

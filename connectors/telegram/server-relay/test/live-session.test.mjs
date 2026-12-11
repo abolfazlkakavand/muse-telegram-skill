@@ -364,7 +364,8 @@ test("a tap elsewhere tells the phone to hide the keyboard", async () => {
 
 // Row 75: show-keyboard carries the field's value + selection
 // (password value withheld), edits replace exact ranges, and
-// composition streams provisional text then commits once. The
+// legacy composition messages land as plain edits (row 77:
+// no page IME composition). The
 // fake field is read back after each step — the live garbling
 // (mid-text edit -> "Xcd", paste wiping the field) must not
 // recur.
@@ -419,6 +420,35 @@ test("row 75: seeded mirror edits and composition land exactly", async () => {
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(fake.getFieldState().value, "abسلام",
     "commit must not duplicate the composition");
+  // Row 77: legacy composition messages land as plain edits —
+  // the page never holds an IME composition (its yellow
+  // highlight was the owner's mid-text yellow text).
+  assert.equal(fake.calls.filter(
+    (c) => c.method === "Input.imeSetComposition").length, 0,
+    "relay must never set a page composition");
+  // Row 77 burst: suggestion sequence as diff edits, sent
+  // back-to-back, applies in order exactly once.
+  fake.setFieldState({ value: "", selectionStart: 0,
+    selectionEnd: 0 });
+  ws.send(JSON.stringify({ type: "edit", start: 0, end: 0,
+    text: "sala", expectedLength: 0, deleteBefore: 0,
+    deleteAfter: 0 }));
+  ws.send(JSON.stringify({ type: "edit", start: 0, end: 4,
+    text: "سلام ", expectedLength: 4, deleteBefore: 4,
+    deleteAfter: 0 }));
+  await waitFor(() => fake.getFieldState().value === "سلام ");
+  // Row 77: an edit with no field focused is dropped, never
+  // inserted wherever Chrome has focus.
+  fake.setFieldState(null);
+  const insertsBefore = fake.calls.filter(
+    (c) => c.method === "Input.insertText").length;
+  ws.send(JSON.stringify({ type: "edit", start: 0, end: 0,
+    text: "zzz", expectedLength: 0, deleteBefore: 0,
+    deleteAfter: 0 }));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fake.calls.filter(
+    (c) => c.method === "Input.insertText").length, insertsBefore,
+    "edit with no field must be dropped");
   // Password: value never leaves the page.
   fake.setFieldState({ value: "secret", password: true,
     inputType: "password", selectionStart: 6, selectionEnd: 6 });
@@ -923,6 +953,25 @@ test("row 75: screencast is 1024x720 q65, ack-paced (maxFramesInFlight 1)", asyn
   assert.equal(start.params.maxWidth, 1024);
   assert.equal(start.params.maxHeight, 720);
   assert.equal(start.params.maxFramesInFlight, 1);
+  // Row 77 adaptive: scrolling steps frames down to 896x630
+  // (encode pressure), settling steps back to full clarity.
+  const startsBefore = fake.calls.filter((c) =>
+    c.method === "Page.startScreencast" && c.target === tabId).length;
+  ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
+    points: [{ id: 1, x: 640, y: 600 }] }));
+  ws.send(JSON.stringify({ type: "touch", kind: "touchMove",
+    points: [{ id: 1, x: 640, y: 500 }] }));
+  const motion = await waitFor(() => fake.calls.filter((c) =>
+    c.method === "Page.startScreencast" && c.target === tabId)
+    .slice(startsBefore)
+    .find((c) => c.params.maxWidth === 896));
+  assert.equal(motion.params.maxHeight, 630);
+  ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
+    points: [] }));
+  await waitFor(() => fake.calls.filter((c) =>
+    c.method === "Page.startScreencast" && c.target === tabId)
+    .slice(startsBefore)
+    .some((c) => c.params.maxWidth === 1024), 4000);
   ws.close();
 });
 

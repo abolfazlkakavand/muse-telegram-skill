@@ -108,11 +108,16 @@
 //                    time out and retry (row 25).
 //   SCREENCAST_QUALITY / SCREENCAST_MAX_WIDTH / SCREENCAST_MAX_HEIGHT
 //                    live-frame JPEG quality and size (defaults
-//                    65, 896x630 — row 74: sharper text than the old
-//                    720x506 q60 without going to full 1280x900).
+//                    65, 1024x720 — row 75 unzoomed clarity).
+//   SCREENCAST_MOTION_WIDTH / SCREENCAST_MOTION_HEIGHT
+//                    frame size while scrolling/dragging
+//                    (defaults 896x630, row 77 adaptive: full
+//                    clarity settled, lighter frames in motion
+//                    so a 2-vCPU server stays smooth).
+//                    SCREENCAST_ADAPTIVE=0 disables stepping.
 //   SCREENCAST_MAX_FPS / SCREENCAST_IDLE_FPS
 //                    frame-generation caps while interacting /
-//                    while only reading (defaults 20 / 12; 0 =
+//                    while only reading (defaults 15 / 9; 0 =
 //                    uncapped). Ack pacing enforces them so a
 //                    repainting page cannot make Chrome encode at
 //                    display rate on a small server.
@@ -221,6 +226,22 @@ const SCREENCAST_MAX_WIDTH = envIntClamped("SCREENCAST_MAX_WIDTH", 1024, 320, 12
 const SCREENCAST_MAX_HEIGHT = envIntClamped("SCREENCAST_MAX_HEIGHT", 720, 180, 900);
 const SCREENCAST_MAX_FPS = envIntClamped("SCREENCAST_MAX_FPS", 15, 0, 60);
 const SCREENCAST_IDLE_FPS = envIntClamped("SCREENCAST_IDLE_FPS", 9, 0, 60);
+// Row 77 adaptive resolution: live 2026-12-11 scroll on the
+// owner's 2-vCPU server delivered only 11.9fps at 1024x720
+// (105KB frames, p95 gap 332ms) — encode saturates and the
+// stream feels heavy/steppy, while settled clarity at
+// 1024x720 is what the owner asked to keep. So: full size
+// settled/reading/typing, 896x630 (-24% pixels) only while
+// the page is actually moving, back to full 800ms after it
+// settles. Text is unreadable mid-scroll anyway; the settled
+// frame is sharp.
+const SCREENCAST_MOTION_WIDTH =
+  envIntClamped("SCREENCAST_MOTION_WIDTH", 896, 320, 1280);
+const SCREENCAST_MOTION_HEIGHT =
+  envIntClamped("SCREENCAST_MOTION_HEIGHT", 630, 180, 900);
+const SCREENCAST_ADAPTIVE = process.env.SCREENCAST_ADAPTIVE !== "0";
+const SCREENCAST_MOTION_SETTLE_MS =
+  envIntClamped("SCREENCAST_MOTION_SETTLE_MS", 800, 200, 5000);
 // A viewer that connects while the screencast is on but receives no
 // frame within this long is looking at a stuck stream (Chrome stopped
 // painting or the CDP session died): the screencast is restarted once.
@@ -2169,9 +2190,12 @@ async function startScreencast(tab) {
   // drains cleanly; it starts at 1. maxFramesInFlight 1 makes the
   // ack the pacing signal (Chrome's default of 3 would let it
   // run ahead of the pacer).
+  const motion = SCREENCAST_ADAPTIVE && tab.castMotion;
   await tab.cdp.send("Page.startScreencast", {
     format: "jpeg", quality: SCREENCAST_QUALITY,
-    maxWidth: SCREENCAST_MAX_WIDTH, maxHeight: SCREENCAST_MAX_HEIGHT,
+    maxWidth: motion ? SCREENCAST_MOTION_WIDTH : SCREENCAST_MAX_WIDTH,
+    maxHeight: motion ? SCREENCAST_MOTION_HEIGHT
+      : SCREENCAST_MAX_HEIGHT,
     everyNthFrame: tab.frameSkip || 1, maxFramesInFlight: 1,
   });
   tab.screencastOn = true;
@@ -2233,6 +2257,44 @@ async function noteViewerInput(session, opts = {}) {
   session.lastInputAt = Date.now();
   if (opts.flushAck) flushFrameAck(session);
   await resumeScreencast(session);
+  if (opts.motion && SCREENCAST_ADAPTIVE) {
+    const tab = activeTab(session);
+    if (tab) {
+      void setCastMotion(session, tab, true);
+      if (session.castSettleTimer) {
+        clearTimeout(session.castSettleTimer);
+      }
+      session.castSettleTimer = setTimeout(() => {
+        session.castSettleTimer = null;
+        const t = activeTab(session);
+        if (t && !session.closed) {
+          void setCastMotion(session, t, false).then(() => {
+            // The settled page may be static: one sharp frame.
+            if (!session.closed) sendFirstFrame(t, session.viewers);
+          });
+        }
+      }, SCREENCAST_MOTION_SETTLE_MS);
+      if (typeof session.castSettleTimer.unref === "function") {
+        session.castSettleTimer.unref();
+      }
+    }
+  }
+}
+
+// Row 77: step the screencast resolution down in motion, back
+// up when settled (see the constants). Restarting the stream
+// is the only way to change maxWidth; transitions are
+// hysteresis-guarded by the settle timer, so a scroll burst
+// costs one restart in and one out, not one per move.
+async function setCastMotion(session, tab, on) {
+  if (!tab || !tab.screencastOn || tab.screencastPaused) return;
+  if (session.viewers.size === 0) return;
+  if (!!tab.castMotion === on) return;
+  tab.castMotion = on;
+  try {
+    await stopScreencast(tab);
+    await startScreencast(tab);
+  } catch { /* a failed restart retries on the next input */ }
 }
 
 // Row 75: keyboard/tap input should not wait for the pacing
@@ -2241,13 +2303,15 @@ async function noteViewerInput(session, opts = {}) {
 // waited up to a full interval before Chrome even captured its
 // result — part of the typing delay the owner reported. On such
 // input, ack a pending frame at once (never more often than
-// every 33ms) and let the pacer re-arm from there. Touch-move
+// every 50ms — row 77: 33ms let fast typing force ~30 frame
+// generations/sec at full size) and let the pacer re-arm from
+// there. Touch-move
 // streams do NOT flush: they are already paced, and flushing
 // them would unpace scroll generation and raise encode load.
 function flushFrameAck(session) {
   const tab = activeTab(session);
   if (!tab || !tab.frameAckTimer) return;
-  if (Date.now() - (tab.lastFrameAckAt || 0) < 33) return;
+  if (Date.now() - (tab.lastFrameAckAt || 0) < 50) return;
   clearTimeout(tab.frameAckTimer);
   tab.frameAckTimer = null;
   const id = tab.pendingFrameAckId;
@@ -3304,14 +3368,36 @@ async function maybeShowKeyboard(session, opts = {}) {
   if (session.viewers.size === 0) return;
   const tab = activeTab(session);
   if (!tab) return;
-  const state = await readKeyboardField(tab);
-  if (!state && opts.immediate) return;
-  const msg = state
-    ? JSON.stringify({ type: "show-keyboard", ...state })
-    : JSON.stringify({ type: "hide-keyboard" });
-  for (const viewer of session.viewers) {
-    if (viewer.readyState === WebSocket.OPEN) viewer.send(msg);
-  }
+  // Row 77: the immediate and settled checks race each other
+  // and any edit still applying — a stale read seeding last
+  // put the mirror cursor at the pre-tap position (the owner's
+  // cursor jumping to the line start/end). Reads run on the
+  // keyboard chain (after pending edits) and only the latest
+  // check may send.
+  const seq = (session.kbdSyncSeq = (session.kbdSyncSeq || 0) + 1);
+  await enqueueKeyboard(session, async () => {
+    const state = await readKeyboardField(tab);
+    if (seq !== session.kbdSyncSeq) return;
+    if (!state && opts.immediate) return;
+    const msg = state
+      ? JSON.stringify({ type: "show-keyboard", ...state })
+      : JSON.stringify({ type: "hide-keyboard" });
+    for (const viewer of session.viewers) {
+      if (viewer.readyState === WebSocket.OPEN) viewer.send(msg);
+    }
+  });
+}
+
+// Row 77: keyboard messages apply one at a time, in arrival
+// order. The ws handler is not serialised, so an edit, a
+// composition commit and a tap's re-seed read could interleave
+// — the read saw the field before the edit landed and seeded
+// the mirror stale, and the next diff re-sent typed text
+// (duplication) or edited at the wrong cursor.
+function enqueueKeyboard(session, fn) {
+  const run = (session.kbdChain || Promise.resolve()).then(fn, fn);
+  session.kbdChain = run.catch(() => {});
+  return run;
 }
 
 function clampEditInt(v, max) {
@@ -3347,9 +3433,9 @@ async function applyKeyboardEdit(session, tab, msg) {
   if (text.length > 10000) return;
   const state = await readKeyboardField(tab);
   if (!state || state.field === "SELECT") {
-    // No writable field (focus moved on): a plain insert is the
-    // old behaviour and lands wherever Chrome has focus.
-    if (text) await tab.cdp.send("Input.insertText", { text });
+    // No writable field (focus moved on): drop the edit. The
+    // old plain-insert fallback landed the text wherever
+    // Chrome happened to have focus (row 77).
     return;
   }
   const valueLength = Number.isInteger(state.valueLength)
@@ -3436,14 +3522,14 @@ async function applyKeyboardEdit(session, tab, msg) {
   }
 }
 
-// Row 75: stream the phone keyboard's composition into the page
-// (CDP Input.imeSetComposition) instead of withholding it until
-// compositionend — Gboard/Persian words used to appear only when
-// committed, which read as typing delay while Backspace (no
-// composition) felt instant. Updates replace the provisional
-// range; commit inserts the final text over it. Any CDP failure
-// falls back to an explicit edit of the same range, so the text
-// still lands.
+// Row 77: an older cached client may still stream composition
+// messages. They are applied as plain range edits — NEVER as
+// a page IME composition: Input.imeSetComposition painted the
+// provisional word with a yellow highlight in the page (the
+// owner's mid-text yellow text) and its commit raced the
+// client's following input diff into duplicated suggestions.
+// The current client sends diff edits only; this mapping keeps
+// a stale WebApp correct too.
 async function applyComposition(session, tab, msg) {
   const phase = msg.phase;
   const text = typeof msg.text === "string" ? msg.text : "";
@@ -3452,54 +3538,42 @@ async function applyComposition(session, tab, msg) {
     if (!session.composition) {
       session.composition = {
         start: Number.isInteger(msg.start) ? msg.start : null,
-        replEnd: Number.isInteger(msg.end) ? msg.end : null,
+        origEnd: Number.isInteger(msg.end) ? msg.end : null,
         prevText: "",
+        baseLength: Number.isInteger(msg.expectedLength)
+          ? msg.expectedLength : null,
       };
     }
     const rec = session.composition;
-    const params = {
-      text,
-      selectionStart: clampEditInt(msg.selectionStart, text.length),
-      selectionEnd: clampEditInt(msg.selectionEnd, text.length),
-    };
-    if (rec.start !== null && rec.replEnd !== null) {
-      params.replacementStart = rec.start;
-      params.replacementEnd = rec.replEnd;
+    if (rec.start === null || rec.origEnd === null) {
+      if (text) await tab.cdp.send("Input.insertText", { text });
+      rec.prevText = text;
+      return;
     }
-    try {
-      await tab.cdp.send("Input.imeSetComposition", params);
-    } catch {
-      if (rec.start !== null && rec.replEnd !== null) {
-        await applyKeyboardEdit(session, tab, {
-          start: rec.start, end: rec.replEnd, text,
-          expectedLength: Number.isInteger(msg.expectedLength)
-            ? msg.expectedLength : undefined,
-          deleteBefore: rec.prevText.length, deleteAfter: 0,
-        });
-      } else if (text) {
-        await tab.cdp.send("Input.insertText", { text });
-      }
-    }
-    if (rec.start !== null) rec.replEnd = rec.start + text.length;
+    const expected = rec.baseLength === null ? undefined
+      : rec.baseLength - (rec.origEnd - rec.start)
+        + rec.prevText.length;
+    await applyKeyboardEdit(session, tab, {
+      start: rec.start, end: rec.start + rec.prevText.length,
+      text, expectedLength: expected,
+      deleteBefore: rec.prevText.length, deleteAfter: 0,
+    });
     rec.prevText = text;
     return;
   }
   if (phase === "commit") {
     const rec = session.composition;
     session.composition = null;
-    if (rec) {
-      // insertText replaces the open composition with the final
-      // text in one step.
-      try {
-        if (text) {
-          await tab.cdp.send("Input.insertText", { text });
-        } else {
-          await tab.cdp.send("Input.imeSetComposition", {
-            text: "", selectionStart: 0, selectionEnd: 0,
-          });
-        }
-        return;
-      } catch { /* fall through to the explicit edit */ }
+    if (rec && rec.start !== null && rec.origEnd !== null) {
+      const expected = rec.baseLength === null ? undefined
+        : rec.baseLength - (rec.origEnd - rec.start)
+          + rec.prevText.length;
+      await applyKeyboardEdit(session, tab, {
+        start: rec.start, end: rec.start + rec.prevText.length,
+        text, expectedLength: expected,
+        deleteBefore: rec.prevText.length, deleteAfter: 0,
+      });
+      return;
     }
     await applyKeyboardEdit(session, tab, {
       start: msg.start, end: msg.end, text,
@@ -3510,12 +3584,19 @@ async function applyComposition(session, tab, msg) {
     return;
   }
   if (phase === "cancel") {
+    const rec = session.composition;
     session.composition = null;
-    try {
-      await tab.cdp.send("Input.imeSetComposition", {
-        text: "", selectionStart: 0, selectionEnd: 0,
+    if (rec && rec.start !== null && rec.prevText) {
+      // Remove the provisional text the updates inserted.
+      const expected = rec.baseLength === null ? undefined
+        : rec.baseLength - (rec.origEnd - rec.start)
+          + rec.prevText.length;
+      await applyKeyboardEdit(session, tab, {
+        start: rec.start, end: rec.start + rec.prevText.length,
+        text: "", expectedLength: expected,
+        deleteBefore: rec.prevText.length, deleteAfter: 0,
       });
-    } catch { /* nothing provisional to clear */ }
+    }
   }
 }
 
@@ -3537,6 +3618,10 @@ async function closeSession(session) {
   if (session.keepaliveTimer) {
     clearInterval(session.keepaliveTimer);
     session.keepaliveTimer = null;
+  }
+  if (session.castSettleTimer) {
+    clearTimeout(session.castSettleTimer);
+    session.castSettleTimer = null;
   }
   stopScaleReconciler(session);
   for (const tab of [...session.tabs]) {
@@ -4283,6 +4368,11 @@ wss.on("connection", async (ws, req) => {
           flushAck: msg.type === "key" || msg.type === "text"
             || msg.type === "edit" || msg.type === "composition"
             || (msg.type === "touch" && msg.kind === "touchEnd"),
+          // Zoom is not motion here: stepping resolution (and
+          // the settled sharp frame) during a zoom would blur
+          // it and add a screenshot per gesture.
+          motion: (msg.type === "touch" && msg.kind === "touchMove")
+            || msg.type === "wheel",
         });
       }
       // Input payloads are validated before they reach CDP: unknown
@@ -4642,19 +4732,27 @@ wss.on("connection", async (ws, req) => {
           params.nativeVirtualKeyCode = vk;
         }
         if (key.length === 1) params.text = key;
-        await tab.cdp.send("Input.dispatchKeyEvent", params);
-        await tab.cdp.send("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
+        await enqueueKeyboard(session, async () => {
+          await tab.cdp.send("Input.dispatchKeyEvent", params);
+          await tab.cdp.send("Input.dispatchKeyEvent",
+            { ...params, type: "keyUp" });
+        });
       } else if (msg.type === "text") {
         const text = String(msg.text || "");
         if (text && text.length <= 10000) {
-          await tab.cdp.send("Input.insertText", { text });
+          await enqueueKeyboard(session, () =>
+            tab.cdp.send("Input.insertText", { text }));
         }
       } else if (msg.type === "edit") {
-        // Row 75: atomic range edit from the seeded mirror.
-        await applyKeyboardEdit(session, tab, msg);
+        // Row 75: atomic range edit from the seeded mirror,
+        // serialised with every other keyboard message (row 77).
+        await enqueueKeyboard(session, () =>
+          applyKeyboardEdit(session, tab, msg));
       } else if (msg.type === "composition") {
-        // Row 75: streamed Gboard/Persian composition.
-        await applyComposition(session, tab, msg);
+        // Row 77: legacy composition messages, applied as
+        // plain edits (no page IME composition, no highlight).
+        await enqueueKeyboard(session, () =>
+          applyComposition(session, tab, msg));
       } else if (msg.type === "action") {
         // Back / forward move through the tab's real history:
         // Page.goBack / Page.goForward were removed from Chrome 158,
