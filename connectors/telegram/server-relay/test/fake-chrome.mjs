@@ -21,6 +21,24 @@ export async function startFakeChrome(opts = {}) {
   const calls = []; // {target, method, params, sessionId} in arrival order
   const navigations = []; // URLs passed to Page.navigate, in order
   const touchEvents = []; // Input.dispatchTouchEvent params, in order
+  // Row 70: taps Chrome would fire. A touchStart followed by a
+  // touchEnd whose points barely moved (within tap slop) is a TAP
+  // on the element under the point; a touchCancel never produces
+  // one. The fake tracks each down point's start + last position
+  // and records a tap on an empty touchEnd when the movement is
+  // under TAP_SLOP_PX. This is what the slider pinch must never
+  // do: during a drag each step's move is tiny, so a touchEnd
+  // ending the pinch taps whatever sits under the anchor.
+  const taps = [];
+  const TAP_SLOP_PX = 8;
+  // Row 70: model a Chrome whose pinch undershoots — each move
+  // applies only this fraction of the distance ratio (1 = exact,
+  // as the fake used to model). Real Chrome undershoots badly on
+  // a short pinch (live: a 0.85 ratio moved the scale by only
+  // ~0.97), so the relay's converge loop + dead-zone push must
+  // iterate to land the target; a test with undershoot < 1 proves
+  // the loop converges instead of stalling.
+  const pinchUndershoot = Number(opts.pinchUndershoot ?? 1);
   // Touch-protocol violations: a touchEnd/touchCancel that carries
   // points, or a touchStart/touchMove that carries none. Real Chrome
   // rejects these (the CDP contract is touchPoints: [] for an end
@@ -45,7 +63,11 @@ export async function startFakeChrome(opts = {}) {
   // would make any ratio-based correction unable to converge.
   function pinchScaleFor(r) {
     if (r >= 0.98 && r <= 1.02) return 1;
-    return r;
+    // Row 70: undershoot — a short pinch applies only a fraction
+    // of the distance ratio (live: 0.85 -> ~0.97, 2.28 -> ~1.78).
+    // 1 + (r - 1) * undershoot keeps the dead zone and the
+    // direction, but shrinks the step, so the relay must converge.
+    return 1 + (r - 1) * pinchUndershoot;
   }
   let startScreencastCalls = 0;
   let stopScreencastCalls = 0;
@@ -420,10 +442,35 @@ export async function startFakeChrome(opts = {}) {
         // A point that stays down turns the next tap into a
         // two-finger gesture, so the test can read it back.
         if (!target.activeTouchIds) target.activeTouchIds = new Set();
+        if (!target.touchDown) target.touchDown = new Map();
         if (type === "touchStart" || type === "touchMove") {
-          for (const p of tp) target.activeTouchIds.add(p.id);
+          for (const p of tp) {
+            target.activeTouchIds.add(p.id);
+            if (type === "touchStart" || !target.touchDown.has(p.id)) {
+              target.touchDown.set(p.id,
+                { startX: p.x, startY: p.y, lastX: p.x, lastY: p.y });
+            } else {
+              const rec = target.touchDown.get(p.id);
+              rec.lastX = p.x; rec.lastY = p.y;
+            }
+          }
         } else if (type === "touchEnd" || type === "touchCancel") {
+          // Row 70: a touchEnd whose points barely moved is a TAP
+          // (Chrome fires it on the element under the point); a
+          // touchCancel never taps. The end carries no points, so
+          // the tracked start/last positions decide.
+          if (type === "touchEnd") {
+            for (const [id, rec] of target.touchDown) {
+              if (!target.activeTouchIds.has(id)) continue;
+              const moved = Math.hypot(
+                rec.lastX - rec.startX, rec.lastY - rec.startY);
+              if (moved < TAP_SLOP_PX) {
+                taps.push({ x: rec.lastX, y: rec.lastY });
+              }
+            }
+          }
           target.activeTouchIds.clear();
+          target.touchDown.clear();
         }
         // Simulate Chrome's pinch zoom (see pinchScaleFor above).
         // The scale is absolute from the pinch start (startScale *
@@ -807,6 +854,7 @@ export async function startFakeChrome(opts = {}) {
     calls,
     navigations,
     touchEvents,
+    taps,
     touchProtocolViolations,
     get startScreencastCalls() { return startScreencastCalls; },
     get stopScreencastCalls() { return stopScreencastCalls; },
