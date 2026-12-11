@@ -182,8 +182,9 @@ after(async () => {
 // (a) A slider zoom sets the scale WITHOUT a screenshot per move:
 // the old handler awaited a scale set AND a screenshot, so the
 // page lagged in ~0.2s jumps behind the smooth local slider. Now
-// the scale is set fire-and-forget and the screencast delivers
-// the frame — no new screenshot may be captured for the zoom.
+// light motion frames deliver the gesture; row 78 allows exactly
+// one settled full-viewport screenshot after motion stops, never
+// one per zoom message.
 test("slider zoom sets the scale without a screenshot per move", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
@@ -196,15 +197,17 @@ test("slider zoom sets the scale without a screenshot per move", async () => {
   const before = screenshotCount();
   const mark = messages.length;
   send({ type: "zoom", value: 100 });
+  send({ type: "zoom", value: 90 });
+  send({ type: "zoom", value: 100 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) / 3 <= 0.02, 10000);
   // And the state carries the scale back (the slider sync). The
   // broadcast follows the gesture's settle read, so it lands just
   // after the scale — wait for it, do not assert it arrived already.
   await waitFor(() => messages.slice(mark).some((m) => m.type === "state"
     && Math.abs(m.pageScale - 3) / 3 <= 0.02), 10000);
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(screenshotCount(), before,
-    `no screenshot may be captured for a slider zoom (was ${before}, now ${screenshotCount()})`);
+  await new Promise((r) => setTimeout(r, 900));
+  assert.ok(screenshotCount() <= before + 1,
+    `at most one settled screenshot may follow a slider zoom burst (was ${before}, now ${screenshotCount()})`);
   ws.close();
 });
 

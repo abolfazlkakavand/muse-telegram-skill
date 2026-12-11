@@ -61,9 +61,7 @@ function spawnRelay(port, chromePort, extraEnv) {
   fs.writeFileSync(recorder,
     `#!/bin/sh\necho "$@" > ${argvFile}\necho "DISPLAY=$DISPLAY" >> ${argvFile}\necho "TZ=$TZ" >> ${argvFile}\necho "LIBGL_ALWAYS_SOFTWARE=$LIBGL_ALWAYS_SOFTWARE" >> ${argvFile}\necho "LP_NUM_THREADS=$LP_NUM_THREADS" >> ${argvFile}\nsleep 30\n`);
   fs.chmodSync(recorder, 0o755);
-  const child = spawn("node", ["server.js"], {
-    cwd: RELAY_DIR,
-    env: {
+  const childEnv = {
       ...process.env,
       RELAY_HOST: "127.0.0.1",
       RELAY_PORT: String(port),
@@ -82,7 +80,13 @@ function spawnRelay(port, chromePort, extraEnv) {
       CHROME_TIMEZONE: "",
       TZ: "",
       ...extraEnv,
-    },
+  };
+  for (const [k, v] of Object.entries(childEnv)) {
+    if (v === undefined) delete childEnv[k];
+  }
+  const child = spawn("node", ["server.js"], {
+    cwd: RELAY_DIR,
+    env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout.resume();
@@ -175,6 +179,8 @@ test("row 72: headed by default — Xvfb spawned, no --headless, DISPLAY set", a
     CHROME_HEADED: "1",
     CHROME_XVFB_BIN: fakeXvfb,
     CHROME_DISPLAY: display,
+    LIBGL_ALWAYS_SOFTWARE: undefined,
+    LP_NUM_THREADS: undefined,
   });
   const base = `http://127.0.0.1:${port}`;
   await waitForHealth(base);
@@ -184,27 +190,24 @@ test("row 72: headed by default — Xvfb spawned, no --headless, DISPLAY set", a
   assert.match(argv, /--no-first-run/);
   assert.match(argv, /--window-size=1280,900/);
   assert.match(argv, new RegExp(`DISPLAY=${display}`));
-  // Row 73: ANGLE on desktop GL (Mesa llvmpipe WebGL under Xvfb;
-  // never --enable-unsafe-swiftshader) and TZ matching the IP
-  // location in Chrome's own environment.
-  assert.match(argv, /--use-angle=gl/);
+  // Row 78: performance-first stock headed Chrome — no ANGLE flag
+  // and no Mesa env pins by default (WebGL never came up live and
+  // the stack pressured the 2-vCPU server). TZ still matches IP.
+  assert.doesNotMatch(argv, /--use-angle=/);
   assert.doesNotMatch(argv, /enable-unsafe-swiftshader/);
   assert.match(argv, /TZ=America\/New_York/);
-  // Row 74: --use-angle=gl alone gave no WebGL live; Mesa must be
-  // pinned to software, llvmpipe threads capped, page compositing
-  // kept off llvmpipe GL, raster threads capped for 2 vCPUs.
-  assert.match(argv, /LIBGL_ALWAYS_SOFTWARE=1/);
-  assert.match(argv, /LP_NUM_THREADS=2/);
+  assert.match(argv, /^LIBGL_ALWAYS_SOFTWARE=$/m);
+  assert.match(argv, /^LP_NUM_THREADS=$/m);
   assert.match(argv, /--disable-gpu-compositing/);
   assert.match(argv, /--num-raster-threads=2/);
   // Row 76: headed Chrome reports webdriver=false by itself, so
   // the AutomationControlled flag is NOT passed headed (stock
   // launch); the headless fallback keeps it (asserted below).
   assert.doesNotMatch(argv, /AutomationControlled/);
-  // Row 74: Xvfb is 1680x1050 (common desktop, fewer pixels than
-  // 1920x1080, still larger than the 1280x987 window).
+  // Row 78: Xvfb is 1366x1024 (plausible desktop, 21% fewer
+  // framebuffer pixels than 1680x1050, still contains the window).
   const xvfbArgv = await waitForFile(xvfbArgvFile);
-  assert.match(xvfbArgv, /1680x1050x24/);
+  assert.match(xvfbArgv, /1366x1024x24/);
   try { fs.unlinkSync("/tmp/.X11-unix/X187"); } catch { /* ignore */ }
 });
 
@@ -225,8 +228,8 @@ test("row 72: missing Xvfb falls back to headless, browser still launches", asyn
   assert.match(argv, /--disable-blink-features=AutomationControlled/);
 });
 
-// Row 76: CHROME_ANGLE is the one-variable WebGL A/B knob
-// (gl default; gl-egl where GLX fails under Xvfb/Mesa).
+// Row 76/78: CHROME_ANGLE is the explicit one-variable WebGL A/B
+// knob (stock default; gl-egl where GLX fails under Xvfb/Mesa).
 test("row 76: CHROME_ANGLE=gl-egl reaches Chrome headed", async () => {
   const port = 18778;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-angle-"));
@@ -239,12 +242,16 @@ test("row 76: CHROME_ANGLE=gl-egl reaches Chrome headed", async () => {
     CHROME_XVFB_BIN: fakeXvfb,
     CHROME_DISPLAY: ":189",
     CHROME_ANGLE: "gl-egl",
+    LIBGL_ALWAYS_SOFTWARE: undefined,
+    LP_NUM_THREADS: undefined,
   });
   const base = `http://127.0.0.1:${port}`;
   await waitForHealth(base);
   fireSessionCreate(base);
   const argv = await waitForFile(argvFile);
   assert.match(argv, /--use-angle=gl-egl/);
+  assert.match(argv, /LIBGL_ALWAYS_SOFTWARE=1/);
+  assert.match(argv, /LP_NUM_THREADS=2/);
   assert.doesNotMatch(argv, /AutomationControlled/);
   try { fs.unlinkSync("/tmp/.X11-unix/X189"); } catch { /* ignore */ }
 });

@@ -30,12 +30,11 @@ Environment (see `server.js` header for the full list): `RELAY_SECRET`
 `3000`), `RELAY_PUBLIC_URL` (e.g. `https://browser.example.com`),
 `CHROME_BIN` (default `google-chrome`), `CHROME_PORT` (default `9222`,
 localhost only), `CHROME_PROFILE` (default `./chrome-profile`),
-`CHROME_HEADED` (default on: headed under Xvfb 1680x1050,
-`--use-angle=gl` + `LIBGL_ALWAYS_SOFTWARE=1` for Mesa WebGL,
-software compositing; `0` forces headless), `CHROME_ANGLE`
-(headed ANGLE backend: `gl` default, `gl-egl` if WebGL stays
-unavailable under Xvfb/Mesa — see the setup guide's WebGL
-troubleshooting; `vulkan`, or `default` to omit the flag),
+`CHROME_HEADED` (default on: headed under Xvfb 1366x1024,
+stock Chrome graphics with software compositing; `0` forces
+headless), `CHROME_ANGLE` (headed ANGLE backend: `default`
+omits the flag and Mesa pins for performance; set `gl` /
+`gl-egl` / `vulkan` only for an explicit WebGL A/B),
 `RELAY_FETCH_DEBUG` (`1` logs SSRF fetch-check hostname +
 duration + outcome only — never path/query/headers — for
 attributing slow pages), `CHROME_TIMEZONE` (IANA zone
@@ -50,17 +49,17 @@ defaults: 5 failures in 5 min lock an IP out for 15 min),
 binding — only the HMAC-SHA256("WebAppData", bot token) value, never
 the token itself),
 `SCREENCAST_QUALITY` / `SCREENCAST_MAX_WIDTH` /
-`SCREENCAST_MAX_HEIGHT` (live frame JPEG, defaults 65 and
-1024x720 — closer to the native 1280x900 viewport, so unzoomed
-text is clearer), `SCREENCAST_MAX_FPS` /
-`SCREENCAST_IDLE_FPS` (frame-generation caps while interacting /
-reading, defaults 15 / 9, `0` = uncapped; ack pacing enforces
-them so a repainting page cannot make Chrome encode at display
-rate on a small server),
+`SCREENCAST_MAX_HEIGHT` (live frame JPEG, performance-first
+defaults 60 and 896x630 for comfortable unzoomed readability; raise them on a stronger server),
+`SCREENCAST_MAX_FPS` / `SCREENCAST_IDLE_FPS`
+(frame-generation caps while interacting / reading, defaults
+18 / 8, `0` = uncapped; ack pacing enforces them),
 `SCREENCAST_MOTION_WIDTH` / `SCREENCAST_MOTION_HEIGHT` /
-`SCREENCAST_ADAPTIVE` (frame size while scrolling/dragging,
-defaults 896x630; full clarity returns when the page settles,
-`SCREENCAST_ADAPTIVE=0` disables stepping),
+`SCREENCAST_MOTION_QUALITY` / `SCREENCAST_ADAPTIVE` (frame
+size/quality while scrolling, dragging or zooming, defaults
+640x450 q50; base size plus a full-viewport settled screenshot
+return when motion stops, `SCREENCAST_ADAPTIVE=0` disables
+stepping),
 `WS_HEARTBEAT_MS` (default 30000), `NOTTE_KEEPALIVE_MS` (default
 60000, remote sessions only — see below), `ALLOW_LOCAL_CDP_URL`
 (test-only: `"1"` lets a remote session use a loopback `ws://` CDP

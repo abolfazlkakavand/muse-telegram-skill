@@ -307,7 +307,7 @@ test("screenshot action uses quality 65 like the screencast", async () => {
   const shots = fake.calls.filter((c) =>
     c.method === "Page.captureScreenshot" && c.target === tabId);
   assert.ok(shots.length >= 1, "no captureScreenshot call recorded");
-  for (const s of shots) assert.equal(s.params.quality, 65);
+  for (const s of shots) assert.equal(s.params.quality, 60);
   ws.close();
 });
 
