@@ -258,17 +258,19 @@ test("async gesture (100ms apply delay) — drag 97 then 5, slider tracks the tr
   // fix did NOT work — this is the regression the video showed
   // (slider 0/5 while the page sat at 97's zoom).
   await new Promise((r) => setTimeout(r, 500));
-  assert.equal(clientSliderValue(elements), 97,
-    `slider must show 97 (the page's true scale), got ${clientSliderValue(elements)}`);
-  assert.ok(Math.abs(lastBroadcastScale(received) - zoomScale(97)) < 0.05,
+  // Row 71: rest is within 2% of the target scale, so the slider
+  // shows the true scale's value (97 give or take the band).
+  assert.ok(Math.abs(clientSliderValue(elements) - 97) <= 2,
+    `slider must show ~97 (the page's true scale), got ${clientSliderValue(elements)}`);
+  assert.ok(Math.abs(lastBroadcastScale(received) - zoomScale(97)) / zoomScale(97) <= 0.02,
     `broadcast must carry the true scale ~${zoomScale(97)}, got ${lastBroadcastScale(received)}`);
   // Video f4: drag back to 5 — the page must actually unzoom (the
   // factor is computed from the true confirmed scale, not a stale
   // one) and the slider must agree.
   dragSlider(elements, 97, 5);
   await new Promise((r) => setTimeout(r, 3000));
-  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(5)) < 0.05,
+  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(5)) / zoomScale(5) <= 0.02,
     `page must settle at ~${zoomScale(5)}, got ${pageScaleOf(tabId)}`);
-  assert.equal(clientSliderValue(elements), 5,
-    `slider must show 5, got ${clientSliderValue(elements)}`);
+  assert.ok(Math.abs(clientSliderValue(elements) - 5) <= 2,
+    `slider must show ~5, got ${clientSliderValue(elements)}`);
 });

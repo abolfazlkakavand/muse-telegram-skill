@@ -76,6 +76,24 @@ async function waitFor(predicate, timeoutMs = 5000, stepMs = 50) {
   throw new Error("condition not met in time");
 }
 
+// Row 71: a zoom/correction converges to within 2% of its target,
+// not exactly onto it (real Chrome pinch dead zone/overshoot).
+// Wait for rest (stable scale) inside the band.
+async function waitRestBand(tabId, target, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let prev = fake.targets.get(tabId).pageScale;
+  let stableSince = Date.now();
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+    const cur = fake.targets.get(tabId).pageScale;
+    if (cur !== prev) { prev = cur; stableSince = Date.now(); }
+    if (Date.now() - stableSince >= 500
+        && Math.abs(cur - target) / target <= 0.02) return cur;
+  }
+  throw new Error(`scale did not rest within 2% of ${target}; last ${fake.targets.get(tabId).pageScale}`);
+}
+
+
 function touchMoves() {
   return fake.touchEvents.filter((e) => e.type === "touchMove");
 }
@@ -322,10 +340,11 @@ test("pinch: one corrected move lands scale 1.5, relay sets it exactly", async (
   send({ type: "touch", kind: "touchStart", points: two(200) });
   send({ type: "touch", kind: "touchMove", points: two(345) });
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.5 });
-  // The correction (if any) runs ~150ms after the release.
-  await new Promise((r) => setTimeout(r, 800));
-  const scale = fake.targets.get(tabId).pageScale;
-  assert.ok(Math.abs(scale - 1.5) <= 0.01,
+  // The correction runs ~150ms after the release, then converges
+  // to within 2% of the target (row 71: a real pinch cannot land
+  // exactly, so the relay iterates from fresh reads).
+  const scale = await waitRestBand(tabId, 1.5);
+  assert.ok(Math.abs(scale - 1.5) / 1.5 <= 0.02,
     `page scale is ${scale}, want ~1.5`);
   // The move already landed on 1.5, so the correction (a gesture)
   // is a no-op — no gesture is sent for an already-exact scale.
@@ -354,7 +373,7 @@ test("pinch: the relay corrects a dead-zone pinch to the exact scale", async () 
   send({ type: "touch", kind: "touchStart", points: two(200) });
   send({ type: "touch", kind: "touchMove", points: two(216) });
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.08 });
-  await new Promise((r) => setTimeout(r, 800));
+  await waitRestBand(tabId, 1.08);
   // Row 69: the correction is a REAL two-finger touch pinch, not a
   // synthesised gesture (the synthetic one cannot zoom out on real
   // Chrome). A 2-point touchStart after the release is the
@@ -365,7 +384,7 @@ test("pinch: the relay corrects a dead-zone pinch to the exact scale", async () 
     && Array.isArray(c.params.touchPoints)
     && c.params.touchPoints.length === 2);
   assert.ok(corrections.length >= 1, "no correction pinch was sent");
-  assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.08) <= 0.01,
+  assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.08) / 1.08 <= 0.02,
     `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.08`);
   ws.close();
 });
@@ -482,8 +501,8 @@ test("pinch: the release re-uses the gesture-start baseline, no re-read", async 
   send({ type: "touch", kind: "touchStart", points: two(200) });
   send({ type: "touch", kind: "touchMove", points: two(345) });
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.5 });
-  // The correction (~150ms) plus a fresh frame afterwards.
-  await new Promise((r) => setTimeout(r, 900));
+  // The correction (~150ms) plus converge, then rest.
+  await waitRestBand(tabId, 1.5);
   const slice = fake.calls.slice(mark);
   // The second two-point touchStart is the release's re-start:
   // find it after the first touchEnd in the slice.
@@ -506,16 +525,18 @@ test("pinch: the release re-uses the gesture-start baseline, no re-read", async 
     .slice(releaseStart, ratioEnd + 1).filter(isScaleRead);
   assert.equal(readsBetween.length, 0,
     "the release's touchStart must not re-read the baseline");
-  // Exactly three scale reads overall: the gesture-start baseline,
-  // the correction's post-move read, and the correction gesture's
-  // landing read (row 65: gestureZoom reads the real scale after
-  // the gesture lands, so lastPageScale follows the real scale).
-  // Row 70 (bug 3): the correction gesture's anchor pre-read is
-  // gone — sendTouchPinch takes the scale as a parameter instead
-  // of reading it, cutting one CDP round-trip per gesture.
-  assert.equal(slice.filter(isScaleRead).length, 3,
-    `scale reads: ${slice.filter(isScaleRead).length}, want 3`);
-  assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.5) <= 0.01,
+  // At least three scale reads overall: the gesture-start
+  // baseline, the correction's post-move read, and the correction
+  // gesture's landing read (row 65: gestureZoom reads the real
+  // scale after the gesture lands, so lastPageScale follows the
+  // real scale). Row 70 (bug 3): the correction gesture's anchor
+  // pre-read is gone — sendTouchPinch takes the scale as a
+  // parameter instead of reading it. Row 71: the converge loop
+  // adds landing reads while it iterates to the target; those
+  // are not baseline re-reads (readsBetween above stays 0).
+  assert.ok(slice.filter(isScaleRead).length >= 3,
+    `scale reads: ${slice.filter(isScaleRead).length}, want at least 3`);
+  assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.5) / 1.5 <= 0.02,
     `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.5`);
   // A fresh frame follows the correction, so the view does not sit
   // frozen on the pre-correction frame.

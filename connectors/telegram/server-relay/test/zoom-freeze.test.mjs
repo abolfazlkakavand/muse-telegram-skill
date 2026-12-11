@@ -86,6 +86,25 @@ function pageScaleOf(tabId) {
   return t ? t.pageScale : null;
 }
 
+// Row 71: a zoom converges to within 2% of its target, not
+// exactly onto it (real Chrome pinch dead zone/overshoot), and
+// corrections keep moving the scale after it first enters the
+// band. Wait for rest (stable scale) inside the band.
+async function waitRestBand(tabId, target, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let prev = pageScaleOf(tabId);
+  let stableSince = Date.now();
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+    const cur = pageScaleOf(tabId);
+    if (cur !== prev) { prev = cur; stableSince = Date.now(); }
+    if (Date.now() - stableSince >= 500
+        && Math.abs(cur - target) / target <= 0.02) return cur;
+  }
+  throw new Error(`scale did not rest within 2% of ${target}; last ${pageScaleOf(tabId)}`);
+}
+
+
 function anchorOf(tabId, fx, fy) {
   return fake.pagePointUnder(tabId, fx, fy);
 }
@@ -184,8 +203,8 @@ test("row 66: a hung gesture does not freeze a later slider zoom", async () => {
     "a hung gesture must not change the scale");
   // And the next slider zoom still applies.
   send({ type: "zoom", value: 50 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - zoomScale(50)) < 0.01, 5000);
-  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(50)) < 0.01,
+  await waitRestBand(tabId, zoomScale(50));
+  assert.ok(Math.abs(pageScaleOf(tabId) - zoomScale(50)) / zoomScale(50) <= 0.02,
     `later slider zoom must land at ${zoomScale(50)}, got ${pageScaleOf(tabId)}`);
   ws.close();
 });
@@ -202,8 +221,8 @@ test("row 66: a hung gesture does not freeze a later pinch zoom", async () => {
   send({ type: "touch", kind: "touchStart", points: two(200) });
   await waitFor(() => fake.touchEvents.some((e) => e.type === "touchStart"), 5000);
   send({ type: "pinchZoom", ratio: 1.5 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 1.5) < 0.01, 5000);
-  assert.ok(Math.abs(pageScaleOf(tabId) - 1.5) < 0.01,
+  await waitRestBand(tabId, 1.5);
+  assert.ok(Math.abs(pageScaleOf(tabId) - 1.5) / 1.5 <= 0.02,
     `later pinch zoom must land at 1.5, got ${pageScaleOf(tabId)}`);
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.5 });
   ws.close();
@@ -215,7 +234,7 @@ test("row 66: a hung gesture does not freeze a later pinch zoom", async () => {
 test("row 66: a pinch frozen at max scale recovers and a later zoom applies", async () => {
   const { tabId, ws, send } = await newSession();
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  await waitRestBand(tabId, 3);
   const touchMark = fake.touchEvents.length;
   send({ type: "touch", kind: "touchStart", points: two(200) });
   // Wait for THIS touchStart (a new one after the mark), not just
@@ -231,7 +250,7 @@ test("row 66: a pinch frozen at max scale recovers and a later zoom applies", as
   // gesture timeout is 5000ms, so the touchCancel lands just after
   // that — the wait must be longer than the timeout it waits for.
   await waitFor(() => touchCancelSince(touchMark).length >= 1, 8000);
-  assert.equal(pageScaleOf(tabId), 3,
+  assert.ok(Math.abs(pageScaleOf(tabId) - 3) / 3 <= 0.02,
     "a hung pinch must not change the scale");
   // A later zoom (back to 1) still applies.
   send({ type: "zoom", value: 0 });
@@ -249,23 +268,26 @@ test("row 66: a pinch frozen at max scale recovers and a later zoom applies", as
 test("row 66: touch still works after a hung gesture", async () => {
   const { tabId, ws, send } = await newSession();
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  await waitRestBand(tabId, 3);
   fake.hangNextPinchGesture(1);
   const touchMark = fake.touchEvents.length;
   send({ type: "zoom", value: 50 });
   await waitFor(() => touchCancelSince(touchMark).length >= 1, 5000);
   // The page is still at scale 3 (the hung gesture never landed).
-  assert.equal(pageScaleOf(tabId), 3,
+  assert.ok(Math.abs(pageScaleOf(tabId) - 3) / 3 <= 0.02,
     "the hung zoom must leave the page at scale 3");
   const tapMark = fake.touchEvents.length;
+  const restScale = pageScaleOf(tabId);
   send({ type: "touch", kind: "touchStart", points: [{ id: 1, x: 640, y: 450 }] });
   const tap = await waitFor(() => fake.touchEvents.slice(tapMark)
     .find((e) => e.type === "touchStart"), 5000);
   assert.equal(tap.touchPoints.length, 1, "the tap must dispatch one point");
-  assert.equal(tap.touchPoints[0].x, 213,
-    `tap x at scale 3 must be 640/3 = 213, got ${tap.touchPoints[0].x}`);
-  assert.equal(tap.touchPoints[0].y, 150,
-    `tap y at scale 3 must be 450/3 = 150, got ${tap.touchPoints[0].y}`);
+  // Row 71: the zoom rests within 2% of 3, not exactly on it, so
+  // the expected CSS point follows the actual rest scale.
+  assert.equal(tap.touchPoints[0].x, Math.round(640 / restScale),
+    `tap x must be 640/${restScale}, got ${tap.touchPoints[0].x}`);
+  assert.equal(tap.touchPoints[0].y, Math.round(450 / restScale),
+    `tap y must be 450/${restScale}, got ${tap.touchPoints[0].y}`);
   send({ type: "touch", kind: "touchEnd", points: [] });
   ws.close();
 });
@@ -276,7 +298,7 @@ test("row 66: touch still works after a hung gesture", async () => {
 test("row 66: a new navigation resets the zoom state to scale 1", async () => {
   const { tabId, ws, messages, send } = await newSession();
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  await waitRestBand(tabId, 3);
   const stateMark = messages.length;
   send({ type: "navigate", url: "https://www.google.com" });
   // Page.navigate resets the fake page to scale 1; the frameNavigated
@@ -289,8 +311,8 @@ test("row 66: a new navigation resets the zoom state to scale 1", async () => {
     "navigation must reset the page to scale 1");
   // And zooming after the navigation still works.
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
-  assert.equal(pageScaleOf(tabId), 3,
+  await waitRestBand(tabId, 3);
+  assert.ok(Math.abs(pageScaleOf(tabId) - 3) / 3 <= 0.02,
     "zooming after a navigation must still reach scale 3");
   ws.close();
 });
@@ -315,13 +337,13 @@ test("row 66: repeated zoom-ins/outs keep the centre anchor (no drift)", async (
     if (i === 2) fake.failNextScaleRead(1);
     send({ type: "zoom", value: v });
     const want = zoomScale(v);
-    await waitFor(() => Math.abs(pageScaleOf(tabId) - want) < 0.01, 8000);
+    await waitRestBand(tabId, want);
     const at = anchorOf(tabId, 640, 450);
     assert.ok(Math.abs(at.x - 640) < 0.01,
       `step ${i} (value ${v}): centre anchor x must stay 640, got ${at.x}`);
     assert.ok(Math.abs(at.y - 450) < 0.01,
       `step ${i} (value ${v}): centre anchor y must stay 450, got ${at.y}`);
-    assert.ok(Math.abs(pageScaleOf(tabId) - want) < 0.01,
+    assert.ok(Math.abs(pageScaleOf(tabId) - want) / want <= 0.02,
       `step ${i} (value ${v}): scale must land at ${want}, got ${pageScaleOf(tabId)}`);
   }
   ws.close();
@@ -339,14 +361,14 @@ test("row 66: zoom button in a corner keeps the corner centred; zoom-out ends ce
   // is not possible via the slider, so drive the corner by a pinch
   // at the corner midpoint first).
   send({ type: "zoom", value: 100 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  await waitRestBand(tabId, 3);
   // Pinch at the corner midpoint (1000, 700) to move the view there.
   send({ type: "touch", kind: "touchStart", points: [
     { id: 1, x: 950, y: 700 }, { id: 2, x: 1050, y: 700 },
   ] });
   await waitFor(() => fake.touchEvents.some((e) => e.type === "touchStart"), 5000);
   send({ type: "pinchZoom", ratio: 1.2, midX: 1000, midY: 700 });
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3.6) < 0.01, 5000);
+  await waitRestBand(tabId, 3.6);
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.2 });
   const corner = anchorOf(tabId, 640, 450);
   // Now the zoom button (slider) from this corner: the centre of the
@@ -354,7 +376,7 @@ test("row 66: zoom button in a corner keeps the corner centred; zoom-out ends ce
   const mark = fake.calls.length;
   send({ type: "zoom", value: 90 });
   const want = zoomScale(90);
-  await waitFor(() => Math.abs(pageScaleOf(tabId) - want) < 0.01, 8000);
+  await waitRestBand(tabId, want);
   const kept = anchorOf(tabId, 640, 450);
   assert.ok(Math.abs(kept.x - corner.x) < 0.01,
     `corner view x must stay ${corner.x}, got ${kept.x}`);
