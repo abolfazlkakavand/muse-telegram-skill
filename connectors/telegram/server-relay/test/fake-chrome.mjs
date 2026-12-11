@@ -58,6 +58,13 @@ export async function startFakeChrome(opts = {}) {
   // simulate a slow (remote) Chrome. The relay must pipeline fast
   // move events instead of serialising them behind each reply.
   const cdpReplyDelayMs = Number(opts.cdpReplyDelayMs || 0);
+  // Row 67 follow-up: apply a synthesised pinch gesture's scale
+  // AFTER this delay instead of instantly. Real Chrome applies the
+  // pinch zoom in the compositor, asynchronously after the CDP
+  // command returns — so the relay's immediate scale read after the
+  // gesture can return the STALE (pre-gesture) scale. The fake
+  // applies it instantly by default, which hides this timing gap.
+  const pinchGestureApplyDelayMs = Number(opts.pinchGestureApplyDelayMs || 0);
   // Row 54: simulate a Chrome that is still booting when the session
   // is handed back — new remote tabs start "loading" and only become
   // "complete" after readyAfterMs, so the relay's readiness wait has
@@ -324,21 +331,30 @@ export async function startFakeChrome(opts = {}) {
       if (Number.isFinite(f) && f > 0) {
         const old = target.pageScale;
         const next = Math.max(1, old * f);
-        if (Number.isFinite(gx) && Number.isFinite(gy) && next !== old) {
-          target.visX = (target.visX || 0) + gx * (1 / old - 1 / next);
-          target.visY = (target.visY || 0) + gy * (1 / old - 1 / next);
-        }
-        target.pageScale = next;
-        // Row 65: at scale 1 the visual viewport IS the layout
-        // viewport, so its offset (relative to the layout scroll)
-        // is 0 — real Chrome clamps it. Without this, a zoom-out
-        // from a panned corner would leave the view panned to the
-        // corner at scale 1 ("stuck at a corner") instead of
-        // centred on the page.
-        if (next === 1) {
-          target.visX = 0;
-          target.visY = 0;
-        }
+        const apply = () => {
+          if (Number.isFinite(gx) && Number.isFinite(gy) && next !== old) {
+            target.visX = (target.visX || 0) + gx * (1 / old - 1 / next);
+            target.visY = (target.visY || 0) + gy * (1 / old - 1 / next);
+          }
+          target.pageScale = next;
+          // Row 65: at scale 1 the visual viewport IS the layout
+          // viewport, so its offset (relative to the layout scroll)
+          // is 0 — real Chrome clamps it. Without this, a zoom-out
+          // from a panned corner would leave the view panned to the
+          // corner at scale 1 ("stuck at a corner") instead of
+          // centred on the page.
+          if (next === 1) {
+            target.visX = 0;
+            target.visY = 0;
+          }
+        };
+        // Real Chrome applies the pinch zoom asynchronously (the
+        // compositor lands it after the CDP command returns). When
+        // the delay is set, the reply goes out first and the scale
+        // lands later — so a scale read immediately after the
+        // gesture sees the STALE scale.
+        if (pinchGestureApplyDelayMs > 0) setTimeout(apply, pinchGestureApplyDelayMs);
+        else apply();
       }
       result = {};
     } else if (method === "Input.dispatchTouchEvent") {

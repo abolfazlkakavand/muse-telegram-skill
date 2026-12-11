@@ -465,6 +465,13 @@
       // The browser was closed on purpose: nothing to retry.
       if (closedByUser) return;
       connected = false;
+      // A drag that was in flight when the socket dropped must not
+      // linger: zoomDragging gates the state handler (the slider only
+      // updates from broadcasts when !zoomDragging), so a stale true
+      // here would make the slider ignore every broadcast after the
+      // reconnect — a persistent desync. The next pointerdown sets
+      // it true again.
+      zoomDragging = false;
       setStatus("قطع شد", "");
       hint.style.display = "flex";
       if (ev && ev.code === 4401) {
@@ -715,6 +722,17 @@
       sendZoom(zoomValueFromEvent(ev));
     });
     zoomSlider.addEventListener("pointercancel", function () {
+      zoomDragging = false;
+    });
+    zoomSlider.addEventListener("lostpointercapture", function () {
+      // Capture can be lost without a pointerup/pointercancel (the
+      // browser takes the gesture, an interruption, the finger lifts
+      // outside the slider). Without this zoomDragging stays true
+      // forever and the state handler (which only updates the slider
+      // when !zoomDragging) ignores every broadcast from the relay —
+      // the slider then NEVER shows the page's true scale, a
+      // persistent desync even when the relay is correct. This is
+      // the same protection the page view already has.
       zoomDragging = false;
     });
   }

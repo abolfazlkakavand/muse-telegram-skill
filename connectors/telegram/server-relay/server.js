@@ -1995,6 +1995,29 @@ function stopScaleReconciler(session) {
 // The ~30/sec fire-and-forget flow is unchanged (one in flight +
 // latest pending, no per-move screenshot), so the smoothness the
 // user praised stays.
+// The pinch gesture is applied by the compositor ASYNCHRONOUSLY —
+// real Chrome lands the zoom AFTER the CDP command returns, so a
+// scale read immediately after the gesture can return the STALE
+// pre-gesture scale. The relay used to trust that first read: it
+// set confirmed/lastPageScale to the stale value, broadcast it (the
+// client's slider snapped to the WRONG value), and fired a landing
+// correction with a factor relative to a scale Chrome never had
+// (the first gesture was still landing, so the correction could
+// overshoot). The row-67 reconciler eventually corrected the slider,
+// but only up to 3s later, and during a drag it skips (a gesture is
+// in flight) — so the slider visibly jumped to the wrong value and
+// the tracking diverged. Proven by the async-gesture experiment
+// (zoom-delay-experiment.test.mjs): with the gesture landing 300ms
+// after the CDP reply, a drag to 97 left the page at 2.90 but the
+// relay broadcast 1 and the slider showed 0 until the reconciler
+// corrected it 2s later.
+// Fix: after a gesture, read the scale, and if it is still far from
+// the target (it has not moved yet — a stale read — or the gesture
+// genuinely undershot), wait one settle beat and re-read once, so
+// the tracking, correction and broadcast use the TRUE settled
+// scale. The fast path (gesture landed accurately) reads once and
+// adds no delay, so smoothness is unchanged.
+const GESTURE_SETTLE_MS = Number(process.env.GESTURE_SETTLE_MS || 120);
 const GESTURE_TIMEOUT_MS = Number(process.env.GESTURE_TIMEOUT_MS || 5000);
 const GESTURE_READ_TIMEOUT_MS = Number(
   process.env.GESTURE_READ_TIMEOUT_MS || 3000);
@@ -2059,10 +2082,27 @@ async function gestureZoom(session, tab, target, ax, ay) {
       GESTURE_TIMEOUT_MS, false);
     const readScale = () => withTimeout(
       readPageScale(tab), GESTURE_READ_TIMEOUT_MS, null);
+    // Read the scale AFTER a gesture, waiting for it to settle.
+    // A read immediately after the gesture can return the stale
+    // pre-gesture scale (the compositor has not landed it yet). If
+    // the first read is already at the target, trust it (fast path,
+    // no delay). If it is far from the target, it may be stale OR
+    // the gesture may have undershot — wait one settle beat and
+    // re-read once, so the caller uses the true settled scale
+    // either way. A failed read (null) is returned as-is; the
+    // caller handles it.
+    const readSettledScale = async (targetScale) => {
+      const first = await readScale();
+      if (!Number.isFinite(first) || first <= 0) return first;
+      if (Math.abs(first - targetScale) / targetScale <= GESTURE_CORRECTION_TOLERANCE) return first;
+      await new Promise((r) => setTimeout(r, GESTURE_SETTLE_MS));
+      const second = await readScale();
+      return Number.isFinite(second) && second > 0 ? second : first;
+    };
     if (session.closed) return;
     if (!(await sendGesture(target / confirmed))) failed = true;
     if (session.closed) return;
-    let actual = await readScale();
+    let actual = await readSettledScale(target);
     if (Number.isFinite(actual) && actual > 0) {
       session.confirmedScale = actual;
       session.lastPageScale = actual;
@@ -2085,7 +2125,7 @@ async function gestureZoom(session, tab, target, ax, ay) {
       if (session.closed) return;
       if (await sendGesture(target / actual)) {
         if (session.closed) return;
-        const corrected = await readScale();
+        const corrected = await readSettledScale(target);
         if (Number.isFinite(corrected) && corrected > 0) {
           session.confirmedScale = corrected;
           session.lastPageScale = corrected;
