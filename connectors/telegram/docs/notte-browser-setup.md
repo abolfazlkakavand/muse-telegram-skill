@@ -51,10 +51,8 @@ is accepted directly (`UK` resolves to `gb`), and an unknown code
 is rejected instead of being passed to Notte.
 
 - **With a server connected:** Notte opens live in the WebApp, with
-  the same controls and optimizations as the own-server browser.
-  **Note:** the live path needs a relay that supports Notte
-  (remote-CDP mode) — until that relay change lands, Notte opens in
-  screenshots mode even with a server, and the bot says so plainly.
+  the same controls and optimizations as the own-server browser
+  (the relay drives Notte's Chrome over remote CDP).
 - **Without a server:** Muse drives the Notte session and sends a
   photo after each step, exactly like the Muse browser.
   `/openmebrowser` opens Notte's own viewer link as a WebApp button —
@@ -67,8 +65,9 @@ session. Never leave it open by mistake — sessions cost credits.
 ## 4. Costs and limits
 
 - A new Notte account starts with a **$10 one-time free credit**.
-  After it runs out, sessions cost credits (pay-as-you-go). Check the
-  balance any time with `notte.py usage`.
+  After it runs out, sessions cost credits (pay-as-you-go, roughly
+  **$0.01 per session** at current pricing — prices can change, so
+  check the balance any time with `notte.py usage`).
 - A session lasts at most **15 minutes on this account**
   (`--max-duration 15` — Notte's docs say up to 24 hours / 1440
   minutes, but this account rejects longer values with HTTP 422,

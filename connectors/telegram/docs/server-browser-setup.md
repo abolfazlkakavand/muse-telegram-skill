@@ -108,7 +108,7 @@ cloud).**
 
 ```sh
 cd ~
-git clone --branch v3.5.0 https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay
+git clone https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay   # main branch: current relay; `git pull` updates it
 cd browser-relay/connectors/telegram/server-relay
 npm install
 ```
@@ -146,6 +146,17 @@ sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/browser-relay.sh
 
 (Replace `ubuntu` in the hook with your SSH login name if it is different.)
 
+Put the secret in a root-only environment file first — never in the
+unit file, which any local user can read (mode 0644):
+
+```sh
+sudo tee /etc/muse-browser-relay.env > /dev/null <<'EOF'
+RELAY_SECRET=PASTE_THE_SECRET_HERE
+EOF
+sudo chown root:root /etc/muse-browser-relay.env
+sudo chmod 600 /etc/muse-browser-relay.env
+```
+
 Create the service file (replace `USERNAME` with your SSH login name, and
 `browser.example.com` with your subdomain). The relay serves direct TLS
 on 2053 — no nginx in front:
@@ -163,7 +174,7 @@ WorkingDirectory=/home/USERNAME/browser-relay/connectors/telegram/server-relay
 Environment=RELAY_HOST=0.0.0.0
 Environment=RELAY_PORT=2053
 Environment=RELAY_PUBLIC_URL=https://browser.example.com:2053
-Environment=RELAY_SECRET=PASTE_THE_SECRET_HERE
+EnvironmentFile=/etc/muse-browser-relay.env
 Environment=RELAY_TLS_CERT=/etc/ssl/browser-relay/fullchain.pem
 Environment=RELAY_TLS_KEY=/etc/ssl/browser-relay/privkey.pem
 Environment=CHROME_BIN=google-chrome
@@ -189,7 +200,7 @@ Check it:
 
 ```sh
 curl -sk https://127.0.0.1:2053/health
-# check: {"ok":true,"chrome":true,"sessions":0,...}
+# check: {"ok":true,"chrome":true,...}
 sudo journalctl -u muse-browser-relay -f   # logs; Ctrl+C to leave
 ```
 
@@ -314,11 +325,14 @@ set -o history
 ```
 
 Get the token from @BotFather (`/mybots` → your bot → API Token).
-Then add two lines to the service file (`Environment=` section) and
-restart the relay:
+Then add the HMAC value to the root-only environment file
+(`/etc/muse-browser-relay.env`, mode 0600 — never the world-readable
+unit file) and the owner id to the service file, and restart the relay:
 
 ```
-Environment=TELEGRAM_INITDATA_SECRET_HEX=<the 64-hex HMAC value>
+# /etc/muse-browser-relay.env
+TELEGRAM_INITDATA_SECRET_HEX=<the 64-hex HMAC value>
+# service file, [Service] section
 Environment=TELEGRAM_OWNER_ID=<your Telegram user id>
 ```
 
@@ -364,7 +378,9 @@ sudo journalctl -u muse-browser-relay -n 50  # recent logs
 
 - Updating the relay: `cd ~/browser-relay && git pull && cd
   connectors/telegram/server-relay && npm install && sudo systemctl
-  restart muse-browser-relay`.
+  restart muse-browser-relay`. (Cloned an old release tag instead of
+  `main`? `git pull` fails on a detached tag checkout — run
+  `git fetch origin && git checkout main` once first.)
 - Updating Chrome (do this regularly — a stale Chrome is both a
   security risk and a sign-in refusal reason):
   `sudo apt update && sudo apt install -y --only-upgrade google-chrome-stable && google-chrome --version`,

@@ -14,8 +14,9 @@ outside world:
   JPEG frames (`Page.startScreencast`) and mouse/keyboard input back to
   the page over CDP. Typing (including passwords) goes WebApp → relay →
   browser and never through the Telegram chat.
-- **Serves the WebApp page itself** (`public/` at `/app/`), so nginx only
-  has to proxy one origin over TLS.
+- **Serves the WebApp page itself** (`public/` at `/app/`) and terminates
+  TLS itself in direct-TLS mode — no nginx needed; a reverse proxy in
+  front is optional.
 
 ## Run
 
@@ -87,10 +88,10 @@ input and tabs as a local session. The response carries
   The remote (Notte) session itself is never stopped by the relay:
   its lifecycle belongs to the caller (the skill, through the Notte
   API).
-- Keepalive: while a viewer is connected, the relay sends one
-  trivial `Runtime.evaluate` every `NOTTE_KEEPALIVE_MS` so Notte's
-  idle timer does not close the session while the user is only
-  reading. With no viewer — or on a local session — it stays silent.
+- Keepalive: from session creation the relay sends one trivial
+  `Runtime.evaluate` every `NOTTE_KEEPALIVE_MS` so Notte's idle timer
+  does not close the session before the owner opens the WebApp (or
+  while they only read). Local sessions have no keepalive.
 
 ## Control lock
 
@@ -108,12 +109,12 @@ sessions, but Chrome is left running and the relay re-attaches to it.
 
 - Chrome's DevTools port listens on `127.0.0.1` only — CDP is full
   control of the browser (cookies, logged-in sessions).
-- The relay listens on `127.0.0.1` by default; reach it through nginx
-  with a valid TLS certificate. It refuses to start plain HTTP on a
-  public interface at all.
+- The relay listens on `127.0.0.1` by default. Public use is direct
+  TLS on the relay itself (the setup guide's mode, no nginx needed)
+  or a reverse proxy you control in front. It refuses to start plain
+  HTTP on a public interface at all.
 - TLS: minimum 1.2, 1.3 preferred, Mozilla intermediate AEAD ciphers
-  (direct-TLS mode and the nginx example in the setup guide); HSTS on
-  every HTTPS response.
+  in direct-TLS mode; HSTS on every HTTPS response.
 - Every HTTP response carries CSP, `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a
   restrictive `Permissions-Policy`. The token lives in the page URL,
@@ -131,11 +132,18 @@ sessions, but Chrome is left running and the relay re-attaches to it.
   signature that the owner's account opened it. The relay holds only
   the HMAC-SHA256("WebAppData", bot token) value — never the token itself.
 - SSRF guard: the browser is never sent to loopback, private
-  (RFC1918), link-local (incl. `169.254.169.254`) or the relay's own
-  host; hostnames are resolved and every answer checked. The final URL
-  is checked again after navigation (redirects into the private range
-  pull the browser back to `about:blank`). API and WebSocket inputs
-  are strictly validated (viewport bounds, allowlists, length caps).
+  (RFC1918), CGNAT, link-local (incl. `169.254.169.254`), multicast,
+  reserved or the relay's own host; hostnames are resolved and every
+  answer checked. Subresource requests are paused before dispatch
+  (`Fetch.enable` on http/https) and checked the same way, so a page
+  cannot fetch a private address the navigation guard never saw. The
+  final URL is checked again after navigation (redirects into the
+  private range pull the browser back to `about:blank`). Honest
+  remainder: Chrome resolves DNS itself on the navigation path, so
+  that path is mitigated (pre-check + Fetch interception + final-URL
+  check), not pinned to the checked address; the remote-CDP
+  connection itself is pinned. API and WebSocket inputs are strictly
+  validated (viewport bounds, allowlists, length caps).
 - The relay never logs page content, typed text, URLs, or tokens —
   only the method, the session id, the time, and auth failures (IP
   only, no secret).
@@ -153,7 +161,8 @@ sessions, but Chrome is left running and the relay re-attaches to it.
 ## Test
 
 ```sh
-npm test   # smoke test: no Chrome needed (auth, /health, static files,
-           # WebSocket auth). Live Chrome behaviour is tested on the
-           # server with real Chrome; see ../docs/server-browser-setup.md.
+npm test   # full relay suite against a fake Chrome (auth, sessions,
+           # screencast pacing, zoom, keyboard, SSRF, WebSocket) — no
+           # real Chrome needed. Live Chrome behaviour is verified on
+           # the server; see ../docs/server-browser-setup.md.
 ```

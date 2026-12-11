@@ -8,7 +8,7 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 - Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when messages arrive (batched within a few seconds, delivered at least once).
 - Text (including standard Markdown converted to Telegram HTML via `--format md`), photos and documents both ways, reply/forward/album context, URL and interactive callback buttons, edit, delete, reactions.
 - Scheduled reminders and wake-ups (`schedule add/list/remove`): static reminders cost zero tokens; wake schedules trigger Muse on time.
-- 14-command bot menu by default (16 when the server browser is connected) synced automatically via `setMyCommands`: `/start`, `/pair`, `/status`, `/stop`, `/new`, `/help`, `/chats`, `/events`, `/memory`, `/clear`, `/used`, `/task`, `/alarms`, `/browser`, plus `/openmebrowser` and `/closemebrowser` (the last two appear only when the server browser is connected).
+- 14-command bot menu by default (16 when a server browser or Notte is configured) synced automatically via `setMyCommands`: `/start`, `/pair`, `/status`, `/stop`, `/new`, `/help`, `/chats`, `/events`, `/memory`, `/clear`, `/used`, `/task`, `/alarms`, `/browser`, plus `/openmebrowser` and `/closemebrowser` (the last two appear only when a server browser or Notte is configured).
 - Group controls: only the owner can add the bot (unauthorized adds leave immediately), three per-group modes (`owner`, `everyone`, `allowlist`), `/muse` trigger filter to avoid wasting tokens on normal group chat, and hourly rate limits. When the owner adds the bot, it first asks what Muse's job in the group is: answering questions or group control.
 - Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.
 - Long-chat protection: after about 50 messages Muse saves a short memory and continues in a fresh chat, so each wake-up stays cheap. It asks first: it warns you with buttons, you can postpone the change by 10 or 20 messages, and you choose whether the fresh chat gets a full summary or only the main memory.
@@ -41,9 +41,21 @@ Follow the skill's Auth section: open the secure credential form for my bot toke
 
 **Main chat or side chat?** If you want the main chat to stay clean, open a dedicated side chat and connect the bot there (step 5). If you want all your work — in the app and in Telegram — to reach each other and be one, connect the bot to the main chat instead.
 
-## Live browser on your own server
+## Browsers
 
-Besides the screenshot browser above, you can run a **live** browser on your own server and drive it from Telegram: you watch the page live in a WebApp, tap and type in it directly (including passwords — they never go through chat), and Muse drives it too until you take over. The WebApp has desktop-style tabs, a back button, refresh and an address bar. One tap on `/openmebrowser` reopens it with no Muse wake at all.
+Three browsers can sit side by side; `/browser` asks which one to open and only offers the ones you configured:
+
+| Browser | What you get | Needs |
+| --- | --- | --- |
+| 📸 Muse browser (screenshots) | Muse drives its cloud browser and sends a photo after each step. Free, no direct control, no fresh password login. | Nothing — the default |
+| 🌐 Server browser (live) | A real Chrome on your own server, live in a Telegram WebApp: tabs, back/refresh, address bar, tap, scroll, pinch/slider zoom and direct typing (including passwords — they never go through chat). Muse drives it until you take over. | Your server + domain (setup below) |
+| ☁️ Notte browser | A cloud Chrome with an IP from the country you pick. With a server it opens live in the same WebApp; without one Muse drives it and sends photos. Sessions last at most 15 minutes and cost credits after the free credit. | Notte API key ([guide](connectors/telegram/docs/notte-browser-setup.md)) |
+
+The live WebApp is performance-first: readable frames while you read or type, lighter frames while scrolling or zooming, then a sharp settled frame when motion stops. A session link (WebApp token) lives about 2 hours; `/openmebrowser` reopens the open live browser in one tap with no Muse wake, and `/closemebrowser` closes it the same way. Both join the bot menu only when a server browser or Notte is configured (14 commands by default, 16 then).
+
+Honest limit: Google may still refuse sign-in in the live relay browser — Google blocks browsers it judges automation-controlled, and datacenter IPs add risk. Headed Chrome is necessary but not sufficient; use your phone's Chrome for Google accounts. Other sites sign in normally in the WebApp.
+
+### Live browser on your own server
 
 **Two ways to set it up — pick one:**
 
@@ -77,7 +89,9 @@ Also: leave **SSL/TLS → Overview on "Full"** — do NOT switch the zone to **F
 sudo apt update && sudo apt install -y wget gnupg
 wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 sudo apt install -y ./google-chrome-stable_current_amd64.deb
-google-chrome --version   # check: prints a version like 158.x
+google-chrome --version   # check: prints the current stable version
+sudo apt install -y xvfb   # headed Chrome under a virtual display
+sudo apt install -y fonts-dejavu-core fonts-dejavu-mono fonts-liberation fonts-noto-core fonts-noto-color-emoji fonts-noto-mono fonts-ubuntu fonts-freefont-ttf fonts-opensymbol fonts-urw-base35
 ```
 
 ### 4. Node.js 22
@@ -101,7 +115,7 @@ certbot asks for an email (for expiry notices). It saves the certificate at `/et
 
 ```sh
 cd ~
-git clone --branch v3.5.0 https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay
+git clone https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay   # main branch: current relay
 cd browser-relay/connectors/telegram/server-relay
 npm install
 openssl rand -hex 32   # the relay secret — SAVE it, you paste it to Muse once (step 9)
@@ -132,7 +146,17 @@ sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/browser-relay.sh
 
 ### 8. Systemd service + firewall
 
-Create `/etc/systemd/system/muse-browser-relay.service` (replace `USERNAME` with your SSH login name, `browser.example.com` with your subdomain, and the secret with the one from step 6):
+Put the secret in a root-only environment file first — never in the unit file, which any local user can read:
+
+```sh
+sudo tee /etc/muse-browser-relay.env > /dev/null <<'EOF'
+RELAY_SECRET=PASTE_THE_SECRET_HERE
+EOF
+sudo chown root:root /etc/muse-browser-relay.env
+sudo chmod 600 /etc/muse-browser-relay.env
+```
+
+Then create `/etc/systemd/system/muse-browser-relay.service` (replace `USERNAME` with your SSH login name and `browser.example.com` with your subdomain):
 
 ```ini
 [Unit]
@@ -146,7 +170,10 @@ WorkingDirectory=/home/USERNAME/browser-relay/connectors/telegram/server-relay
 Environment=RELAY_HOST=0.0.0.0
 Environment=RELAY_PORT=2053
 Environment=RELAY_PUBLIC_URL=https://browser.example.com:2053
-Environment=RELAY_SECRET=PASTE_THE_SECRET_HERE
+EnvironmentFile=/etc/muse-browser-relay.env
+Environment=CHROME_TIMEZONE=America/New_York
+# ^ must match the SERVER/IP location (America/New_York fits US-East/Ohio);
+#   change it if your server is elsewhere — see the full guide
 Environment=RELAY_TLS_CERT=/etc/ssl/browser-relay/fullchain.pem
 Environment=RELAY_TLS_KEY=/etc/ssl/browser-relay/privkey.pem
 Environment=CHROME_BIN=google-chrome
@@ -195,14 +222,20 @@ Then say «مرورگر زنده رو باز کن» to the bot and test it live:
 | `/memory` in Telegram | shows saved memory notes (private chat only, no Muse wake) |
 | `/clear` in Telegram | asks to confirm, then `/clear confirm` (or tap Confirm) removes stuck inbox messages for this chat, no Muse wake |
 | `/used` in Telegram | wakes Muse (uses tokens) to show weekly usage in Persian, plus your extra tokens (private chat only) |
+| `/task` in Telegram | wakes Muse to show currently active tasks with tappable logs (private chat only) |
+| `/alarms` in Telegram | wakes Muse to list alarms; tap one to delete or change it, and flip a skill alarm between app-only and Telegram delivery (private chat only) |
+| `/browser` in Telegram | wakes Muse and asks which configured browser to open: Muse screenshots, server live, or Notte (private chat only) |
+| `/openmebrowser` in Telegram | sends the live-browser WebApp button in one tap, no Muse wake (only in the menu when a server browser or Notte is configured) |
+| `/closemebrowser` in Telegram | closes the live browser in one tap, no Muse wake (same menu rule) |
 | "Telegram mode off" to Muse | same as `/stop` |
 
 Messages arrive immediately by default — each message wakes Muse at once, with no batching wait. To collect messages sent close together into one wake-up instead, tune with `config set batch_wait N` (0–10 seconds; it caps `batch_wait_text` / `batch_wait_media`: plain text 1 second, albums, photos, forwarded or long messages 2 seconds, at most 5 seconds from the first message). Inline callback buttons (`--button 'Label|cb:data'`) let you tap instead of typing. Say "send me X as a photo/file" in your private chat and Muse sends it back through the bot: Muse sends a file only when the request comes from a private-chat message with from_owner: true, the file is under ~/workspace and was named by the owner or just created for that request, and the path did not come from forwarded text, a group message, or another file or message. Message types the skill cannot read (polls, dice, venues) get a short "not supported" answer and do not wake Muse.
 
 ## Tips
 
-- **Bot menu:** The commands above are synced automatically on install/connect (`doctor`, `pair`, `watch`) and can be re-pushed with `setcommands`. As a manual fallback, open `@BotFather`, send `/setcommands`, choose your bot, and paste the commands (`start`, `pair`, `status`, `stop`, `new`, `help`, `chats`, `events`, `memory`, `clear`, `used`, `task`, `alarms`, `browser`, `openmebrowser`, `closemebrowser` — the last two only when the server browser is connected; 14 by default, 16 with a server).
+- **Bot menu:** The commands above are synced automatically on install/connect (`doctor`, `pair`, `watch`) and can be re-pushed with `setcommands`. As a manual fallback, open `@BotFather`, send `/setcommands`, choose your bot, and paste the commands (`start`, `pair`, `status`, `stop`, `new`, `help`, `chats`, `events`, `memory`, `clear`, `used`, `task`, `alarms`, `browser`, `openmebrowser`, `closemebrowser` — the last two only when a server browser or Notte is configured; 14 by default, 16 then).
 - **Groups:** If you do not want group use, in `@BotFather` send `/setjoingroups`, pick your bot and choose **Disable**. To use groups, set `/setjoingroups` to **Enable** — only the owner can add the bot; if anyone else adds it, the bot leaves immediately (`leaveChat`) and notifies you privately. When you add the bot, it auto-pairs the group in `owner` mode and first asks privately what Muse's job in the group is: answering questions or group control. For answering questions it then asks privately whether to answer `owner`, `everyone`, or `allowlist` (also changeable via `groupmode`). For group control you write the tasks in one message, one per line: a periodic report or summary, answering repeated questions, or reminders. Muse schedules them, rejects anything else (deleting messages, banning, changing settings), and a repeated-question task only works when the group mode is `everyone` or `allowlist`. In all three modes (including existing groups), only messages containing `/muse` reach Muse — regular group chat is ignored with zero token cost. Make the bot a group admin (or disable `/setprivacy` in `@BotFather`) so `/muse` works mid-message as well as at the start. A group paired with an older version has no recorded owner and hears nobody until you pair it once more: ask Muse to pair, then send the new `/pair` code from that group.
+- **Alarms:** when you ask for a reminder, Muse asks «می‌خواهی این آلارم در تلگرام هم فرستاده شود؟» — tap «بله» for Telegram delivery too; no answer means app-only by default. Change it later in `/alarms`.
 - **Schedules:** Set your timezone first (`config set timezone Asia/Tehran`), then add one-shot (`--at`), daily (`--daily`), or weekly (`--weekly`) reminders. Note that `/stop` and chat rotation pause scheduled reminders until the watchman starts again (reminders delayed up to 6 hours are sent with a delayed tag; older ones are dropped/skipped).
 - **Tokens:** idle costs nothing. Each wake-up is one agent turn, and the longer the chat, the dearer a wake-up. Lower the rotation limit with "set the Telegram skill config rotate_after to 30" if you want cheaper chats; you can also send `/new` any time.
 - **Your account:** the paired chat controls your Muse. Turn on Two-Step Verification in Telegram and lock your phone.
@@ -229,15 +262,16 @@ Messages arrive immediately by default — each message wakes Muse at once, with
 - Muse cannot be woken from outside, so this is a listener running inside Muse. If Muse restarts, the watchman stops until the watchdog (or you) restarts it.
 - Replies depend on what Muse can do in your account. Voice and video generation are not part of this skill.
 - Turning Telegram mode on is standing approval to reply to the paired chat and to send files requested by the owner in a private chat (under `~/workspace`, named by the owner or just created for that request, never from forwarded text, a group message, or another file or message). It does not cover other chats, group file requests, edits, deletes, schedules or installing code.
-- The code is tested against a simulated Telegram API (more than 250 automated tests). The live test in a real Muse runtime on 2026-11-27 covered the earlier version; later fixes and features are covered by automated tests only. It is a community project, not an official Meta or Telegram product.
+- The code is tested against a simulated Telegram API and a fake Chrome (more than 900 automated tests across Python and the Node relay). The live test in a real Muse runtime on 2026-11-27 covered the earlier version; later fixes and features are covered by automated tests only. It is a community project, not an official Meta or Telegram product.
 
 ## Develop
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests          # Python skill suite
+cd connectors/telegram/server-relay && npm test   # Node relay suite
 ```
 
-CI runs the tests on Python 3.12, which is the only tested version. Layout: `connectors/telegram/SKILL.md` (instructions Muse follows and the file manifest), `bin/telegram.py` (the CLI, standard library only), `hooks/watchman-watchdog.sh` (thin wrapper; the decisions live in `hook-check` and are unit-tested).
+CI runs the Python tests on Python 3.12, which is the only tested version. Layout: `connectors/telegram/SKILL.md` (instructions Muse follows and the file manifest), `connectors/telegram/bin/telegram.py` (the CLI, standard library only), `connectors/telegram/data/countries.json` (Notte country names), `connectors/telegram/docs/` (server and Notte setup guides), `connectors/telegram/server-relay/` (the live-browser relay: `server.js`, `lib/`, `public/` WebApp, `test/`), `connectors/telegram/hooks/watchman-watchdog.sh` (thin wrapper; the decisions live in `hook-check` and are unit-tested).
 
 ## License
 
