@@ -830,7 +830,7 @@ test("tabs: screencast frames come only from the active tab", async () => {
   ws.close();
 });
 
-test("screencast runs at full frame rate, small frames, quality kept high", async () => {
+test("row 74: screencast is 896x630 q65, ack-paced (maxFramesInFlight 1)", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession(BASE_A, "https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
@@ -840,9 +840,10 @@ test("screencast runs at full frame rate, small frames, quality kept high", asyn
   const start = await waitFor(() => fake.calls.find((c) =>
     c.method === "Page.startScreencast" && c.target === tabId));
   assert.equal(start.params.everyNthFrame, 1);
-  assert.equal(start.params.quality, 60);
-  assert.equal(start.params.maxWidth, 720);
-  assert.equal(start.params.maxHeight, 506);
+  assert.equal(start.params.quality, 65);
+  assert.equal(start.params.maxWidth, 896);
+  assert.equal(start.params.maxHeight, 630);
+  assert.equal(start.params.maxFramesInFlight, 1);
   ws.close();
 });
 
@@ -864,7 +865,14 @@ test("a slow viewer is not force-fed stale frames", async () => {
   slow.ws._socket.pause();
   const slowBefore = slow.messages.filter((m) => m.type === "frame").length;
   const fastBefore = fast.messages.filter((m) => m.type === "frame").length;
-  for (let i = 0; i < 120; i++) fake.emitFrame(tabId, 65536);
+  // Row 74: real frames arrive ack-paced (~50ms apart), never as
+  // a 120-frame burst; emit spaced so the fast viewer's socket
+  // drains between frames exactly as it does live, while the
+  // paused viewer's buffers still fill and force drops.
+  for (let i = 0; i < 120; i++) {
+    fake.emitFrame(tabId, 65536);
+    await new Promise((r) => setTimeout(r, 10));
+  }
   await new Promise((r) => setTimeout(r, 2500));
   const slowGot = slow.messages.filter((m) => m.type === "frame").length - slowBefore;
   const fastGot = fast.messages.filter((m) => m.type === "frame").length - fastBefore;
@@ -1647,4 +1655,33 @@ test("with TRUST_PROXY=1 a forwarded header is believed (row 12)", async () => {
   } finally {
     relay.kill("SIGTERM");
   }
+});
+
+// Row 74 ack pacing: frames are forwarded immediately, but acks
+// (which let Chrome generate the next frame) are paced to the
+// interacting cap, so a repainting page cannot drive encode at
+// display rate. 20 frames emitted at once must not produce 20
+// acks at once.
+test("row 74: screencast acks are paced, frames are not delayed", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession(BASE_A, "https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  const { ws, messages } = connectViewer(
+    BASE_A, created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  await waitFor(() => fake.calls.find((c) =>
+    c.method === "Page.startScreencast" && c.target === tabId));
+  const acks = () => fake.calls.filter((c) =>
+    c.method === "Page.screencastFrameAck" && c.target === tabId).length;
+  const acksBefore = acks();
+  const framesBefore = messages.filter((m) => m.type === "frame").length;
+  for (let i = 0; i < 20; i++) fake.emitFrame(tabId);
+  await new Promise((r) => setTimeout(r, 120));
+  const framesGot = messages.filter((m) => m.type === "frame").length
+    - framesBefore;
+  assert.equal(framesGot, 20, "frames must forward without pacing delay");
+  const acksGot = acks() - acksBefore;
+  assert.ok(acksGot <= 4,
+    `20 frames produced ${acksGot} acks in 120ms — ack pacing is not capping generation`);
+  ws.close();
 });

@@ -106,6 +106,13 @@ test("Fetch.enable is sent for every new tab", async () => {
   await createSession(BASE, "https://www.google.com");
   const after = fake.calls.filter((c) => c.method === "Fetch.enable").length;
   assert.equal(after - before, 2);
+  // Row 74: only http(s) is paused — data:/blob: cannot reach the
+  // network and pausing them was pure latency. Every http(s)
+  // request still pauses for the guard.
+  const enable = fake.calls.filter((c) => c.method === "Fetch.enable").at(-1);
+  assert.deepEqual(
+    enable.params.patterns.map((p) => p.urlPattern).sort(),
+    ["http://*", "https://*"]);
 });
 
 // The happy path must not break: a normal in-page request to a public

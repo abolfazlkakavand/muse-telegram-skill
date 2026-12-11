@@ -59,7 +59,7 @@ function spawnRelay(port, chromePort, extraEnv) {
   const argvFile = path.join(dir, "argv.txt");
   const recorder = path.join(dir, "chrome-recorder.sh");
   fs.writeFileSync(recorder,
-    `#!/bin/sh\necho "$@" > ${argvFile}\necho "DISPLAY=$DISPLAY" >> ${argvFile}\necho "TZ=$TZ" >> ${argvFile}\nsleep 30\n`);
+    `#!/bin/sh\necho "$@" > ${argvFile}\necho "DISPLAY=$DISPLAY" >> ${argvFile}\necho "TZ=$TZ" >> ${argvFile}\necho "LIBGL_ALWAYS_SOFTWARE=$LIBGL_ALWAYS_SOFTWARE" >> ${argvFile}\necho "LP_NUM_THREADS=$LP_NUM_THREADS" >> ${argvFile}\nsleep 30\n`);
   fs.chmodSync(recorder, 0o755);
   const child = spawn("node", ["server.js"], {
     cwd: RELAY_DIR,
@@ -167,8 +167,9 @@ test("row 72: headed by default — Xvfb spawned, no --headless, DISPLAY set", a
   const fakeXvfb = path.join(dir, "Xvfb");
   // Unique display number so a real Xvfb on :99 cannot collide.
   const display = ":187";
+  const xvfbArgvFile = path.join(dir, "xvfb-argv.txt");
   fs.writeFileSync(fakeXvfb,
-    "#!/bin/sh\nmkdir -p /tmp/.X11-unix\ntouch /tmp/.X11-unix/X187\nsleep 30\n");
+    `#!/bin/sh\necho "$@" > ${xvfbArgvFile}\nmkdir -p /tmp/.X11-unix\ntouch /tmp/.X11-unix/X187\nsleep 30\n`);
   fs.chmodSync(fakeXvfb, 0o755);
   const argvFile = spawnRelay(port, 18994, {
     CHROME_HEADED: "1",
@@ -189,6 +190,17 @@ test("row 72: headed by default — Xvfb spawned, no --headless, DISPLAY set", a
   assert.match(argv, /--use-angle=gl/);
   assert.doesNotMatch(argv, /enable-unsafe-swiftshader/);
   assert.match(argv, /TZ=America\/New_York/);
+  // Row 74: --use-angle=gl alone gave no WebGL live; Mesa must be
+  // pinned to software, llvmpipe threads capped, page compositing
+  // kept off llvmpipe GL, raster threads capped for 2 vCPUs.
+  assert.match(argv, /LIBGL_ALWAYS_SOFTWARE=1/);
+  assert.match(argv, /LP_NUM_THREADS=2/);
+  assert.match(argv, /--disable-gpu-compositing/);
+  assert.match(argv, /--num-raster-threads=2/);
+  // Row 74: Xvfb is 1680x1050 (common desktop, fewer pixels than
+  // 1920x1080, still larger than the 1280x987 window).
+  const xvfbArgv = await waitForFile(xvfbArgvFile);
+  assert.match(xvfbArgv, /1680x1050x24/);
   try { fs.unlinkSync("/tmp/.X11-unix/X187"); } catch { /* ignore */ }
 });
 

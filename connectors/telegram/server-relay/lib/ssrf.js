@@ -162,7 +162,33 @@ const DNS_RETRY_DELAY_MS = 250;
 const DNS_RETRY_FAST_MS = 1500;
 
 const DNS_TIMEOUT_MS = 4000;
+// Row 74: in-flight coalescing. Every subresource request pauses
+// for this check, and a page load fires dozens of requests to the
+// same host in parallel — each used to send its own A+AAAA query
+// pair and wait for it, serialising page load behind redundant
+// DNS on a small server. Simultaneous lookups for the same host
+// now share one query. This is NOT a verdict cache: the entry is
+// deleted the moment the lookup settles, so the next request
+// resolves fresh — no stale public verdict can outlive the lookup
+// that produced it (the row-9 TOCTOU hole stays closed).
+const inFlightLookups = new Map();
 export async function resolveHost(host, { dnsServers } = {}) {
+  const serversKey = dnsServers
+    ? dnsServers.join(",")
+    : (process.env.SSRF_DNS_SERVERS || "");
+  const key = `${String(host).toLowerCase()}|${serversKey}`;
+  const existing = inFlightLookups.get(key);
+  if (existing) return existing;
+  const promise = resolveHostUncoalesced(host, { dnsServers });
+  inFlightLookups.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (inFlightLookups.get(key) === promise) inFlightLookups.delete(key);
+  }
+}
+
+async function resolveHostUncoalesced(host, { dnsServers } = {}) {
   const lookup = async () => {
     const resolver = new dns.Resolver();
     const servers = dnsServers

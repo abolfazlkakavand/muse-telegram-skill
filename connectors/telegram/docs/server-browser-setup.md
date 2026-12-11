@@ -37,7 +37,9 @@ sudo apt install -y xvfb
 # falls back to SwiftShader WebGL by itself — without Mesa, pages
 # see NO WebGL context at all, which no real desktop does. Mesa's
 # llvmpipe gives a real software GL stack (the relay launches
-# Chrome with --use-angle=gl). Do NOT use
+# Chrome with --use-angle=gl and LIBGL_ALWAYS_SOFTWARE=1 — the
+# flag alone gave no WebGL context live; the env pin is required).
+# Do NOT use
 # --enable-unsafe-swiftshader instead: it lowers Chrome's security
 # for untrusted content, and this browser signs in to accounts.
 sudo apt install -y libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libvulkan1
