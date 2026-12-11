@@ -103,6 +103,11 @@ export async function startFakeChrome(opts = {}) {
   let failNextNavigate = false;
   let failNavigateCount = 0;
   let activeElementIsTextField = false;
+  // Row 75: the focused field's real state (value + selection),
+  // so keyboard sync/edit/composition tests can read back exactly
+  // what landed in the field. Null = no field focused (the legacy
+  // boolean above still works for the older keyboard tests).
+  let fieldState = null;
   // Row 73: what the relay's fresh-tab probe sees. Default is the
   // headless shape (HeadlessChrome UA, webdriver true, no plugins,
   // no window.chrome, 800x600 screen, outer == inner), so the
@@ -192,6 +197,7 @@ export async function startFakeChrome(opts = {}) {
     "Runtime.evaluate",
     "Input.dispatchMouseEvent", "Input.dispatchTouchEvent",
     "Input.dispatchKeyEvent", "Input.insertText",
+    "Input.imeSetComposition",
     "Input.synthesizePinchGesture",
     "Emulation.setUserAgentOverride",
     "Emulation.setDeviceMetricsOverride",
@@ -339,6 +345,35 @@ export async function startFakeChrome(opts = {}) {
           ...probeTemplate,
           ...(target.geometry || HEADLESS_GEOMETRY),
         } } };
+      } else if (expr.includes("museKeyboardField")) {
+        // Row 75 field sync: value + selection, password value
+        // withheld exactly like the real page expression.
+        if (fieldState) {
+          result = { result: { value: {
+            field: fieldState.field,
+            inputType: fieldState.inputType || "",
+            password: !!fieldState.password,
+            value: fieldState.password ? null : fieldState.value,
+            valueLength: fieldState.value.length,
+            selectionStart: fieldState.selectionStart,
+            selectionEnd: fieldState.selectionEnd,
+          } } };
+        } else if (activeElementIsTextField) {
+          result = { result: { value: {
+            field: "INPUT", inputType: "text", password: false,
+            value: "", valueLength: 0,
+            selectionStart: 0, selectionEnd: 0,
+          } } };
+        } else {
+          result = { result: { value: false } };
+        }
+      } else if (expr.includes("museKeyboardSelect")) {
+        const m = /museKeyboardSelect\((\d+),(\d+)\)/.exec(expr);
+        if (m && fieldState) {
+          fieldState.selectionStart = Number(m[1]);
+          fieldState.selectionEnd = Number(m[2]);
+        }
+        result = { result: { value: true } };
       } else if (expr.includes("activeElement")) {
         result = { result: { value: activeElementIsTextField } };
       } else if (expr.includes("visualViewport")) {
@@ -638,6 +673,50 @@ export async function startFakeChrome(opts = {}) {
         } else if (type === "touchEnd" || type === "touchCancel") {
           target.pinch = null;
         }
+      }
+    } else if (method === "Input.insertText") {
+      // Replaces the field selection — or, with a composition
+      // open, the provisional composition range (CDP insertText
+      // commits the composition; it does not append after it).
+      if (fieldState) {
+        const comp = fieldState.composition;
+        const a = comp ? comp.start
+          : (fieldState.selectionStart ?? fieldState.value.length);
+        const b = comp ? comp.end
+          : (fieldState.selectionEnd ?? a);
+        fieldState.composition = null;
+        fieldState.value = fieldState.value.slice(0, a)
+          + (params.text || "") + fieldState.value.slice(b);
+        fieldState.selectionStart = a + (params.text || "").length;
+        fieldState.selectionEnd = fieldState.selectionStart;
+      }
+    } else if (method === "Input.imeSetComposition") {
+      if (fieldState) {
+        const a = params.replacementStart
+          ?? fieldState.selectionStart ?? fieldState.value.length;
+        const b = params.replacementEnd
+          ?? fieldState.selectionEnd ?? a;
+        fieldState.value = fieldState.value.slice(0, a)
+          + (params.text || "") + fieldState.value.slice(b);
+        fieldState.selectionStart = a + (params.selectionStart || 0);
+        fieldState.selectionEnd = a + (params.selectionEnd || 0);
+        fieldState.composition = params.text
+          ? { start: a, end: a + params.text.length } : null;
+      }
+    } else if (method === "Input.dispatchKeyEvent") {
+      if (fieldState && params.type === "keyDown"
+          && (params.key === "Backspace" || params.key === "Delete")) {
+        let a = fieldState.selectionStart ?? fieldState.value.length;
+        let b = fieldState.selectionEnd ?? a;
+        if (a === b) {
+          if (params.key === "Backspace" && a > 0) a -= 1;
+          if (params.key === "Delete"
+              && b < fieldState.value.length) b += 1;
+        }
+        fieldState.value = fieldState.value.slice(0, a)
+          + fieldState.value.slice(b);
+        fieldState.selectionStart = a;
+        fieldState.selectionEnd = a;
       }
     } else if (method === "Page.captureScreenshot") {
       result = { data: "AAAA" };
@@ -1025,6 +1104,14 @@ export async function startFakeChrome(opts = {}) {
     hangNextPinchGesture(n = 1) { hangPinchGestureCount += n; },
     failNextScaleRead(n = 1) { failScaleReadCount += n; },
     setActiveElementIsTextField(v) { activeElementIsTextField = Boolean(v); },
+    // Row 75: set/read the focused field's value + selection.
+    setFieldState(v) {
+      fieldState = v ? {
+        field: "INPUT", inputType: "text", password: false,
+        value: "", selectionStart: 0, selectionEnd: 0, ...v,
+      } : null;
+    },
+    getFieldState() { return fieldState ? { ...fieldState } : null; },
     // Row 73: switch the fresh-tab probe / geometry shape.
     setBrowserProbe(v) { probeTemplate = { ...HEADLESS_PROBE, ...v }; },
     setGeometry(v) { geometryTemplate = { ...HEADLESS_GEOMETRY, ...v }; },
