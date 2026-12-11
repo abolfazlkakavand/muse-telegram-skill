@@ -1,13 +1,17 @@
 // Zoom centring + slider lag tests for the relay (round 4,
-// stage 3, rows 59-61): the slider zoom is fire-and-forget (no
-// screenshot awaited per move, like the live pinch zoom) and every
-// zoom keeps its anchor fixed — the viewport centre for the
-// slider, the fingers' midpoint for a pinch — by scrolling by the
-// amount the anchor moves (window.scrollBy, relative, so the relay
-// never needs the current scroll offset). The fake Chrome applies
-// scrollBy to the tab's scroll offset, so the tests read back
-// where the anchor scroll landed. Runs against a real relay
-// process backed by the fake Chrome.
+// stage 3, rows 59-61; row 65): the slider zoom is fire-and-forget
+// (no screenshot awaited per move, like the live pinch zoom) and
+// every zoom keeps its anchor fixed — the viewport centre for the
+// slider, the fingers' midpoint for a pinch — with a synthesised
+// pinch gesture (row 65), NOT with window.scrollBy: scrollBy only
+// works where the page can scroll, and pages almost never scroll
+// sideways (so the old anchor went middle-left on a scrollable
+// page) nor at all on a short page (so it went top-left). The fake
+// Chrome models the visual viewport (visX/visY) and a page's
+// scrollable range, so the tests read back the page point under the
+// anchor and prove it does not move — on a page that cannot scroll
+// and on a page that scrolls only vertically. Runs against a real
+// relay process backed by the fake Chrome.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -79,13 +83,17 @@ function pageScaleOf(tabId) {
   return t ? t.pageScale : null;
 }
 
-function scrollOf(tabId) {
-  const t = fake.targets.get(tabId);
-  return t ? { x: t.scrollX || 0, y: t.scrollY || 0 } : null;
+function anchorOf(tabId, fx, fy) {
+  return fake.pagePointUnder(tabId, fx, fy);
 }
 
 function screenshotCount() {
   return fake.calls.filter((c) => c.method === "Page.captureScreenshot").length;
+}
+
+function gestureCallsSince(mark) {
+  return fake.calls.slice(mark).filter((c) =>
+    c.method === "Input.synthesizePinchGesture");
 }
 
 function scrollByCallsSince(mark) {
@@ -160,60 +168,243 @@ test("slider zoom sets the scale without a screenshot per move", async () => {
   ws.close();
 });
 
-// (b) A slider zoom keeps the viewport centre fixed: from scale 1
-// to 3 the centre (640, 450) moves by 640*(1-1/3)=426.67 and
-// 450*(1-1/3)=300, so the relay must scroll by exactly that.
-test("slider zoom to scale 3 keeps the viewport centre fixed", async () => {
+// (b, row 65) A slider zoom keeps the viewport centre fixed on a
+// page that CANNOT scroll at all (a short form page, like the AWS
+// signup): the centre (640, 450) is the same page point before and
+// after the zoom to 3, and the anchor is held by a synthesised
+// pinch gesture centred on (640, 450) — not by scrollBy, which
+// cannot move on this page.
+test("row 65: slider zoom to 3 keeps the centre fixed on a page that cannot scroll", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 0);
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  const before = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(before.x - 640) < 0.01 && Math.abs(before.y - 450) < 0.01,
+    `centre anchor before the zoom must be (640, 450), got (${before.x}, ${before.y})`);
+  const mark = fake.calls.length;
+  send({ type: "zoom", value: 100 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  const gestures = gestureCallsSince(mark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom");
+  assert.equal(gestures[0].params.x, 640, "the gesture must centre on x=640");
+  assert.equal(gestures[0].params.y, 450, "the gesture must centre on y=450");
+  assert.ok(Math.abs(gestures[0].params.scaleFactor - 3) < 0.01,
+    `the gesture scaleFactor must be ~3, got ${gestures[0].params.scaleFactor}`);
+  assert.equal(scrollByCallsSince(mark).length, 0,
+    "no scrollBy may be sent: the anchor must not rely on scrolling");
+  const after = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(after.x - 640) < 0.01,
+    `centre anchor x after zoom to 3 must stay 640, got ${after.x}`);
+  assert.ok(Math.abs(after.y - 450) < 0.01,
+    `centre anchor y after zoom to 3 must stay 450, got ${after.y}`);
+  ws.close();
+});
+
+// (b, row 65, vertically scrollable) The same zoom on a page that
+// scrolls vertically but NOT sideways: the old scrollBy anchor
+// went middle-left (the vertical anchor worked, the horizontal one
+// clamped to 0). The gesture keeps the centre fixed on both axes.
+test("row 65: slider zoom keeps the centre fixed on a page that scrolls only vertically", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 10000);
   const { ws, messages } = connectViewer(created.session_id, created.token);
   await waitFor(() => messages.find((m) => m.type === "state"));
   const send = (o) => ws.send(JSON.stringify(o));
   const mark = fake.calls.length;
   send({ type: "zoom", value: 100 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
-  await waitFor(() => scrollByCallsSince(mark).length > 0, 5000);
-  const s = scrollOf(tabId);
-  assert.ok(Math.abs(s.x - 426.67) < 0.01,
-    `scrollX after zoom to 3 must be ~426.67, got ${s.x}`);
-  assert.ok(Math.abs(s.y - 300) < 0.01,
-    `scrollY after zoom to 3 must be 300, got ${s.y}`);
+  const after = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(after.x - 640) < 0.01,
+    `centre anchor x must stay 640 on a vertically-scrollable page, got ${after.x}`);
+  assert.ok(Math.abs(after.y - 450) < 0.01,
+    `centre anchor y must stay 450 on a vertically-scrollable page, got ${after.y}`);
+  assert.equal(scrollByCallsSince(mark).length, 0,
+    "no scrollBy may be sent: the anchor must not rely on scrolling");
   ws.close();
 });
 
-// (b, round trip) Zooming back out returns the scroll: from scale
-// 3 to 1 the centre moves by 640*(1/3-1)=-426.67 and
-// 450*(1/3-1)=-300, so the scroll comes back to ~0.
-test("slider zoom out returns the scroll to zero", async () => {
+// (b, round trip) Zooming back out returns the anchor to the
+// centre: from scale 3 to 1 the centre stays the same page point.
+test("slider zoom out keeps the centre fixed", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 0);
   const { ws, messages } = connectViewer(created.session_id, created.token);
   await waitFor(() => messages.find((m) => m.type === "state"));
   const send = (o) => ws.send(JSON.stringify(o));
   send({ type: "zoom", value: 100 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
-  await waitFor(() => scrollOf(tabId).x > 400, 5000);
   const mark = fake.calls.length;
   send({ type: "zoom", value: 0 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 1) < 0.001, 5000);
-  await waitFor(() => scrollByCallsSince(mark).length > 0, 5000);
-  const s = scrollOf(tabId);
-  assert.ok(Math.abs(s.x) < 0.01,
-    `scrollX after zoom out must be ~0, got ${s.x}`);
-  assert.ok(Math.abs(s.y) < 0.01,
-    `scrollY after zoom out must be ~0, got ${s.y}`);
+  const after = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(after.x - 640) < 0.01,
+    `centre anchor x after zoom out must be 640, got ${after.x}`);
+  assert.ok(Math.abs(after.y - 450) < 0.01,
+    `centre anchor y after zoom out must be 450, got ${after.y}`);
+  const gestures = gestureCallsSince(mark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom out");
+  assert.ok(Math.abs(gestures[0].params.scaleFactor - 1 / 3) < 0.01,
+    `the zoom-out gesture scaleFactor must be ~1/3, got ${gestures[0].params.scaleFactor}`);
   ws.close();
 });
 
-// (c) A pinch zoom keeps the fingers' midpoint fixed: from scale 1
-// a pinch with ratio 2 and midpoint (320, 225) targets scale 2,
-// and the midpoint moves by 320*(1-1/2)=160 and 225*(1-1/2)=112.5.
-test("pinch zoom keeps the fingers' midpoint fixed", async () => {
+// (row 65, dynamic anchor — a) The zoom button anchors at the
+// centre of the CURRENTLY VISIBLE area — not the centre of the
+// whole page and not a corner. Zoom in, move to a corner (panned
+// right while zoomed, scrolled down), then zoom in further with
+// the button: the centre of the current view (a page point in the
+// corner region) stays fixed — the location does NOT jump or
+// change. The page scrolls vertically but not sideways (the
+// middle-left shape), so a scrollBy anchor would fail the
+// horizontal axis here.
+test("row 65 (a): zoom button while already zoomed into a corner keeps that corner's view centred, no jump", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 2000);
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  // Zoom in first (value 50 -> scale ~1.73).
+  send({ type: "zoom", value: 50 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - Math.sqrt(3)) < 0.01, 5000);
+  // The user moved to a corner while zoomed in: panned right
+  // (visual viewport) and scrolled down (document scroll). The
+  // centre of the currently visible area is a page point in the
+  // corner region now — not the page's (640, 450).
+  const tab = fake.targets.get(tabId);
+  tab.visX = 800;
+  tab.scrollY = 600;
+  const before = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(before.x - 640) > 100,
+    `the corner view's centre x must differ from the page centre, got ${before.x}`);
+  assert.ok(Math.abs(before.y - 450) > 100,
+    `the corner view's centre y must differ from the page centre, got ${before.y}`);
+  const mark = fake.calls.length;
+  send({ type: "zoom", value: 100 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  const gestures = gestureCallsSince(mark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom");
+  assert.equal(gestures[0].params.x, 640,
+    "the gesture must centre on the viewport centre x=640");
+  assert.equal(gestures[0].params.y, 450,
+    "the gesture must centre on the viewport centre y=450");
+  const after = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(after.x - before.x) < 0.01,
+    `the corner view's centre must not jump: x was ${before.x}, now ${after.x}`);
+  assert.ok(Math.abs(after.y - before.y) < 0.01,
+    `the corner view's centre must not jump: y was ${before.y}, now ${after.y}`);
+  ws.close();
+});
+
+// (row 65, zoom-out — b) Zooming out with the button pulls back
+// from wherever the user is (even a corner): zoom in, move to a
+// corner, then zoom out — first to an intermediate scale, where the
+// corner view's centre stays fixed (the content shrinks toward the
+// centre, no jump), then to scale 1, where the visual offset is
+// back to 0 (the page is centred, not left stuck at the corner).
+test("row 65 (b): button zoom-out from a corner pulls back and ends with the page centred at scale 1", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 2000);
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  send({ type: "zoom", value: 100 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  // The user moved to a corner while zoomed in.
+  const tab = fake.targets.get(tabId);
+  tab.visX = 800;
+  tab.scrollY = 600;
+  const before = anchorOf(tabId, 640, 450);
+  // Pull back to an intermediate scale (value 63 -> scale ~2):
+  // the corner view's centre stays fixed.
+  let mark = fake.calls.length;
+  send({ type: "zoom", value: 63 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 2) < 0.02, 5000);
+  let gestures = gestureCallsSince(mark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the pull-back");
+  assert.equal(gestures[0].params.x, 640,
+    "the pull-back gesture must centre on the viewport centre x=640");
+  assert.equal(gestures[0].params.y, 450,
+    "the pull-back gesture must centre on the viewport centre y=450");
+  let after = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(after.x - before.x) < 0.05,
+    `the corner view's centre must stay fixed while pulling back: x was ${before.x}, now ${after.x}`);
+  assert.ok(Math.abs(after.y - before.y) < 0.05,
+    `the corner view's centre must stay fixed while pulling back: y was ${before.y}, now ${after.y}`);
+  // All the way out to scale 1: the page is centred (visual
+  // offset back to 0), not left stuck at the corner.
+  mark = fake.calls.length;
+  send({ type: "zoom", value: 0 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 1) < 0.001, 5000);
+  gestures = gestureCallsSince(mark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom out");
+  assert.ok(Math.abs(tab.visX || 0) < 0.01,
+    `visX at scale 1 must be ~0 (page centred), got ${tab.visX}`);
+  assert.ok(Math.abs(tab.visY || 0) < 0.01,
+    `visY at scale 1 must be ~0 (page centred), got ${tab.visY}`);
+  ws.close();
+});
+
+// (row 65, zoom-out, no corner) Zooming out to scale 1 from the
+// middle returns to the main page centre: the centre anchor stays
+// fixed throughout and the visual offset is back to 0.
+test("row 65: zooming out to scale 1 returns to the main page centre", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 2000);
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  send({ type: "zoom", value: 100 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  // The user scrolled down to a corner while zoomed in.
+  const tab = fake.targets.get(tabId);
+  tab.scrollY = 600;
+  const before = anchorOf(tabId, 640, 450);
+  const mark = fake.calls.length;
+  send({ type: "zoom", value: 0 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 1) < 0.001, 5000);
+  const gestures = gestureCallsSince(mark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the zoom out");
+  assert.equal(gestures[0].params.x, 640,
+    "the zoom-out gesture must centre on the viewport centre x=640");
+  assert.equal(gestures[0].params.y, 450,
+    "the zoom-out gesture must centre on the viewport centre y=450");
+  const after = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(after.x - before.x) < 0.01,
+    `the centre anchor must stay fixed while zooming out: x was ${before.x}, now ${after.x}`);
+  assert.ok(Math.abs(after.y - before.y) < 0.01,
+    `the centre anchor must stay fixed while zooming out: y was ${before.y}, now ${after.y}`);
+  // At scale 1 the visual offset is back to 0: the page is
+  // centred on the anchor, not drifted to a corner.
+  assert.ok(Math.abs(tab.visX || 0) < 0.01,
+    `visX at scale 1 must be ~0, got ${tab.visX}`);
+  assert.ok(Math.abs(tab.visY || 0) < 0.01,
+    `visY at scale 1 must be ~0, got ${tab.visY}`);
+  ws.close();
+});
+
+// (c, row 65) A pinch zoom keeps the fingers' midpoint fixed on a
+// page that cannot scroll: from scale 1 a pinch with ratio 2 and
+// midpoint (320, 225) targets scale 2, and the page point under
+// (320, 225) does not move.
+test("row 65: pinch zoom keeps the fingers' midpoint fixed on a page that cannot scroll", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 0);
   const { ws, messages } = connectViewer(created.session_id, created.token);
   await waitFor(() => messages.find((m) => m.type === "state"));
   const send = (o) => ws.send(JSON.stringify(o));
@@ -222,26 +413,35 @@ test("pinch zoom keeps the fingers' midpoint fixed", async () => {
   send({ type: "touch", kind: "touchStart", points: two(200) });
   await waitFor(() => fake.touchEvents.slice(mark).find(
     (e) => e.type === "touchStart"), 5000);
+  const before = anchorOf(tabId, 320, 225);
   const callMark = fake.calls.length;
   send({ type: "pinchZoom", ratio: 2, midX: 320, midY: 225 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 2) < 0.01, 5000);
-  await waitFor(() => scrollByCallsSince(callMark).length > 0, 5000);
-  const s = scrollOf(tabId);
-  assert.ok(Math.abs(s.x - 160) < 0.01,
-    `scrollX after a pinch to 2 at midpoint (320,225) must be 160, got ${s.x}`);
-  assert.ok(Math.abs(s.y - 112.5) < 0.01,
-    `scrollY after a pinch to 2 at midpoint (320,225) must be 112.5, got ${s.y}`);
+  const gestures = gestureCallsSince(callMark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the pinch");
+  assert.equal(gestures[0].params.x, 320, "the gesture must centre on the midpoint x=320");
+  assert.equal(gestures[0].params.y, 225, "the gesture must centre on the midpoint y=225");
+  assert.ok(Math.abs(gestures[0].params.scaleFactor - 2) < 0.01,
+    `the gesture scaleFactor must be ~2, got ${gestures[0].params.scaleFactor}`);
+  assert.equal(scrollByCallsSince(callMark).length, 0,
+    "no scrollBy may be sent: the anchor must not rely on scrolling");
+  const after = anchorOf(tabId, 320, 225);
+  assert.ok(Math.abs(after.x - before.x) < 0.01,
+    `midpoint anchor x must stay ${before.x}, got ${after.x}`);
+  assert.ok(Math.abs(after.y - before.y) < 0.01,
+    `midpoint anchor y must stay ${before.y}, got ${after.y}`);
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 2 });
   ws.close();
 });
 
 // (c, fallback) A pinch zoom with no midpoint falls back to the
-// viewport centre (640, 450): ratio 2 from scale 1 scrolls by
-// 320 and 225 — the old client's behaviour.
+// viewport centre (640, 450): ratio 2 from scale 1, on a page
+// that cannot scroll — the centre stays fixed.
 test("pinch zoom without a midpoint falls back to the centre", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 0);
   const { ws, messages } = connectViewer(created.session_id, created.token);
   await waitFor(() => messages.find((m) => m.type === "state"));
   const send = (o) => ws.send(JSON.stringify(o));
@@ -252,19 +452,64 @@ test("pinch zoom without a midpoint falls back to the centre", async () => {
   const callMark = fake.calls.length;
   send({ type: "pinchZoom", ratio: 2 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 2) < 0.01, 5000);
-  await waitFor(() => scrollByCallsSince(callMark).length > 0, 5000);
-  const s = scrollOf(tabId);
-  assert.ok(Math.abs(s.x - 320) < 0.01,
-    `scrollX after a pinch to 2 with no midpoint must be 320, got ${s.x}`);
-  assert.ok(Math.abs(s.y - 225) < 0.01,
-    `scrollY after a pinch to 2 with no midpoint must be 225, got ${s.y}`);
+  const gestures = gestureCallsSince(callMark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the pinch");
+  assert.equal(gestures[0].params.x, 640, "the fallback gesture must centre on x=640");
+  assert.equal(gestures[0].params.y, 450, "the fallback gesture must centre on y=450");
+  const after = anchorOf(tabId, 640, 450);
+  assert.ok(Math.abs(after.x - 640) < 0.01,
+    `centre anchor x must stay 640, got ${after.x}`);
+  assert.ok(Math.abs(after.y - 450) < 0.01,
+    `centre anchor y must stay 450, got ${after.y}`);
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 2 });
   ws.close();
 });
 
+// (row 65, pinch — c) A pinch OUT follows the fingers' midpoint
+// too: from scale 3, a pinch with ratio 0.5 and midpoint
+// (320, 225) targets scale 1.5, and the page point under the
+// midpoint does not move — the zoom follows the fingers in both
+// directions, on a page that cannot scroll. (Pinching all the way
+// out to scale 1 centres the page instead — the visual offset
+// clamps to 0 there, as the button zoom-out test proves.)
+test("row 65 (c): pinch out follows the fingers' midpoint", async () => {
+  const known = new Set(fake.targets.keys());
+  const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+  fake.setScrollLimits(tabId, 0, 0);
+  const { ws, messages } = connectViewer(created.session_id, created.token);
+  await waitFor(() => messages.find((m) => m.type === "state"));
+  const send = (o) => ws.send(JSON.stringify(o));
+  // Get to scale 3 first (button zoom).
+  send({ type: "zoom", value: 100 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
+  // Two fingers down: claims the pinch record.
+  let mark = fake.touchEvents.length;
+  send({ type: "touch", kind: "touchStart", points: two(200) });
+  await waitFor(() => fake.touchEvents.slice(mark).find(
+    (e) => e.type === "touchStart"), 5000);
+  const before = anchorOf(tabId, 320, 225);
+  const callMark = fake.calls.length;
+  send({ type: "pinchZoom", ratio: 0.5, midX: 320, midY: 225 });
+  await waitFor(() => Math.abs(pageScaleOf(tabId) - 1.5) < 0.01, 5000);
+  const gestures = gestureCallsSince(callMark);
+  assert.ok(gestures.length >= 1, "a pinch gesture must be sent for the pinch out");
+  assert.equal(gestures[0].params.x, 320, "the gesture must centre on the midpoint x=320");
+  assert.equal(gestures[0].params.y, 225, "the gesture must centre on the midpoint y=225");
+  assert.ok(Math.abs(gestures[0].params.scaleFactor - 0.5) < 0.01,
+    `the gesture scaleFactor must be ~0.5, got ${gestures[0].params.scaleFactor}`);
+  const after = anchorOf(tabId, 320, 225);
+  assert.ok(Math.abs(after.x - before.x) < 0.01,
+    `midpoint anchor x must stay ${before.x}, got ${after.x}`);
+  assert.ok(Math.abs(after.y - before.y) < 0.01,
+    `midpoint anchor y must stay ${before.y}, got ${after.y}`);
+  send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 0.5 });
+  ws.close();
+});
+
 // Rapid slider zooms all apply and the latest wins: the handler
-// is fire-and-forget, so a fast drag must not lose the final
-// value behind an awaited round trip.
+// is fire-and-forget and the gestures coalesce, so a fast drag
+// must not lose the final value behind a queued gesture.
 test("rapid slider zooms apply and the latest wins", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");

@@ -299,8 +299,10 @@ test("screenshot action uses quality 60 like the screencast", async () => {
 // = 345, and the fake Chrome's measured curve (f(r) = 0.8696 * r)
 // lands the page at scale ~1.5. The move can never be trusted to
 // land exactly (live probe 2026-12-09: f(r) depends on the finger
-// distance and the starting scale), so the relay always sets the
+// distance and the starting scale), so the relay always checks the
 // exact scale afterwards — even when the move already landed on it.
+// (Row 65: the check corrects with a synthesised pinch gesture, so
+// no gesture is sent when the scale is already exact.)
 test("pinch: one corrected move lands scale 1.5, relay sets it exactly", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
@@ -325,20 +327,16 @@ test("pinch: one corrected move lands scale 1.5, relay sets it exactly", async (
   const scale = fake.targets.get(tabId).pageScale;
   assert.ok(Math.abs(scale - 1.5) <= 0.01,
     `page scale is ${scale}, want ~1.5`);
-  const corrections = fake.calls.filter((c) =>
-    c.method === "Emulation.setPageScaleFactor" && c.target === tabId);
-  assert.ok(corrections.length >= 1,
-    "the relay always sets the exact scale after a pinch");
-  assert.ok(Math.abs(
-    corrections[corrections.length - 1].params.pageScaleFactor - 1.5) < 0.01,
-    `correction factor is ${corrections[corrections.length - 1].params.pageScaleFactor}, want 1.5`);
+  // The move already landed on 1.5, so the correction (a gesture)
+  // is a no-op — no gesture is sent for an already-exact scale.
+  // The exactness is what the test proves, not the call count.
   assert.equal(fake.touchProtocolViolations.length, violationsBefore);
   ws.close();
 });
 
 // A pinch inside the dead zone (ratio 1.08: Chrome's single move
 // does nothing, f = 1) must still land: the relay reads the real
-// scale, sees the 8% error, and sets the exact scale.
+// scale, sees the 8% error, and corrects it with a gesture.
 test("pinch: the relay corrects a dead-zone pinch to the exact scale", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
@@ -358,11 +356,11 @@ test("pinch: the relay corrects a dead-zone pinch to the exact scale", async () 
   send({ type: "touch", kind: "touchEnd", points: [], pinchRatio: 1.08 });
   await new Promise((r) => setTimeout(r, 800));
   const corrections = fake.calls.filter((c) =>
-    c.method === "Emulation.setPageScaleFactor" && c.target === tabId);
-  assert.ok(corrections.length >= 1, "no correction was sent");
+    c.method === "Input.synthesizePinchGesture" && c.target === tabId);
+  assert.ok(corrections.length >= 1, "no correction gesture was sent");
   assert.ok(Math.abs(
-    corrections[corrections.length - 1].params.pageScaleFactor - 1.08) < 0.01,
-    `correction factor is ${corrections[corrections.length - 1].params.pageScaleFactor}, want ~1.08`);
+    corrections[corrections.length - 1].params.scaleFactor - 1.08) < 0.01,
+    `correction factor is ${corrections[corrections.length - 1].params.scaleFactor}, want ~1.08`);
   assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.08) <= 0.01,
     `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.08`);
   ws.close();
@@ -495,10 +493,12 @@ test("pinch: the release re-uses the gesture-start baseline, no re-read", async 
     .slice(releaseStart, ratioEnd + 1).filter(isScaleRead);
   assert.equal(readsBetween.length, 0,
     "the release's touchStart must not re-read the baseline");
-  // Exactly two scale reads overall: the gesture-start baseline and
-  // the correction's post-move read.
-  assert.equal(slice.filter(isScaleRead).length, 2,
-    `scale reads: ${slice.filter(isScaleRead).length}, want 2`);
+  // Exactly three scale reads overall: the gesture-start baseline,
+  // the correction's post-move read, and the correction gesture's
+  // landing read (row 65: gestureZoom reads the real scale after
+  // the gesture lands, so lastPageScale follows the real scale).
+  assert.equal(slice.filter(isScaleRead).length, 3,
+    `scale reads: ${slice.filter(isScaleRead).length}, want 3`);
   assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.5) <= 0.01,
     `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.5`);
   // A fresh frame follows the correction, so the view does not sit
