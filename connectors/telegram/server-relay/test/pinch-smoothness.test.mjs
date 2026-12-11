@@ -398,8 +398,14 @@ test("pinch lift: the remaining finger keeps scrolling", async () => {
     points: [{ id: 1, x: 640, y: 300 }] });
   await waitFor(() => fake.touchEvents.length >= before + 7, 5000);
   const got = fake.touchEvents.slice(before);
+  // Row 70 (bug 2): the pinch release (the touchEnd carrying a
+  // pinchRatio) is forwarded as touchCancel, not touchEnd — a
+  // touchEnd after barely-moved fingers is a TAP in Chrome, so a
+  // pinch that barely moved would tap whatever sits under the
+  // lifting finger. The plain lift (the first touchEnd, no ratio)
+  // is still a touchEnd. The re-started finger still scrolls.
   assert.deepEqual(got.map((e) => e.type), [
-    "touchStart", "touchEnd", "touchStart", "touchMove", "touchEnd",
+    "touchStart", "touchEnd", "touchStart", "touchMove", "touchCancel",
     "touchStart", "touchMove",
   ]);
   // The ends carry no points (CDP contract).
@@ -488,23 +494,27 @@ test("pinch: the release re-uses the gesture-start baseline, no re-read", async 
     && c.method === "Input.dispatchTouchEvent"
     && c.params && c.params.type === "touchStart"
     && c.params.touchPoints && c.params.touchPoints.length === 2);
+  // Row 70 (bug 2): the release (the touchEnd carrying the ratio)
+  // is forwarded as touchCancel, not touchEnd, so it never taps —
+  // find the cancel, not an end, after the re-start.
   const ratioEnd = slice.findIndex((c, i) => i > releaseStart
     && c.method === "Input.dispatchTouchEvent"
-    && c.params && c.params.type === "touchEnd");
+    && c.params && c.params.type === "touchCancel");
   assert.ok(firstEnd >= 0 && releaseStart > firstEnd && ratioEnd > releaseStart,
     "the release sequence did not arrive as expected");
   const readsBetween = slice
     .slice(releaseStart, ratioEnd + 1).filter(isScaleRead);
   assert.equal(readsBetween.length, 0,
     "the release's touchStart must not re-read the baseline");
-  // Exactly four scale reads overall: the gesture-start baseline,
-  // the correction's post-move read, the correction gesture's anchor
-  // pre-read (row 69: sendTouchPinch reads the scale to centre the
-  // CDP pinch on frame/scale), and the correction gesture's landing
-  // read (row 65: gestureZoom reads the real scale after the gesture
-  // lands, so lastPageScale follows the real scale).
-  assert.equal(slice.filter(isScaleRead).length, 4,
-    `scale reads: ${slice.filter(isScaleRead).length}, want 4`);
+  // Exactly three scale reads overall: the gesture-start baseline,
+  // the correction's post-move read, and the correction gesture's
+  // landing read (row 65: gestureZoom reads the real scale after
+  // the gesture lands, so lastPageScale follows the real scale).
+  // Row 70 (bug 3): the correction gesture's anchor pre-read is
+  // gone — sendTouchPinch takes the scale as a parameter instead
+  // of reading it, cutting one CDP round-trip per gesture.
+  assert.equal(slice.filter(isScaleRead).length, 3,
+    `scale reads: ${slice.filter(isScaleRead).length}, want 3`);
   assert.ok(Math.abs(fake.targets.get(tabId).pageScale - 1.5) <= 0.01,
     `page scale is ${fake.targets.get(tabId).pageScale}, want ~1.5`);
   // A fresh frame follows the correction, so the view does not sit
