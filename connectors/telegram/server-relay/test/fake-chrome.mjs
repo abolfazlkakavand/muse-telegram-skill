@@ -29,17 +29,23 @@ export async function startFakeChrome(opts = {}) {
   // touch state.
   const touchProtocolViolations = [];
   // Pinch zoom, as live-measured on real Chrome 158 (2026-12-08,
-  // Notte, direct CDP): a single touchMove with finger-distance
-  // ratio r scales the page by f(r) = 0.8696 * r for r > 1.1,
-  // f(r) = 1 in the dead zone r in [0.9, 1.1], and the scale never
-  // goes below 1 (a pinch-in from scale 1 does nothing). The pivot
-  // is exact. This simulation exists so the relay's pinch
-  // correction can be tested end to end.
-  const PINCH_SINGLE_MOVE_K = 0.8696;
+  // Notte, direct CDP) and re-proven live 2026-12-11: a real
+  // two-finger pinch changes the page scale in BOTH directions —
+  // pinch-in: Google 2.90 -> 1.0, example.com 2.41 -> 1.0;
+  // pinch-out: 2.90 -> 4.0. The fake models the NET effect of a
+  // relay-made pinch as the exact finger-distance ratio (the scale
+  // follows the distance), floored at 1, with only a narrow dead
+  // zone for touch slop. Real Chrome's per-move accumulation makes
+  // the exact ratio approximate (one move undershoots, many moves
+  // overshoot); the relay's correction loop + true-scale broadcast
+  // handle that residual, and the tests verify the relay logic
+  // (tracking, broadcast, anchor, no freeze, no desync) against
+  // the exact model. The old 0.8696 single-move factor is NOT used
+  // here: it describes one move in isolation, and a fixed factor
+  // would make any ratio-based correction unable to converge.
   function pinchScaleFor(r) {
-    if (r >= 0.9 && r <= 1.1) return 1;
-    if (r > 1.1) return PINCH_SINGLE_MOVE_K * r;
-    return 1; // pinch-in: from scale 1 nothing happens (floor at 1)
+    if (r >= 0.98 && r <= 1.02) return 1;
+    return r;
   }
   let startScreencastCalls = 0;
   let stopScreencastCalls = 0;
@@ -65,6 +71,12 @@ export async function startFakeChrome(opts = {}) {
   // gesture can return the STALE (pre-gesture) scale. The fake
   // applies it instantly by default, which hides this timing gap.
   const pinchGestureApplyDelayMs = Number(opts.pinchGestureApplyDelayMs || 0);
+  // Row 69: the same async-landing delay for a REAL touch pinch
+  // (two-finger dispatchTouchEvent). The relay now zooms with real
+  // touch, so the settle test drives this delay, not the synthetic
+  // gesture's. Same meaning: the scale (and visual offset) land
+  // after this delay; a read before it sees the stale scale.
+  const touchPinchApplyDelayMs = Number(opts.touchPinchApplyDelayMs || 0);
   // Row 54: simulate a Chrome that is still booting when the session
   // is handed back — new remote tabs start "loading" and only become
   // "complete" after readyAfterMs, so the relay's readiness wait has
@@ -250,7 +262,11 @@ export async function startFakeChrome(opts = {}) {
       const expr = (params && params.expression) || "";
       if (expr.includes("activeElement")) {
         result = { result: { value: activeElementIsTextField } };
-      } else if (expr.includes("visualViewport.scale")) {
+      } else if (expr.includes("visualViewport")) {
+        // The relay reads only the scale (readPageScale). The
+        // visual offset (pageLeft/pageTop) is NOT read: CDP touch
+        // points are visual-viewport-relative, so the relay never
+        // needs the offset (row 69, corrected model).
         if (failScaleReadCount > 0) {
           // Row 66: the scale read fails (CDP error) — readPageScale
           // returns null and the relay must revert to the confirmed
@@ -325,12 +341,23 @@ export async function startFakeChrome(opts = {}) {
       // centre*(1/old - 1/new); the document scroll does not move.
       // The scale factor is applied directly (unlike a touchMove
       // pinch, whose factor depends on finger distance).
+      // Row 69 (LIVE, real Chrome 158, 2026-12-11): the synthetic
+      // pinch only zooms IN. A factor < 1 — even a small step such
+      // as 0.92 — leaves the page scale UNCHANGED on Google and on
+      // example.com, so the relay no longer uses this method for
+      // zoom (it uses real touch events). The fake models that:
+      // only a factor > 1 moves the scale.
       const f = params && params.scaleFactor;
       const gx = params && params.x;
       const gy = params && params.y;
-      if (Number.isFinite(f) && f > 0) {
+      if (Number.isFinite(f) && f > 1) {
         const old = target.pageScale;
-        const next = Math.max(1, old * f);
+        // Row 69: snap a scale within float noise of 1 to exactly
+        // 1 — a zoom-out lands at 1.0000000000000002 by float
+        // arithmetic, and the exact-1 check below (which resets
+        // the visual offset) must still fire.
+        const next = Math.abs(Math.max(1, old * f) - 1) < 1e-9
+          ? 1 : Math.max(1, old * f);
         const apply = () => {
           if (Number.isFinite(gx) && Number.isFinite(gy) && next !== old) {
             target.visX = (target.visX || 0) + gx * (1 / old - 1 / next);
@@ -360,6 +387,19 @@ export async function startFakeChrome(opts = {}) {
     } else if (method === "Input.dispatchTouchEvent") {
       const tp = params.touchPoints;
       const type = params.type;
+      // Row 66 (rewired row 69): a hung pinch — Chrome never answers
+      // the pinch's gesture (and never applies the scale). The
+      // relay's gesture timeout must fire, clear inFlight, and let
+      // the next zoom through. A pinch is a 2-point touch event: a
+      // standalone pinch starts with a 2-point touchStart, a live
+      // finger pinch moves with a 2-point touchMove — either one
+      // hanging must stall the gesture the same way. A 1-point tap
+      // is never hung.
+      if ((type === "touchStart" || type === "touchMove")
+          && tp && tp.length === 2 && hangPinchGestureCount > 0) {
+        hangPinchGestureCount--;
+        return;
+      }
       if ((type === "touchEnd" || type === "touchCancel")
           && tp && tp.length > 0) {
         // The CDP contract is touchPoints: [] for an end/cancel.
@@ -386,6 +426,30 @@ export async function startFakeChrome(opts = {}) {
           target.activeTouchIds.clear();
         }
         // Simulate Chrome's pinch zoom (see pinchScaleFor above).
+        // The scale is absolute from the pinch start (startScale *
+        // factor(current distance / start distance)), and the visual
+        // offset moves so the page point under the fingers' midpoint
+        // stays fixed — the same anchor math as the synthetic
+        // gesture. Row 69: a real touch pinch zooms BOTH ways on
+        // real Chrome (pinch-in: Google 2.90 -> 1.0), so the scale
+        // follows the distance ratio in either direction (floored
+        // at 1). The landing is async when touchPinchApplyDelayMs
+        // is set (compositor lag), like the synthetic gesture's.
+        //
+        // COORDINATES (row 69, corrected — CDP docs + Browsentic):
+        // a dispatchTouchEvent point is CSS px relative to the
+        // VISUAL viewport's corner, NOT a page coordinate. So the
+        // frame point of the fingers' midpoint is (midX * scale,
+        // midY * scale) — the midpoint is already in
+        // visual-viewport CSS px and must NOT have the scroll /
+        // visual offset subtracted (the first row-69 fake did that,
+        // treating the point as a page coordinate, which cancelled
+        // the relay's equally wrong pageLeft/pageTop addition and
+        // hid both errors until the clamp broke the cancellation).
+        // The page point under the midpoint is
+        // scroll + vis + mid (the anchor), and the vis update below
+        // keeps it fixed, exactly as the synthetic gesture does
+        // with its frame centre.
         if (type === "touchStart" && tp.length === 2) {
           target.pinch = {
             startScale: target.pageScale,
@@ -396,8 +460,32 @@ export async function startFakeChrome(opts = {}) {
             && target.pinch.startDist > 0) {
           const d = Math.hypot(tp[0].x - tp[1].x, tp[0].y - tp[1].y);
           const r = d / target.pinch.startDist;
-          target.pageScale = Math.max(1,
+          const old = target.pageScale;
+          // Row 69: snap a scale within float noise of 1 to exactly
+          // 1 (see the synthetic gesture above) — otherwise the
+          // exact-1 visual-offset reset below never fires and the
+          // view is left panned at scale 1.
+          const rawNext = Math.max(1,
             target.pinch.startScale * pinchScaleFor(r));
+          const next = Math.abs(rawNext - 1) < 1e-9 ? 1 : rawNext;
+          const midX = (tp[0].x + tp[1].x) / 2;
+          const midY = (tp[0].y + tp[1].y) / 2;
+          const fx = midX * old;
+          const fy = midY * old;
+          const applyTouchPinch = () => {
+            if (next !== old) {
+              target.visX = (target.visX || 0) + fx * (1 / old - 1 / next);
+              target.visY = (target.visY || 0) + fy * (1 / old - 1 / next);
+            }
+            target.pageScale = next;
+            if (next === 1) {
+              target.visX = 0;
+              target.visY = 0;
+            }
+          };
+          if (touchPinchApplyDelayMs > 0) {
+            setTimeout(applyTouchPinch, touchPinchApplyDelayMs);
+          } else applyTouchPinch();
         } else if (type === "touchEnd" || type === "touchCancel") {
           target.pinch = null;
         }

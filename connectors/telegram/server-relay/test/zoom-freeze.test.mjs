@@ -90,9 +90,25 @@ function anchorOf(tabId, fx, fy) {
   return fake.pagePointUnder(tabId, fx, fy);
 }
 
+// Row 69: the relay zooms with REAL two-finger touch events, so a
+// "gesture" is a dispatchTouchEvent with 2 touch points in the
+// fake's CDP call log. Returns the 2-point touch events since mark
+// (a fake.calls index), each as {type, midX, midY, dist}: the
+// midpoint and finger distance in CSS px.
 function gestureCallsSince(mark) {
   return fake.calls.slice(mark).filter((c) =>
-    c.method === "Input.synthesizePinchGesture");
+    c.method === "Input.dispatchTouchEvent"
+    && Array.isArray(c.params.touchPoints)
+    && c.params.touchPoints.length === 2)
+    .map((c) => {
+      const tp = c.params.touchPoints;
+      return {
+        type: c.params.type,
+        midX: (tp[0].x + tp[1].x) / 2,
+        midY: (tp[0].y + tp[1].y) / 2,
+        dist: Math.hypot(tp[1].x - tp[0].x, tp[1].y - tp[0].y),
+      };
+    });
 }
 
 function touchCancelSince(mark) {
@@ -200,13 +216,21 @@ test("row 66: a pinch frozen at max scale recovers and a later zoom applies", as
   const { tabId, ws, send } = await newSession();
   send({ type: "zoom", value: 100 });
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 3) < 0.001, 5000);
-  fake.hangNextPinchGesture(1);
   const touchMark = fake.touchEvents.length;
   send({ type: "touch", kind: "touchStart", points: two(200) });
-  await waitFor(() => fake.touchEvents.some((e) => e.type === "touchStart"), 5000);
+  // Wait for THIS touchStart (a new one after the mark), not just
+  // any touchStart — the zoom above already sent one. Only then arm
+  // the hang, so it hangs the pinchZoom's move (the gesture), not
+  // the finger-down touchStart (row 69: a 2-point touchStart is
+  // the finger-down; the gesture is the move that follows it).
+  await waitFor(() => fake.touchEvents.slice(touchMark).find(
+    (e) => e.type === "touchStart"), 5000);
+  fake.hangNextPinchGesture(1);
   send({ type: "pinchZoom", ratio: 1.5 });
-  // The pinch gesture hangs; the timeout recovers it.
-  await waitFor(() => touchCancelSince(touchMark).length >= 1, 5000);
+  // The pinch gesture hangs; the timeout recovers it. The relay's
+  // gesture timeout is 5000ms, so the touchCancel lands just after
+  // that — the wait must be longer than the timeout it waits for.
+  await waitFor(() => touchCancelSince(touchMark).length >= 1, 8000);
   assert.equal(pageScaleOf(tabId), 3,
     "a hung pinch must not change the scale");
   // A later zoom (back to 1) still applies.

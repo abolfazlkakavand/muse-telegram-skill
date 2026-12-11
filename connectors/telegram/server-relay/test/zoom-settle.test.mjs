@@ -1,20 +1,21 @@
-// Regression test (row 67 follow-up): the REAL root cause of the
-// video's desync. Real Chrome applies a synthesised pinch gesture
-// in the compositor ASYNCHRONOUSLY — the zoom lands AFTER the CDP
-// command returns — so a scale read immediately after the gesture
-// returns the STALE pre-gesture scale. The relay used to trust that
-// first read: it set confirmed/lastPageScale to the stale value,
-// broadcast it (the client's slider snapped to the WRONG value),
-// and computed the next gesture's factor from a stale confirmed
-// scale (so a drag back to 5 did not unzoom the page — the f4
-// desync). The fake applies the scale instantly by default, which
-// hides this timing gap, so this test makes the fake apply it after
-// a delay (100ms, a realistic compositor lag). The relay must wait
-// for the scale to settle (readSettledScale) instead of trusting
-// the immediate read.
+// Regression test (row 69): the REAL root cause of the video's
+// desync. The relay used to zoom with Input.synthesizePinchGesture,
+// but live proof (2026-12-11, real Chrome 158) shows the synthetic
+// pinch zooms IN but NEVER zooms out — a factor < 1 leaves the
+// page scale unchanged on Google and on example.com, so a drag
+// back to 5 left the page at 97's zoom. The relay now zooms with
+// REAL two-finger touch events (dispatchTouchEvent), which zoom
+// both ways live (pinch-in: Google 2.90 -> 1.0). This test drives
+// the slider 97 -> 5 through the real relay + fake Chrome and
+// requires the page to actually unzoom and the slider to show 5.
 // The reconciler is DISABLED here (60s interval) so it cannot mask
 // the fix: the slider must be corrected by the gesture's own
 // broadcast, not by a later reconciler pass.
+// The async-landing delay (100ms, a realistic compositor lag) is
+// applied to the REAL touch pinch: a scale read immediately after
+// the pinch can return the STALE pre-pinch scale, so the relay
+// must wait for the scale to settle (readSettledScale) instead of
+// trusting the immediate read.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -205,7 +206,7 @@ function lastBroadcastScale(received) {
 before(async () => {
   dns = await startFakeDns(PUBLIC_TEST_DNS);
   process.env.SSRF_DNS_SERVERS = dns.address;
-  fake = await startFakeChrome({ cdpReplyDelayMs: 10, pinchGestureApplyDelayMs: APPLY_DELAY_MS });
+  fake = await startFakeChrome({ cdpReplyDelayMs: 10, touchPinchApplyDelayMs: APPLY_DELAY_MS });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-zoom-delay-"));
   relay = spawn("node", ["server.js"], {
     cwd: RELAY_DIR,
