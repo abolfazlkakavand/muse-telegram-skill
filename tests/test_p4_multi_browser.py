@@ -485,11 +485,25 @@ class TestNativeRouting(W):
                         return btn.get("text")
         return None
 
+
+    def _alive(self):
+        # Row 42: /openmebrowser checks session liveness on the relay
+        # before sending the button. The fake relay here is plain http
+        # behind an https URL (for the WebApp button), so stub that one
+        # GET as alive; everything else goes through for real.
+        real = tg._relay_request
+        def fake(st, method, path, **kw):
+            if method == "GET" and path.startswith("/sessions/"):
+                return 200, {"ok": True}
+            return real(st, method, path, **kw)
+        return mock.patch.object(tg, "_relay_request", fake)
+
     def test_server_open_sends_the_server_button(self):
         self._configure_relay()
         self._open_relay_session()
         self.run_cli("active-browser", "set", "--kind", "server")
-        code, res = self._tap("/openmebrowser")
+        with self._alive():
+            code, res = self._tap("/openmebrowser")
         self.assertEqual(code, 0)
         self.assertEqual(self._sent_button_text(), "🌐 مرورگر سرور")
         self.assertEqual(
@@ -520,7 +534,8 @@ class TestNativeRouting(W):
                      "--chat-id", "111")
         self.run_cli("active-browser", "set", "--kind", "notte",
                      "--notte-mode", "live")
-        code, res = self._tap("/openmebrowser")
+        with self._alive():
+            code, res = self._tap("/openmebrowser")
         self.assertEqual(code, 0)
         self.assertEqual(res["event"], "idle")
         self.assertEqual(self._sent_button_text(), "☁️ مرورگر Notte")
@@ -587,7 +602,8 @@ class TestNativeRouting(W):
                          "--relay", "دوم")
             self.run_cli("active-browser", "set", "--kind", "server",
                          "--relay", "دوم")
-            code, res = self._tap("/openmebrowser")
+            with self._alive():
+                code, res = self._tap("/openmebrowser")
             self.assertEqual(code, 0)
             self.assertEqual(
                 self._sent_button_url(),

@@ -370,12 +370,13 @@ class TestRelayCall(W):
         self.assertNotEqual(_RelayHandler.seen_conn[0], "close")
 
     def test_truncated_large_body_is_retried_once(self):
-        # A response cut off mid-body raises IncompleteRead; the call
-        # must treat it like a dropped connection and retry once.
+        # A response cut off mid-body raises IncompleteRead; a GET must
+        # treat it like a dropped connection and retry once. (Row 25:
+        # POSTs are never retried — they may already have run.)
         self._configure()
         _RelayHandler.truncate_once = 1
         code, res, _ = self.run_cli(
-            "server-browser", "call", "--method", "POST",
+            "server-browser", "call", "--method", "GET",
             "--path", "/sessions/x/screenshot-big")
         self.assertEqual(code, 0)
         self.assertEqual(len(res["response"]["data"]), 67000)
@@ -510,7 +511,11 @@ class TestOpenmebrowserNative(W):
         # https relay_url (like production): the real WebApp button.
         self._configure(scheme="https")
         self._open_session()
-        code, res = self._tap_openmebrowser()
+        # Row 42 liveness GET: stub it alive (fake relay is plain http
+        # behind the https URL the WebApp button needs).
+        with mock.patch.object(tg, "_relay_request",
+                               return_value=(200, {"ok": True})):
+            code, res = self._tap_openmebrowser()
         self.assertEqual(code, 0)
         self.assertEqual(res["event"], "idle")  # native: no wake
         self.assertEqual(

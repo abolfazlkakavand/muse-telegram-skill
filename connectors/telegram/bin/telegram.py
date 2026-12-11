@@ -596,12 +596,37 @@ def _valid_relay_url(value):
     if not value or len(value) > 1000 or any(c.isspace() for c in value):
         return False
     parsed = urllib.parse.urlsplit(value)
+    # Embedded credentials (user:pw@host) are never a relay address:
+    # they would be printed by relay-list/config show (row 32). A query
+    # or fragment has no meaning on a relay base URL either.
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
     if parsed.scheme == "https":
         return bool(parsed.netloc)
     if parsed.scheme == "http":
         host = (parsed.hostname or "").lower()
         return host in ("localhost", "127.0.0.1", "::1")
     return False
+
+
+def _strip_url_userinfo(value):
+    """A URL with any embedded user:password removed, for display.
+    Stored relays from before row 32 may still carry credentials in
+    the URL; no command output may print them."""
+    if not isinstance(value, str):
+        return value
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:
+        return value
+    if not (parts.username or parts.password):
+        return value
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host + (f":{parts.port}" if parts.port else "")
+    return urllib.parse.urlunsplit(
+        (parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 def _normalize_config(raw_cfg, issues):
@@ -2777,8 +2802,11 @@ def _public_config(st):
     pub = {k: cfg(st, k) for k in sorted(DEFAULT_CONFIG)}
     relays = pub.get("relays")
     if isinstance(relays, list):
-        pub["relays"] = [{"name": r["name"], "relay_url": r["relay_url"]}
+        pub["relays"] = [{"name": r["name"],
+                          "relay_url": _strip_url_userinfo(r["relay_url"])}
                          for r in relays]
+    if pub.get("relay_url"):
+        pub["relay_url"] = _strip_url_userinfo(pub["relay_url"])
     return pub
 
 
@@ -4044,12 +4072,13 @@ def _native_openmebrowser(m):
         # only the label changes — the server flow below would name it
         # «مرورگر سرور», which is the wrong browser.
         _native_openmebrowser_server(cid, st, label="مرورگر Notte",
-                                     emoji="☁️")
+                                     emoji="☁️", notte_live=True)
         return
     _native_openmebrowser_server(cid, st)
 
 
-def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="🌐"):
+def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="🌐",
+                                 notte_live=False):
     """The relay WebApp button for the open live session (own server or
     Notte-live): the button carries a fresh token — a stale one (tokens
     live 2h) is refreshed first. The session runs on its own relay
@@ -4068,7 +4097,29 @@ def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="
         _say(cid, f"{label} باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
         return
     token_at = sb.get("token_at") or sb.get("opened_at")
-    if not _is_num(token_at) or time.time() - float(token_at) > TOKEN_FRESH_SECONDS:
+    token_fresh = (_is_num(token_at)
+                   and time.time() - float(token_at) <= TOKEN_FRESH_SECONDS)
+    if token_fresh:
+        # Row 42: a fresh token proves nothing about the session — it
+        # may have been closed from the WebApp menu while the record
+        # stayed. Ask the relay before sending a button to a dead
+        # session. (A stale token skips this: refresh-token below is
+        # the same liveness proof.)
+        try:
+            _relay_request(st, "GET", f"/sessions/{sid}",
+                           relay=relay_name, timeout=10.0)
+        except CliError as e:
+            if "HTTP 404" in str(e):
+                _clear_server_browser_session()
+                if notte_live:
+                    _clear_notte_browser_session()
+                log_event("openmebrowser_dead_session", session_id=sid)
+                _say(cid, f"{label} باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
+                return
+            log_event("openmebrowser_liveness_failed", session_id=sid)
+            _say(cid, "نتونستم زنده‌بودن مرورگر رو چک کنم. دوباره امتحان کن یا با /browser بازش کن.")
+            return
+    if not token_fresh:
         try:
             _, resp = _relay_request(
                 st, "POST", f"/sessions/{sid}/refresh-token", relay=relay_name)
@@ -4155,6 +4206,11 @@ def _native_closemebrowser(m):
             return
         log_event("closemebrowser_already_closed", session_id=sid)
     _clear_server_browser_session()
+    if notte_live:
+        # Row 2: the Notte session record must not outlive the close —
+        # a stale record keeps notte-browser status "open" and trips
+        # the one-session guard on the next open.
+        _clear_notte_browser_session()
     log_event("closemebrowser_closed", session_id=sid)
     if notte_live:
         # The relay session is closed, but the Notte session itself is
@@ -5591,10 +5647,14 @@ def cmd_browser(a):
 
 
 def _public_server_browser(sb):
-    """The server_browser state without the relay secret: the secret is
-    never printed by any command output (it would land in chat history)."""
+    """The server_browser state without the relay secret or the WebApp
+    token: neither is ever printed by any command output (they would
+    land in chat history)."""
     sb = dict(sb or _blank_server_browser())
     sb.pop("secret", None)
+    # Row 6: the WebApp token opens the live browser — it is a
+    # credential too and never belongs in command output.
+    sb.pop("token", None)
     return sb
 
 
@@ -5618,7 +5678,8 @@ def _relays(st):
 
 def _public_relays(st):
     """The relays without secrets, for command output."""
-    return [{"name": r["name"], "relay_url": r["relay_url"],
+    return [{"name": r["name"],
+             "relay_url": _strip_url_userinfo(r["relay_url"]),
              "secret_set": bool(r.get("secret"))} for r in _relays(st)]
 
 
@@ -5804,6 +5865,15 @@ class _KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
     do_open = _keep_alive_do_open
 
 
+class _RelayNoRedirect(urllib.request.HTTPRedirectHandler):
+    """Relay calls never follow redirects (row 30): a redirect could
+    carry the Bearer secret to another host. Returning None makes
+    urllib raise the 3xx as an HTTPError instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _relay_opener():
     """Opener for relay calls. The Muse VM reaches the internet only
     through an authenticated egress proxy, and Cloudflare refuses the
@@ -5815,7 +5885,7 @@ def _relay_opener():
     connection down mid-response and large bodies (screenshots) arrive
     truncated as ``IncompleteRead``.
     """
-    handlers = [urllib.request.ProxyHandler(),
+    handlers = [urllib.request.ProxyHandler(), _RelayNoRedirect(),
                 _KeepAliveHTTPHandler(), _KeepAliveHTTPSHandler()]
     for var in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
         raw = os.environ.get(var, "")
@@ -5837,8 +5907,11 @@ def _relay_request(st, method, path, data=None, timeout=15.0, relay=None):
     Bearer token. `relay` selects a relay by name; without it the first
     (default) relay is used. Raises CliError (code 5) when the relay
     cannot be reached or answers with an error status. A dropped
-    connection (proxy hiccup, Cloudflare edge restart) is retried exactly
-    once; an HTTP error is an answer, not a drop, so it is never retried."""
+    connection (proxy hiccup, Cloudflare edge restart) on a GET is
+    retried exactly once — never on a POST, which may already have run
+    (row 25); an HTTP error is an answer, not a drop, so it is never
+    retried. Redirects are refused so the secret cannot leave the
+    relay host (row 30)."""
     relay_cfg = _resolve_relay(st, relay)
     relay_url = relay_cfg["relay_url"]
     secret = relay_cfg.get("secret")
@@ -5847,15 +5920,32 @@ def _relay_request(st, method, path, data=None, timeout=15.0, relay=None):
                        hint=f"Run `server-browser set-secret --relay "
                             f"{relay_cfg['name']}` and paste the relay "
                             "secret on stdin.")
+    # Row 30: the path is glued onto the relay base URL, so it must be
+    # an absolute path on that host — "8082/steal", "//evil/x" or a
+    # full URL would send the Bearer secret to another host/port.
+    if (not isinstance(path, str) or not path.startswith("/")
+            or path.startswith("//") or "\\" in path
+            or any(c.isspace() or ord(c) < 0x20 for c in path)):
+        raise CliError(f"relay path must start with /: {path!r}", 2)
     url = relay_url.rstrip("/") + path
+    base = urllib.parse.urlsplit(relay_url)
+    final = urllib.parse.urlsplit(url)
+    def _origin(parts):
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        return (parts.scheme, (parts.hostname or "").lower(), port)
+    if _origin(final) != _origin(base):
+        raise CliError("relay path escapes the relay host", 2)
     body = json.dumps(data).encode("utf-8") if data is not None else None
-    req = urllib.request.Request(
-        url, data=body, method=method,
-        headers={"Authorization": "Bearer " + secret,
-                 "Content-Type": "application/json",
-                 "User-Agent": _RELAY_USER_AGENT})
     last_error = None
-    for _attempt in range(2):
+    # Row 25: only GET is retried. A dropped POST may already have run
+    # on the relay (e.g. POST /sessions on a cold server); repeating it
+    # double-executes the action.
+    for _attempt in range(2 if method.upper() == "GET" else 1):
+        req = urllib.request.Request(
+            url, data=body, method=method,
+            headers={"Authorization": "Bearer " + secret,
+                     "Content-Type": "application/json",
+                     "User-Agent": _RELAY_USER_AGENT})
         try:
             with _relay_opener().open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8") or "{}"
@@ -5876,7 +5966,7 @@ def _relay_request(st, method, path, data=None, timeout=15.0, relay=None):
                 http.client.IncompleteRead) as e:
             last_error = e
     raise CliError(f"relay {method} {path} failed: cannot reach "
-                   f"{relay_url} ({last_error})", 5)
+                   f"{_strip_url_userinfo(relay_url)} ({last_error})", 5)
 
 
 def cmd_server_browser(a):
@@ -5890,7 +5980,7 @@ def cmd_server_browser(a):
             relay = relays[0] if relays else None
         if relay is not None:
             secret_set = bool(relay.get("secret"))
-            relay_url = relay["relay_url"]
+            relay_url = _strip_url_userinfo(relay["relay_url"])
             relay_pub = {"name": relay["name"], "relay_url": relay_url}
         else:
             secret_set = bool(sb.get("secret"))
@@ -6027,8 +6117,21 @@ def cmd_server_browser(a):
                 raise CliError(f"relay {a.name.strip()!r} already exists", 2,
                                hint="List the relays with "
                                     "`server-browser relay-list`.")
+            secret = None
+            if not relays:
+                # Row 31: a secret stored before any relay existed (the
+                # pending legacy secret) belongs to this first relay —
+                # pick it up instead of leaving secret_set false. Only
+                # the first relay: handing it to a later relay would
+                # send one server's secret to another.
+                sb = dict(st.get("server_browser")
+                          or _blank_server_browser())
+                secret = sb.get("secret")
+                if secret:
+                    sb["secret"] = None
+                    st["server_browser"] = sb
             relays.append({"name": a.name.strip(),
-                           "relay_url": a.url.strip(), "secret": None})
+                           "relay_url": a.url.strip(), "secret": secret})
             _sync_relay_url_mirror(st)
             save_state(st)
         log_event("server_browser_relay_added", relay=a.name.strip())
@@ -6038,28 +6141,56 @@ def cmd_server_browser(a):
         if not a.name or not a.name.strip():
             raise CliError("server-browser relay-remove needs --name NAME", 2,
                            hint="server-browser relay-remove --name <name>")
+        name = a.name.strip()
+        st = load_state()
+        relays = _relays(st)
+        target = next((r for r in relays if r["name"] == name), None)
+        if target is None:
+            raise CliError(f"unknown relay {name!r}", 2,
+                           hint="List the relays with "
+                                "`server-browser relay-list`.")
+        # Row 33: removing the relay must not leave its live session
+        # running on the server until expiry. Close it first (outside
+        # the state lock — it is a network call); a 404 means it is
+        # already gone. Removal proceeds either way, and the result
+        # says honestly whether the session was closed.
+        sb = st.get("server_browser") or _blank_server_browser()
+        session_relay = sb.get("relay_name")
+        on_target = (session_relay == name or (
+            session_relay is None and relays
+            and relays[0]["name"] == name))
+        session_closed = None
+        if on_target and sb.get("session_id"):
+            try:
+                _relay_request(st, "POST",
+                               f"/sessions/{sb['session_id']}/close",
+                               relay=name)
+                session_closed = True
+            except CliError as e:
+                session_closed = "HTTP 404" in str(e)
         with state_lock():
             st = load_state()
             relays = _ensure_relays(st)
-            kept = [r for r in relays if r["name"] != a.name.strip()]
+            kept = [r for r in relays if r["name"] != name]
             if len(kept) == len(relays):
-                raise CliError(f"unknown relay {a.name.strip()!r}", 2,
+                raise CliError(f"unknown relay {name!r}", 2,
                                hint="List the relays with "
                                     "`server-browser relay-list`.")
             st["config"]["relays"] = kept
             sb = st.get("server_browser") or _blank_server_browser()
-            if sb.get("relay_name") == a.name.strip():
+            if on_target:
                 # The open session ran on the removed relay: drop it.
                 secret = sb.get("secret")
                 st["server_browser"] = _blank_server_browser()
                 st["server_browser"]["secret"] = secret
             ab = st.get("active_browser") or _blank_active_browser()
-            if ab.get("relay_name") == a.name.strip():
+            if ab.get("relay_name") == name:
                 st["active_browser"] = _blank_active_browser()
             _sync_relay_url_mirror(st)
             save_state(st)
-        log_event("server_browser_relay_removed", relay=a.name.strip())
-        out({"ok": True, "relays": _public_relays(st)})
+        log_event("server_browser_relay_removed", relay=name)
+        out({"ok": True, "relays": _public_relays(st),
+             "session_closed": session_closed})
         return
     raise CliError("server-browser: server-browser status|set|clear|"
                    "set-secret|call|relay-list|relay-add|relay-remove", 2)
