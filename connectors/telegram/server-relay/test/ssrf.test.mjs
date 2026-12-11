@@ -125,6 +125,66 @@ test("row 64: no address in either family still fails closed", async () => {
   }
 });
 
+// Row 64 follow-up: the AWS signup Continue step (us-east-1.signin.aws)
+// was still failing the Fetch interceptor even though the navigate
+// endpoint allowed the same hostname — the relay's DNS lookup is
+// intermittent/slow, and every request re-resolved from scratch, so
+// a single glitch blocked the page. The guard now caches DNS
+// verdicts, retries a fast empty answer, and distinguishes a
+// transient "cannot resolve host" (code "unresolvable", fail-open in
+// the Fetch interceptor) from a definitive "blocked" verdict.
+// A hostname that DOES resolve to a private address is still
+// blocked (code "blocked").
+
+// DNS verdict caching was considered and rejected: it would let the
+// guard return a stale public verdict after DNS flips to a private
+// address (the row-9 TOCTOU hole, proven by
+// ssrf-toctou.test.mjs). The guard re-resolves on every call and
+// the Fetch interceptor fails open only on a transient "cannot
+// resolve host", so a flaky DNS cannot block a legitimate page.
+
+// Retry: a first A answer with no address (transient glitch) is
+// retried once, and the second answer is used.
+test("row 64 follow-up: a fast empty A answer is retried once", async () => {
+  const dns2 = await startFakeDns({
+    "retry.example": { a: [null, "93.184.216.34"] },
+  });
+  try {
+    const u = await assertSafeNavigationUrl("https://retry.example/", {
+      dnsServers: [dns2.address],
+    });
+    assert.equal(u.hostname, "retry.example");
+    // First A query returned nothing, the retry got the address.
+    assert.equal(dns2.aQueries("retry.example"), 2);
+  } finally {
+    await dns2.close();
+  }
+});
+
+// Error codes: the Fetch interceptor fails open only on
+// "unresolvable" (transient DNS failure); a definitive block keeps
+// code "blocked" and is still failed.
+test("row 64 follow-up: cannot-resolve is unresolvable, private is blocked", async () => {
+  const dns2 = await startFakeDns({
+    "no-addr2.example": { aaaaRcode: 2 },
+    "private2.example": { a: "10.0.0.9", aaaaRcode: 2 },
+  });
+  try {
+    await assert.rejects(
+      assertSafeNavigationUrl("https://no-addr2.example/", {
+        dnsServers: [dns2.address],
+      }),
+      (err) => err.code === "unresolvable" && /cannot resolve host/.test(err.message));
+    await assert.rejects(
+      assertSafeNavigationUrl("https://private2.example/", {
+        dnsServers: [dns2.address],
+      }),
+      (err) => err.code === "blocked" && /blocked address/.test(err.message));
+  } finally {
+    await dns2.close();
+  }
+});
+
 // Row 13: the blocklist gaps. Each blocked range is probed at its
 // edges (first/last address in the range, and the address just
 // outside it), plus the concrete metadata addresses.

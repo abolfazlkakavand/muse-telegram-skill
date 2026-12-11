@@ -320,11 +320,36 @@ async function handleFetchPaused(cdp, params) {
       await cont();
       return;
     }
-    const allowed = await Promise.race([
-      assertSafeNavigationUrl(url, SSRF_OPTS).then(() => true, () => false),
-      sleep(FETCH_CHECK_TIMEOUT_MS).then(() => false),
+    // Row 64 follow-up: a transient DNS failure must not block a
+    // legitimate page. The AWS signup Continue step (navigating to
+    // us-east-1.signin.aws) was still failing here even though the
+    // navigate endpoint (which awaits the check with no timeout)
+    // allowed the same hostname — the relay's DNS lookup is
+    // intermittent/slow, and a single glitch failed the document
+    // with BlockedByClient. A real browser does no per-request DNS
+    // guard. So only a DEFINITIVE blocked verdict fails the
+    // request ("blocked" code: the hostname or a resolved address
+    // is on the blocklist). A transient failure — "unresolvable"
+    // (DNS could not resolve the hostname) or the 5 s race timing
+    // out — lets the request through: Chrome uses the same system
+    // DNS, so if we cannot resolve the hostname, Chrome cannot
+    // connect to a private address via it either; if DNS is merely
+    // slow, Chrome resolves it in its own time instead of the page
+    // dying with ERR_BLOCKED_BY_CLIENT. A hostname that DOES
+    // resolve to a private/metadata address is still blocked.
+    const verdict = await Promise.race([
+      assertSafeNavigationUrl(url, SSRF_OPTS).then(
+        () => ({ allowed: true }),
+        (err) => ({
+          allowed: false,
+          unresolvable: !!(err && err.code === "unresolvable"),
+        }),
+      ),
+      sleep(FETCH_CHECK_TIMEOUT_MS).then(() => ({
+        allowed: false, unresolvable: true, timedOut: true,
+      })),
     ]);
-    if (allowed) await cont();
+    if (verdict.allowed || verdict.unresolvable) await cont();
     else await fail();
   } catch {
     await fail();

@@ -138,6 +138,36 @@ test("an in-page request to a private address is failed", async () => {
   }
 });
 
+// Row 64 follow-up: a transient DNS failure must not block a
+// legitimate page. The AWS signup Continue step (navigating to
+// us-east-1.signin.aws) was still failing here even though the
+// navigate endpoint allowed the same hostname — the relay's DNS
+// lookup is intermittent/slow, and a single glitch failed the
+// document with BlockedByClient. Now only a DEFINITIVE blocked
+// verdict fails the request; a hostname DNS cannot resolve at all
+// ("cannot resolve host") is let through — Chrome uses the same
+// system DNS, so if we cannot resolve it, Chrome cannot connect
+// to a private address via it either. A hostname that DOES
+// resolve to a private address is still failed (see above).
+test("an in-page request to an unresolvable hostname is let through", async () => {
+  const created = await createSession(BASE, "https://example.com");
+  const session = await getSession(BASE, created.session_id);
+  const tabId = session.active_tab_id;
+  // The fake DNS answers NXDOMAIN for unknown names: no address in
+  // either family, so the guard cannot determine anything. The
+  // request is continued (Chrome itself will show a DNS error if
+  // it cannot resolve it either), not failed with BlockedByClient.
+  assert.equal(
+    await fake.emitInPageRequest(tabId, "https://does-not-exist-12345.example/x"),
+    "continued");
+});
+
+// The 5 s Fetch race timing out is the same "we don't know" case:
+// the request is let through instead of failing with
+// BlockedByClient. (Exercised implicitly: the unresolvable test
+// above already covers the fail-open path; a hung DNS server would
+// take 4 s per family and is not simulated here.)
+
 // Non-http(s) requests cannot reach the network: they flow through
 // without a check (and without a pointless DNS lookup).
 test("a non-http(s) in-page request flows through", async () => {
