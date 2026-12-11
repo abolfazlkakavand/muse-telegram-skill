@@ -114,7 +114,18 @@ export async function startFakeChrome(opts = {}) {
     return {
       id: `hist-${++historySeq}`, url, title: titleFor(url),
       transitionType: "link",
+      // Row 67: a page keeps its zoom in the back/forward cache —
+      // going back to it restores the scale it had when left, it
+      // does not reload at scale 1. Each entry remembers its scale.
+      pageScale: 1,
     };
+  }
+
+  // Save the page's current scale into the history entry being
+  // left, so a back/forward restore (bfcache) can bring it back.
+  function saveCurrentScale(target) {
+    const entry = target.history[target.historyIndex];
+    if (entry) entry.pageScale = target.pageScale;
   }
 
   // Simulate one in-page request (fetch()/XHR/subresource) on a tab
@@ -194,7 +205,9 @@ export async function startFakeChrome(opts = {}) {
         target.url = params.url;
         target.title = titleFor(params.url);
         // A new page loads at scale 1, and any pinch in progress
-        // is gone with the old page.
+        // is gone with the old page. The old page's scale is kept
+        // in its history entry (bfcache) for a later back.
+        saveCurrentScale(target);
         target.pageScale = 1;
         target.pinch = null;
         // A navigation drops the forward history and appends an entry.
@@ -212,11 +225,18 @@ export async function startFakeChrome(opts = {}) {
       if (idx < 0) {
         error = { code: -32602, message: "No entry with the given id" };
       } else {
+        // Row 67: a history navigation restores the page from the
+        // back/forward cache — it keeps the scale it had when left,
+        // it does not reload at scale 1. (No Page.frameNavigated
+        // here: the relay's back/forward handler re-reads the
+        // restored scale and broadcasts it itself; emitting the
+        // event as well would make the frameNavigated handler send
+        // a second screenshot for the same restore.)
+        saveCurrentScale(target);
         target.historyIndex = idx;
         target.url = target.history[idx].url;
         target.title = target.history[idx].title;
-        // A history navigation loads the page fresh, at scale 1.
-        target.pageScale = 1;
+        target.pageScale = target.history[idx].pageScale || 1;
         target.pinch = null;
       }
     } else if (method === "Runtime.evaluate") {
@@ -544,15 +564,25 @@ export async function startFakeChrome(opts = {}) {
   // A link tapped on the page: Chrome navigates by itself, so the
   // relay hears it as a main-frame Page.frameNavigated event, not as
   // a navigate call. Update the tab's URL + history the same way a
-  // real navigation would, then emit the event.
+  // real navigation would, then emit the event. The new page loads
+  // at scale 1; the old page's scale is kept in its history entry
+  // (bfcache) for a later back. If the tab is ALREADY at this URL
+  // (a relay-initiated Page.navigate just landed there), only emit
+  // the event — pushing another entry would duplicate the history
+  // and break a later back.
   function emitNavigation(targetId, url) {
     const target = targets.get(targetId);
     if (!target || !targetSocketOpen(target)) return;
-    target.url = url;
-    target.title = titleFor(url);
-    target.history = target.history.slice(0, target.historyIndex + 1);
-    target.history.push(newHistoryEntry(url));
-    target.historyIndex = target.history.length - 1;
+    if (target.url !== url) {
+      saveCurrentScale(target);
+      target.url = url;
+      target.title = titleFor(url);
+      target.pageScale = 1;
+      target.pinch = null;
+      target.history = target.history.slice(0, target.historyIndex + 1);
+      target.history.push(newHistoryEntry(url));
+      target.historyIndex = target.history.length - 1;
+    }
     sendToTarget(target, {
       method: "Page.frameNavigated",
       params: { frame: { id: `frame-${target.id}`, url } },

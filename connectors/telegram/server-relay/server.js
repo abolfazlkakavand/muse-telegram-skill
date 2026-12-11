@@ -857,6 +857,7 @@ async function createSession(url, opts = {}) {
     // for Target discovery (see startTargetDiscovery); remote
     // sessions use session.remote.browserCdp instead.
     keepaliveTimer: null, // remote sessions only (see startRemoteKeepalive)
+    scaleReconciler: null, // row 67: periodic scale reconciliation (see startScaleReconciler)
     closed: false, // set by closeSession; guards the onClose teardown (row 3)
     // Pinch zoom: the page scale at the start of the current pinch
     // (the correction's baseline) and the scale last known good.
@@ -895,6 +896,7 @@ async function createSession(url, opts = {}) {
     throw err;
   }
   log(`session created ${id}`);
+  startScaleReconciler(session);
   return session;
 }
 
@@ -978,6 +980,7 @@ async function createRemoteSession(url, cdpUrl) {
     title: "",
     remote: { cdpUrl, browserCdp: null },
     keepaliveTimer: null,
+    scaleReconciler: null, // row 67: periodic scale reconciliation (see startScaleReconciler)
     closed: false, // set by closeSession; guards the onClose teardown (row 3)
     // Pinch zoom (see the local session literal).
     lastPageScale: 1,
@@ -1021,6 +1024,7 @@ async function createRemoteSession(url, cdpUrl) {
       throw err;
     }
     startRemoteKeepalive(session);
+    startScaleReconciler(session);
     log(`remote session created ${id}`);
     return session;
   } catch (err) {
@@ -1262,6 +1266,10 @@ async function finishTab(session, targetId, cdp, url) {
     // 1, not to a scale the old page had. (zoomGesture is NOT reset
     // here: an in-flight gesture clears itself via try/finally, and
     // it will read the new page's scale when it lands.)
+    // Row 67: the reset is only a starting guess — a back/forward
+    // restore (bfcache) keeps the page's old zoom, so the real scale
+    // is re-read below (resyncScale) instead of assuming 1, and the
+    // slider is told the true value.
     session.lastPageScale = 1;
     session.confirmedScale = 1;
     session.pinch = null;
@@ -1278,11 +1286,18 @@ async function finishTab(session, targetId, cdp, url) {
       // the new page: resume the stream, and send one screenshot, so
       // the view updates even if the new page is fully static and the
       // resumed screencast emits no frames of its own.
+      // Row 67: each step is best-effort on its own, so a throwing
+      // refresh can no longer skip the state broadcast and strand
+      // the slider at the old page's value (the video's f11: the
+      // page reset to scale 1 but the slider still showed 23).
+      // resyncScale re-reads the real scale and always broadcasts.
       const wasPaused = tab.screencastPaused;
-      await resumeScreencast(session);
-      await refreshActive(session);
-      broadcastState(session);
-      if (wasPaused) await sendFirstFrame(tab, session.viewers);
+      try { await resumeScreencast(session); } catch { /* best-effort */ }
+      try { await refreshActive(session); } catch { /* best-effort */ }
+      await resyncScale(session, tab);
+      if (wasPaused) {
+        try { await sendFirstFrame(tab, session.viewers); } catch { /* best-effort */ }
+      }
     })().catch(() => { /* state refresh is best-effort */ });
   });
   session.tabs.push(tab);
@@ -1882,6 +1897,67 @@ async function readPageScale(tab) {
   } catch { return null; }
 }
 
+// Row 67: re-read the page's ACTUAL scale and make the relay's
+// tracking + the client's slider agree with it. A fresh page loads
+// at 1, but a back/forward restore (bfcache) keeps the page's old
+// zoom — assuming 1 after a navigation leaves the slider at 0
+// while the page is still zoomed (the video's f13). Always
+// broadcasts the state, even when the read fails (the current
+// tracking is the best guess then); a failed read on a restore is
+// corrected by the next reconciliation pass below.
+const SCALE_RECONCILE_MS = Number(process.env.SCALE_RECONCILE_MS || 3000);
+const SCALE_READ_TIMEOUT_MS = 2000;
+
+async function resyncScale(session, tab) {
+  if (!session || session.closed || !tab) return;
+  try {
+    const actual = await withTimeout(
+      readPageScale(tab), SCALE_READ_TIMEOUT_MS, null);
+    if (Number.isFinite(actual) && actual > 0) {
+      session.lastPageScale = actual;
+      session.confirmedScale = actual;
+    }
+  } catch { /* keep the current tracking; broadcast anyway */ }
+  broadcastState(session);
+}
+
+// Periodic scale reconciliation (row 67): the slider and the page
+// can drift apart if a zoom message is dropped in transit (the
+// relay never sees it, so its tracking is right but the client's
+// slider shows a value the page never reached) or if a navigation
+// scale read fails. Every few seconds, when a viewer is attached
+// and no gesture is in flight, re-read the actual scale and
+// broadcast it, so the slider snaps back to the page's true scale
+// instead of showing a value the page never reached. Skipped while
+// a gesture is in flight so it never fights an active zoom, and
+// skipped with no viewers (nothing to sync).
+async function reconcileScale(session) {
+  if (!session || session.closed) return;
+  if (session.viewers.size === 0) return;
+  const g = session.zoomGesture;
+  if (g && g.inFlight) return;
+  const tab = activeTab(session);
+  if (!tab) return;
+  await resyncScale(session, tab);
+}
+
+function startScaleReconciler(session) {
+  if (session.scaleReconciler) return;
+  session.scaleReconciler = setInterval(() => {
+    void reconcileScale(session);
+  }, SCALE_RECONCILE_MS);
+  if (typeof session.scaleReconciler.unref === "function") {
+    session.scaleReconciler.unref();
+  }
+}
+
+function stopScaleReconciler(session) {
+  if (session.scaleReconciler) {
+    clearInterval(session.scaleReconciler);
+    session.scaleReconciler = null;
+  }
+}
+
 // After a pinch, set the scale the fingers asked for. The client's
 // corrected move is only a gesture for immediate feedback — it can
 // never land exactly, because the live probe (2026-12-09, real
@@ -2150,6 +2226,7 @@ async function closeSession(session) {
     clearInterval(session.keepaliveTimer);
     session.keepaliveTimer = null;
   }
+  stopScaleReconciler(session);
   for (const tab of [...session.tabs]) {
     try { await stopScreencast(tab); } catch { /* ignore */ }
     if (session.remote) {
@@ -3196,11 +3273,17 @@ wss.on("connection", async (ws, req) => {
           else if (act === "forward") moved = await goHistory(tab, +1);
           else await tab.cdp.send("Page.reload", { ignoreCache: false });
           await sleep(400);
-          await refreshActive(session);
+          // Row 67: the refresh is best-effort on its own, so it
+          // cannot skip the state broadcast below.
+          try { await refreshActive(session); } catch { /* best-effort */ }
           // A restored page may be fully static (bfcache) and emit no
           // screencast frames — one screenshot so the display updates.
           if (moved) sendFirstFrame(tab, session.viewers);
-          broadcastState(session);
+          // Row 67: re-read the restored page's actual scale before
+          // broadcasting — a bfcache restore keeps the old zoom, and
+          // broadcasting the navigation reset (1) would leave the
+          // slider at 0 while the page is still zoomed (f13).
+          await resyncScale(session, tab);
         } catch (err) {
           log(`nav action ${act} failed ${session.id}: ${err.message || err}`);
         }
