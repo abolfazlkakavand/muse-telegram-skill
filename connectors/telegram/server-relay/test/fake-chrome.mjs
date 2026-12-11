@@ -46,6 +46,14 @@ export async function startFakeChrome(opts = {}) {
   let failNextNavigate = false;
   let failNavigateCount = 0;
   let activeElementIsTextField = false;
+  // Row 66: hang the next N synthesised pinch gestures (no reply,
+  // no scale change) — a gesture Chrome never answers, so the
+  // relay's gesture timeout must fire and the zoom must recover.
+  let hangPinchGestureCount = 0;
+  // Row 66: fail the next N visualViewport.scale reads (CDP error,
+  // so readPageScale returns null) — the relay must revert to the
+  // confirmed scale instead of trusting the optimistic target.
+  let failScaleReadCount = 0;
   // Test-only: delay every target-level CDP reply by this long, to
   // simulate a slow (remote) Chrome. The relay must pipeline fast
   // move events instead of serialising them behind each reply.
@@ -216,7 +224,15 @@ export async function startFakeChrome(opts = {}) {
       if (expr.includes("activeElement")) {
         result = { result: { value: activeElementIsTextField } };
       } else if (expr.includes("visualViewport.scale")) {
-        result = { result: { value: target.pageScale } };
+        if (failScaleReadCount > 0) {
+          // Row 66: the scale read fails (CDP error) — readPageScale
+          // returns null and the relay must revert to the confirmed
+          // scale instead of trusting the optimistic target.
+          failScaleReadCount--;
+          error = { code: -32000, message: "Evaluation failed (test)" };
+        } else {
+          result = { result: { value: target.pageScale } };
+        }
       } else if (expr.includes("scrollBy")) {
         // window.scrollBy(dx, dy): apply it to the target's scroll
         // offset (clamped at 0 and at the page's scrollable range,
@@ -267,6 +283,13 @@ export async function startFakeChrome(opts = {}) {
         target.visY = 0;
       }
     } else if (method === "Input.synthesizePinchGesture") {
+      // Row 66: a hung gesture — Chrome never answers (and never
+      // applies the scale). The relay's gesture timeout must fire,
+      // clear inFlight, and let the next zoom through.
+      if (hangPinchGestureCount > 0) {
+        hangPinchGestureCount--;
+        return;
+      }
       // Chrome's own pinch (row 65): it scales around the gesture
       // centre and pans the visual viewport, so the page point under
       // the centre stays fixed on both axes — whether or not the
@@ -682,6 +705,11 @@ export async function startFakeChrome(opts = {}) {
     },
     armFailNextNavigate() { failNextNavigate = true; },
     armFailNavigations(n) { failNavigateCount = n; },
+    // Row 66: hang the next n synthesised pinch gestures (no reply,
+    // no scale change) and fail the next n visualViewport.scale
+    // reads (CDP error, so readPageScale returns null).
+    hangNextPinchGesture(n = 1) { hangPinchGestureCount += n; },
+    failNextScaleRead(n = 1) { failScaleReadCount += n; },
     setActiveElementIsTextField(v) { activeElementIsTextField = Boolean(v); },
     emitInPageRequest,
     emitFrame,

@@ -837,6 +837,12 @@ async function createSession(url, opts = {}) {
     // (the correction's baseline) and the scale last known good.
     // A new page loads at scale 1 (see frameNavigated).
     lastPageScale: 1,
+    // Row 66: the scale a read actually confirmed (see gestureZoom).
+    // lastPageScale is set optimistically to the zoom target while a
+    // gesture is in flight; confirmedScale is only ever a value
+    // readPageScale returned, so the gesture factor, the "already
+    // there" check and the touch division never trust a guess.
+    confirmedScale: 1,
     pinch: null,
     // Adaptive frame rate: drops counted in the current window, and
     // when the last drop and the last rate change happened.
@@ -950,6 +956,7 @@ async function createRemoteSession(url, cdpUrl) {
     closed: false, // set by closeSession; guards the onClose teardown (row 3)
     // Pinch zoom (see the local session literal).
     lastPageScale: 1,
+    confirmedScale: 1, // row 66: scale a read actually confirmed
     pinch: null,
     // Adaptive frame rate (see the local session literal).
     frameDrops: 0,
@@ -1225,8 +1232,13 @@ async function finishTab(session, targetId, cdp, url) {
     if (frame.parentId) return; // subframes (ads, embeds) are not navigation
     if (tab.id !== session.activeTabId) return;
     // A new page loads at scale 1: the pinch baseline (and any
-    // remembered scale) is stale from here on.
+    // remembered scale) is stale from here on. Row 66: the confirmed
+    // scale resets too, so the next gesture's factor is relative to
+    // 1, not to a scale the old page had. (zoomGesture is NOT reset
+    // here: an in-flight gesture clears itself via try/finally, and
+    // it will read the new page's scale when it lands.)
     session.lastPageScale = 1;
+    session.confirmedScale = 1;
     session.pinch = null;
     // A new page is a fresh stream: no frame has arrived for it
     // yet, so the stall watchdog must not treat the old page's
@@ -1849,63 +1861,169 @@ async function readPageScale(tab) {
 // corrected move is only a gesture for immediate feedback — it can
 // never land exactly, because the live probe (2026-12-09, real
 // Chrome via Notte) proved the move's scale factor f(r) depends on
-// Zoom anchored at (ax, ay) without relying on page scroll (row 65):
-// Emulation.setPageScaleFactor anchors the visual viewport at the
-// current scroll offset (top-left), and the old anchorScroll fixed
-// that with window.scrollBy — which only works where the page can
-// scroll. Pages almost never scroll sideways, so the horizontal
-// anchor failed (the zoom went middle-left on a scrollable page);
-// on a short page neither axis can scroll, so it went top-left.
-// The same failure hit the pinch (its midpoint anchor) as well as
-// the slider (its centre anchor). A synthesised pinch gesture is
-// Chrome's own pinch: it scales around the gesture centre and pans
-// the visual viewport, so the anchor stays fixed on both axes on
-// any page. Coalesced: a slider drag / live pinch sends ~30 updates
-// per second and a gesture takes time, so while one gesture is in
-// flight only the latest target is kept as pending; when the gesture
-// lands, the pending target (if any) starts a new gesture. The
-// scale is updated optimistically while the gesture is in flight so
-// the coordinate division and the slider stay in sync; the landing
-// read corrects it to the real scale, and a state is broadcast so
-// the slider follows the zoom.
+// Row 66: bounds on the gesture + the scale it is relative to.
+// A zoom must never freeze. The row-65 gestureZoom could strand the
+// zoom in two ways, and the user hit both: the slider stuck on 73,
+// then a pinch stuck on 100 (max), and at 100 even touch died.
+// (1) inFlight could stay true forever: the `session.closed` early
+// return after the gesture skipped the clear, and a slow/hung CDP
+// call stalled the pipeline while every later zoom (slider AND
+// pinch — both go through here) was swallowed into `pending` and
+// never applied. The client kept sending (the slider value moved
+// to 0) but the page never moved. A new navigation reset it only
+// because frameNavigated resets lastPageScale — it never touched
+// zoomGesture. (2) The gesture factor drifted the anchor: it was
+// computed from lastPageScale, which is set OPTIMISTICALLY to the
+// target before the gesture lands. If the gesture undershoots (or
+// the landing read fails and the optimistic value is never
+// corrected), the next factor is relative to a scale Chrome never
+// had, so the error compounds across a drag and the view goes
+// crooked — and the `target === from` early return could drop a
+// zoom the page still needed, because `from` was the optimistic
+// guess. Touch is divided by the same optimistic scale, so at max
+// zoom a wrong divisor makes taps land far off ("touch died").
+// Fix: the factor is relative to confirmedScale (a scale a read
+// actually confirmed); a failed read reverts lastPageScale to it;
+// there is no "already there" early return (a stale confirmed scale
+// would drop a zoom the page still needs — the freeze shape); the
+// in-flight section is in try/finally so inFlight is ALWAYS cleared;
+// the gesture and the landing read are bounded by timeouts; a landing
+// that misses the target by >2% gets one correction gesture (same
+// anchor); a timed-out/failed gesture clears any stuck Chrome touch
+// state with an empty touchCancel so touch cannot die with the zoom.
+// The ~30/sec fire-and-forget flow is unchanged (one in flight +
+// latest pending, no per-move screenshot), so the smoothness the
+// user praised stays.
+const GESTURE_TIMEOUT_MS = Number(process.env.GESTURE_TIMEOUT_MS || 5000);
+const GESTURE_READ_TIMEOUT_MS = Number(
+  process.env.GESTURE_READ_TIMEOUT_MS || 3000);
+const GESTURE_CORRECTION_TOLERANCE = 0.02;
+
+// Race a promise against a timeout; on timeout resolve to `fallback`
+// (never reject), so a slow/hung CDP call cannot stall the caller.
+function withTimeout(promise, ms, fallback) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function gestureZoom(session, tab, target, ax, ay) {
   if (!session || session.closed || !tab) return;
   if (!Number.isFinite(target) || target <= 0) return;
   if (!Number.isFinite(ax) || !Number.isFinite(ay)) return;
-  const from = session.lastPageScale;
-  if (!Number.isFinite(from) || from <= 0) return;
-  if (target === from) return;
   if (!session.zoomGesture) {
     session.zoomGesture = { inFlight: false, pending: null };
   }
   const g = session.zoomGesture;
+  // Capture the latest target first: while a gesture is in flight
+  // every zoom (slider or pinch) is kept as pending, even one whose
+  // target equals the scale a read last confirmed — the in-flight
+  // gesture may still move the scale, so dropping it here could
+  // strand the page at the wrong zoom.
   if (g.inFlight) {
     g.pending = { target, ax, ay };
     return;
   }
+  // The scale Chrome actually has (confirmed by a read), not the
+  // optimistic target: the factor must be relative to the real scale.
+  // There is deliberately NO "already there" early return here: the
+  // confirmed scale can be stale (a failed read leaves it at the
+  // previous value), and returning early on a stale comparison would
+  // drop a zoom the page still needs — the row-66 freeze shape. A
+  // gesture whose factor is 1 is a harmless no-op, so always
+  // attempting it is safe.
+  const confirmed = Number.isFinite(session.confirmedScale)
+    && session.confirmedScale > 0
+    ? session.confirmedScale : (session.lastPageScale || 1);
   g.inFlight = true;
+  // Optimistic: keep the slider + coordinate division in sync while
+  // the gesture is in flight. Only a display/tracking value — the
+  // factor above uses the confirmed scale, and a failed read reverts
+  // this to the confirmed scale below.
   session.lastPageScale = target;
-  const scaleFactor = target / from;
+  let failed = false;
   try {
-    await tab.cdp.send("Input.synthesizePinchGesture", {
-      x: Math.max(0, Math.min(1280, ax)),
-      y: Math.max(0, Math.min(900, ay)),
-      scaleFactor,
-      relativeSpeed: 2000,
-    });
-  } catch { /* gesture is best-effort */ }
-  if (session.closed) return;
-  const actual = await readPageScale(tab);
-  if (Number.isFinite(actual) && actual > 0) session.lastPageScale = actual;
-  g.inFlight = false;
+    const sendGesture = async (factor) => withTimeout(
+      tab.cdp.send("Input.synthesizePinchGesture", {
+        x: Math.max(0, Math.min(1280, ax)),
+        y: Math.max(0, Math.min(900, ay)),
+        scaleFactor: factor,
+        relativeSpeed: 2000,
+      }).then(() => true, () => false),
+      GESTURE_TIMEOUT_MS, false);
+    const readScale = () => withTimeout(
+      readPageScale(tab), GESTURE_READ_TIMEOUT_MS, null);
+    if (session.closed) return;
+    if (!(await sendGesture(target / confirmed))) failed = true;
+    if (session.closed) return;
+    let actual = await readScale();
+    if (Number.isFinite(actual) && actual > 0) {
+      session.confirmedScale = actual;
+      session.lastPageScale = actual;
+    } else {
+      // The read failed: the optimistic target is unproven — revert
+      // to the last confirmed scale so the next factor and the touch
+      // division both use a scale Chrome actually had, not a guess.
+      session.lastPageScale = confirmed;
+      failed = true;
+      actual = confirmed;
+    }
+    // Landing correction: if the gesture undershot/overshot the
+    // target, close the gap with one correction gesture at the same
+    // anchor, relative to the scale just read. Without it a factor
+    // Chrome applies imprecisely leaves every zoom short of its
+    // target and the anchor drifts across a drag. Only when the
+    // first gesture + read both succeeded; otherwise the pending
+    // target retries after this call.
+    if (!failed && Math.abs(actual - target) / target > GESTURE_CORRECTION_TOLERANCE) {
+      if (session.closed) return;
+      if (await sendGesture(target / actual)) {
+        if (session.closed) return;
+        const corrected = await readScale();
+        if (Number.isFinite(corrected) && corrected > 0) {
+          session.confirmedScale = corrected;
+          session.lastPageScale = corrected;
+        } else {
+          session.lastPageScale = actual;
+          failed = true;
+        }
+      } else {
+        failed = true;
+      }
+    }
+  } finally {
+    // ALWAYS cleared — exception, early return, timeout, session
+    // close. A stuck inFlight used to swallow every later zoom.
+    g.inFlight = false;
+  }
+  if (failed) {
+    // A gesture that did not land (or a read that never came back)
+    // may have left Chrome's touch state stuck (a phantom finger),
+    // which takes touch down with the zoom. Clear it the way the
+    // reconnect freeze-recovery does: one empty touchCancel.
+    try {
+      await tab.cdp.send("Input.dispatchTouchEvent", {
+        type: "touchCancel", touchPoints: [],
+      });
+    } catch { /* best-effort */ }
+  }
   const pending = g.pending;
   g.pending = null;
   const scaleState = JSON.stringify({ type: "state", pageScale: session.lastPageScale });
   for (const viewer of session.viewers) {
     if (viewer.readyState === WebSocket.OPEN) viewer.send(scaleState);
   }
-  if (pending && Number.isFinite(pending.target) && pending.target > 0
-      && pending.target !== session.lastPageScale) {
+  // Always honour the pending target (row 66): do NOT skip it when
+  // it equals the confirmed scale — the confirmed scale can be stale
+  // (a failed read leaves it at the previous value), and skipping
+  // would strand the page at the wrong zoom. A factor-1 gesture for
+  // a target we are already at is a harmless no-op.
+  if (pending && Number.isFinite(pending.target) && pending.target > 0) {
     void gestureZoom(session, tab, pending.target, pending.ax, pending.ay);
   }
 }
@@ -1947,13 +2065,17 @@ async function correctPinchScale(session, tab, pinch, ratio) {
     // gesture's factor is relative to the scale Chrome actually
     // reached (just read), not to lastPageScale — a replay move
     // already changed the scale without updating lastPageScale —
-    // so sync lastPageScale to the read scale first.
+    // so sync both the tracking scale and the confirmed scale to
+    // the read scale first (row 66: gestureZoom's factor uses the
+    // confirmed one).
     const ax = Number.isFinite(pinch.midX) ? pinch.midX : 640;
     const ay = Number.isFinite(pinch.midY) ? pinch.midY : 450;
     session.lastPageScale = actual;
+    session.confirmedScale = actual;
     await gestureZoom(session, tab, clamped, ax, ay);
   } else {
     session.lastPageScale = actual;
+    session.confirmedScale = actual;
   }
 }
 
@@ -2874,7 +2996,12 @@ wss.on("connection", async (ws, req) => {
             // timeout) by the correction, not here.
             session.pinch = {
               baseline: readPageScale(tab),
-              fallback: session.lastPageScale || 1,
+              // Row 66: the fallback is the confirmed scale (a scale
+              // a read actually returned), not the optimistic
+              // lastPageScale — the pinch target must be relative to
+              // a scale Chrome really has.
+              fallback: session.confirmedScale
+                || session.lastPageScale || 1,
               // Row 65: the fingers' midpoint at the pinch start
               // (the release correction anchors there); the live
               // pinchZoom messages keep it current.
