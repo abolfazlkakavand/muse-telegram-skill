@@ -1,9 +1,9 @@
 // Zoom-slider tests for the relay (round 3, item 2): a
-// {type:"zoom", value:0-100} message sets the exact page scale with
-// Emulation.setPageScaleFactor — 0 -> 1, 50 -> ~1.73, 100 -> 3 (the
-// cap) — and the state message carries pageScale back, so the
-// slider and a pinch stay in sync both ways. Runs against a real
-// relay process backed by the fake Chrome.
+// {type:"zoom", value:0-100} message zooms with a synthesised
+// pinch gesture centred on the viewport centre (row 65) — 0 -> 1,
+// 50 -> ~1.73, 100 -> 3 (the cap) — and the state message carries
+// pageScale back, so the slider and a pinch stay in sync both
+// ways. Runs against a real relay process backed by the fake Chrome.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";

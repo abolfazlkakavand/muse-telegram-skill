@@ -121,25 +121,50 @@ export function isBlockedIp(ip) {
 
 // Resolve a hostname to all of its addresses (v4 + v6). A name with
 // no record of either family resolves to [] (the caller turns that
-// into "cannot resolve host"); any other DNS error propagates.
+// into "cannot resolve host").
+//
+// Row 64: a single family failing must not kill the whole lookup.
+// us-east-1.signin.aws has A records but NO AAAA records (the AAAA
+// answer is a CNAME + NODATA), and the old code only tolerated
+// ENODATA/ENOTFOUND from one family — any other AAAA error
+// (SERVFAIL, a resolver timeout, ...) made Promise.all reject, so
+// assertSafeNavigationUrl threw "cannot resolve host" and the Fetch
+// interceptor failed the document with BlockedByClient
+// (ERR_BLOCKED_BY_CLIENT) even though the A records were public.
+// Whether the AAAA answer surfaces as ENODATA or as another error
+// varies by resolver, so the failure was intermittent: the same
+// hostname passed a direct navigate and failed twice in the signup
+// flow. Now each family is settled on its own (any error, or a hang
+// past DNS_TIMEOUT_MS, contributes no addresses) and the lookup only
+// fails when NO address at all could be resolved. Every resolved
+// address is still checked against the blocklist by the caller, so
+// the guard is not weakened: a hostname that resolves to a
+// private/metadata address is still blocked.
 // dnsServers (["127.0.0.1:5353"]) overrides the system servers for
 // one call; otherwise SSRF_DNS_SERVERS (comma-separated) applies.
+const DNS_TIMEOUT_MS = 4000;
 export async function resolveHost(host, { dnsServers } = {}) {
   const resolver = new dns.Resolver();
   const servers = dnsServers
     || (process.env.SSRF_DNS_SERVERS || "").split(",").map((s) => s.trim()).filter(Boolean);
   if (servers.length > 0) resolver.setServers(servers);
-  const settle = async (promise) => {
-    try {
-      return await promise;
-    } catch (err) {
-      if (err && (err.code === "ENODATA" || err.code === "ENOTFOUND")) return [];
-      throw err;
-    }
+  const settleFamily = (promise) => {
+    const settled = promise.then(
+      (addrs) => (Array.isArray(addrs) ? addrs : []),
+      () => [],
+    );
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve([]), DNS_TIMEOUT_MS);
+      if (typeof timer.unref === "function") timer.unref();
+    });
+    return Promise.race([settled, timeout]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
   };
   const [v4, v6] = await Promise.all([
-    settle(resolver.resolve4(host)),
-    settle(resolver.resolve6(host)),
+    settleFamily(resolver.resolve4(host)),
+    settleFamily(resolver.resolve6(host)),
   ]);
   return [
     ...v4.map((address) => ({ address, family: 4 })),

@@ -92,6 +92,7 @@ export async function startFakeChrome(opts = {}) {
     "Runtime.evaluate",
     "Input.dispatchMouseEvent", "Input.dispatchTouchEvent",
     "Input.dispatchKeyEvent", "Input.insertText",
+    "Input.synthesizePinchGesture",
     "Emulation.setUserAgentOverride",
     "Emulation.setDeviceMetricsOverride",
     "Emulation.setPageScaleFactor",
@@ -218,12 +219,20 @@ export async function startFakeChrome(opts = {}) {
         result = { result: { value: target.pageScale } };
       } else if (expr.includes("scrollBy")) {
         // window.scrollBy(dx, dy): apply it to the target's scroll
-        // offset (clamped at 0, like a real page edge) so tests can
-        // read back where a zoom's anchor scroll landed.
+        // offset (clamped at 0 and at the page's scrollable range,
+        // like a real page edge) so tests can read back where a
+        // zoom's anchor scroll landed. A page that cannot scroll
+        // (maxScroll 0) does not move at all — the row-65 shape.
         const m = /scrollBy\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/.exec(expr);
         if (m) {
-          target.scrollX = Math.max(0, target.scrollX + parseFloat(m[1]));
-          target.scrollY = Math.max(0, target.scrollY + parseFloat(m[2]));
+          const maxX = Number.isFinite(target.maxScrollX)
+            ? target.maxScrollX : Infinity;
+          const maxY = Number.isFinite(target.maxScrollY)
+            ? target.maxScrollY : Infinity;
+          target.scrollX = Math.min(maxX,
+            Math.max(0, target.scrollX + parseFloat(m[1])));
+          target.scrollY = Math.min(maxY,
+            Math.max(0, target.scrollY + parseFloat(m[2])));
         }
         result = { result: { value: undefined } };
       } else if (expr.includes("readyState")) {
@@ -248,7 +257,47 @@ export async function startFakeChrome(opts = {}) {
       target.screencastOn = false;
     } else if (method === "Emulation.setPageScaleFactor") {
       const f = params && params.pageScaleFactor;
-      if (Number.isFinite(f) && f > 0) target.pageScale = f;
+      if (Number.isFinite(f) && f > 0) {
+        target.pageScale = f;
+        // setPageScaleFactor anchors the visual viewport at the
+        // scroll offset (top-left): the visual offset is reset, so
+        // the anchor survives only via the document scroll — the
+        // row-60/65 limit the synthesised pinch avoids.
+        target.visX = 0;
+        target.visY = 0;
+      }
+    } else if (method === "Input.synthesizePinchGesture") {
+      // Chrome's own pinch (row 65): it scales around the gesture
+      // centre and pans the visual viewport, so the page point under
+      // the centre stays fixed on both axes — whether or not the
+      // page can scroll. The visual offset (visX/visY, CSS px
+      // relative to the layout scroll) moves by
+      // centre*(1/old - 1/new); the document scroll does not move.
+      // The scale factor is applied directly (unlike a touchMove
+      // pinch, whose factor depends on finger distance).
+      const f = params && params.scaleFactor;
+      const gx = params && params.x;
+      const gy = params && params.y;
+      if (Number.isFinite(f) && f > 0) {
+        const old = target.pageScale;
+        const next = Math.max(1, old * f);
+        if (Number.isFinite(gx) && Number.isFinite(gy) && next !== old) {
+          target.visX = (target.visX || 0) + gx * (1 / old - 1 / next);
+          target.visY = (target.visY || 0) + gy * (1 / old - 1 / next);
+        }
+        target.pageScale = next;
+        // Row 65: at scale 1 the visual viewport IS the layout
+        // viewport, so its offset (relative to the layout scroll)
+        // is 0 — real Chrome clamps it. Without this, a zoom-out
+        // from a panned corner would leave the view panned to the
+        // corner at scale 1 ("stuck at a corner") instead of
+        // centred on the page.
+        if (next === 1) {
+          target.visX = 0;
+          target.visY = 0;
+        }
+      }
+      result = {};
     } else if (method === "Input.dispatchTouchEvent") {
       const tp = params.touchPoints;
       const type = params.type;
@@ -351,7 +400,9 @@ export async function startFakeChrome(opts = {}) {
         id: targetId, url: "about:blank", title: "", ws: null,
         browserWs: null, sessionId: null, screencastOn: false,
         fetchEnabled: false, pageScale: 1, pinch: null,
-        scrollX: 0, scrollY: 0, readyState: initialReadyState(),
+        scrollX: 0, scrollY: 0, visX: 0, visY: 0,
+        maxScrollX: Infinity, maxScrollY: Infinity,
+        readyState: initialReadyState(),
         history: [newHistoryEntry("about:blank")], historyIndex: 0,
       };
       targets.set(targetId, target);
@@ -417,7 +468,8 @@ export async function startFakeChrome(opts = {}) {
     const id = crypto.randomUUID();
     targets.set(id, {
       id, url, title: titleFor(url), ws: null, screencastOn: false,
-      pageScale: 1, pinch: null, scrollX: 0, scrollY: 0,
+      pageScale: 1, pinch: null, scrollX: 0, scrollY: 0, visX: 0, visY: 0,
+      maxScrollX: Infinity, maxScrollY: Infinity,
       readyState: "complete",
       history: [newHistoryEntry("about:blank")], historyIndex: 0,
     });
@@ -522,7 +574,8 @@ export async function startFakeChrome(opts = {}) {
         const id = crypto.randomUUID();
         targets.set(id, {
           id, url: "about:blank", title: "", ws: null, screencastOn: false,
-          pageScale: 1, pinch: null, scrollX: 0, scrollY: 0,
+          pageScale: 1, pinch: null, scrollX: 0, scrollY: 0, visX: 0, visY: 0,
+          maxScrollX: Infinity, maxScrollY: Infinity,
           readyState: "complete",
           // Real Chrome keeps the initial about:blank as a history
           // entry: a fresh tab's history is [about:blank], and the
@@ -607,6 +660,26 @@ export async function startFakeChrome(opts = {}) {
     get closeTargetCalls() { return closeTargetCalls; },
     get unroutedTargetCalls() { return unroutedTargetCalls; },
     get targets() { return targets; },
+    // Row 65: model a page's scrollable range (a short form page
+    // cannot scroll: max 0, 0; a tall page usually cannot scroll
+    // sideways: maxX 0, maxY large). scrollBy clamps to it.
+    setScrollLimits(targetId, maxScrollX, maxScrollY) {
+      const t = targets.get(targetId);
+      if (!t) return;
+      t.maxScrollX = maxScrollX;
+      t.maxScrollY = maxScrollY;
+    },
+    // Row 65: the page point currently under a frame point
+    // (fx, fy): layout scroll + visual offset + frame / scale.
+    // A zoom keeps its anchor when this point does not move.
+    pagePointUnder(targetId, fx, fy) {
+      const t = targets.get(targetId);
+      if (!t) return null;
+      return {
+        x: t.scrollX + (t.visX || 0) + fx / t.pageScale,
+        y: t.scrollY + (t.visY || 0) + fy / t.pageScale,
+      };
+    },
     armFailNextNavigate() { failNextNavigate = true; },
     armFailNavigations(n) { failNavigateCount = n; },
     setActiveElementIsTextField(v) { activeElementIsTextField = Boolean(v); },

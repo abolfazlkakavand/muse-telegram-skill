@@ -526,17 +526,19 @@
   // 200->300 in 1 move = 1.30, in 10 moves = 3.01), so sending
   // moves overshoots however the stream is throttled. Instead the
   // client sends the current finger-distance ratio (a pinchZoom
-  // message, throttled to ~30/sec) and the relay sets the scale
-  // directly with Emulation.setPageScaleFactor — the live scale is
-  // the pinch-start scale times the ratio (verified exact:
-  // 1.5 -> 1.5). No CSS preview: the live page zoom IS the
-  // feedback — the old preview scaled the <img> and shrank the
-  // whole page to a small rect in black (row 57). On release the
-  // relay sets the EXACT final scale (the round-2 correction).
-  // The pivot is the fingers' midpoint (row 60, stage 3): the
-  // client sends it with each live update and the relay scrolls
-  // to keep that page point fixed, instead of magnifying toward
-  // the top-left (setPageScaleFactor anchors at the scroll offset).
+  // message, throttled to ~30/sec) and the relay zooms with a
+  // synthesised pinch gesture (row 65) — the live scale is the
+  // pinch-start scale times the ratio. No CSS preview: the live
+  // page zoom IS the feedback — the old preview scaled the <img>
+  // and shrank the whole page to a small rect in black (row 57).
+  // On release the relay lands the exact final scale (the round-2
+  // correction, also a gesture). The pivot is the fingers'
+  // midpoint (row 60, stage 3): the client sends it with each
+  // live update and the relay's gesture keeps that page point
+  // fixed on both axes, instead of magnifying toward the
+  // top-left (a bare setPageScaleFactor anchors at the scroll
+  // offset, and scrollBy cannot fix it where the page cannot
+  // scroll — row 65).
 
   // Pinch state, set when the second finger goes down: the start
   // distance (screen px). The ratio is measured from it.
@@ -566,10 +568,10 @@
   }
 
   // End a pinch: the zoom is already live (the page followed the
-  // fingers via setPageScaleFactor during the pinch), so there is
+  // fingers via the relay's pinch gesture during the pinch), so there is
   // no replay gesture — replaying it would zoom twice, because
   // the live scale is already the target. End the live touch
-  // carrying the final ratio, so the relay sets the EXACT final
+  // carrying the final ratio, so the relay lands the exact final
   // scale (the round-2 correction), then re-start the finger
   // still down so it can scroll. `liftedId` is the finger that
   // just left the glass, `lifted` its record, at its release
@@ -615,11 +617,12 @@
   // Zoom slider (0-100), bottom-to-top: 0 is normal (scale 1),
   // 100 is the cap (scale 3). Logarithmic, so the steps feel even:
   // scale = 3^(v/100), so 50 is ~1.73. The slider is a slim strip
-  // on the right edge of the frame; dragging it sets the scale
-  // directly on the relay (Emulation.setPageScaleFactor — the same
-  // exact set the pinch correction uses, not a gesture). A pinch
-  // updates the slider back through the state message's pageScale,
-  // so the two stay in sync. Tapping the value bubble resets to 0.
+  // on the right edge of the frame; dragging it zooms on the relay
+  // with a synthesised pinch gesture centred on the viewport
+  // centre (row 65) — the same gesture the pinch correction uses.
+  // A pinch updates the slider back through the state message's
+  // pageScale, so the two stay in sync. Tapping the value bubble
+  // resets to 0.
   var ZOOM_MAX_SCALE = 3;
   var zoomDragging = false;
 
@@ -865,10 +868,10 @@
         p.moved = true;
       }
       // During a pinch no touchMove goes to Chrome — the zoom is
-      // applied live via setPageScaleFactor (see the pinch comment
-      // above startPinch), not a gesture and not a CSS preview.
-      // Send the current finger-distance ratio, throttled to
-      // ~30/sec like single-finger moves: the relay sets the live
+      // applied live via the relay's pinch gesture (see the pinch
+      // comment above startPinch), not a raw gesture and not a CSS
+      // preview. Send the current finger-distance ratio, throttled to
+      // ~30/sec like single-finger moves: the relay zooms the live
       // scale = pinch-start scale * ratio, so the page follows the
       // fingers. The ratio is computed from the stored positions
       // (updated above), so a throttled move still leaves the

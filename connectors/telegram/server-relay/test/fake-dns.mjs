@@ -49,17 +49,31 @@ export function startFakeDns(answers = {}) {
       const { id, qdcount, name, qtype, question } = buildResponse(msg);
       counts.set(name, (counts.get(name) || 0) + 1);
       const entry = answers[name];
+      // An entry may be a string/array (A answer) or an object
+      // { a, aaaaRcode }: aaaaRcode makes AAAA queries fail with that
+      // RCODE (2 = SERVFAIL) while A still answers — the row-64 shape
+      // (a host with A records but a flaky/absent AAAA answer).
       let addrs = [];
-      if (qtype === 1 && entry !== undefined) {
-        const n = (aCounts.get(name) || 0) + 1;
-        aCounts.set(name, n);
-        const list = Array.isArray(entry) ? entry : [entry];
-        addrs = [list[Math.min(n - 1, list.length - 1)]];
+      let rcode = entry === undefined ? 3 : 0; // 3 = NXDOMAIN
+      if (entry !== undefined) {
+        if (qtype === 1) {
+          const aEntry = (typeof entry === "object" && !Array.isArray(entry))
+            ? entry.a : entry;
+          if (aEntry !== undefined) {
+            const n = (aCounts.get(name) || 0) + 1;
+            aCounts.set(name, n);
+            const list = Array.isArray(aEntry) ? aEntry : [aEntry];
+            addrs = [list[Math.min(n - 1, list.length - 1)]];
+          }
+        } else if (qtype === 28 && typeof entry === "object"
+            && !Array.isArray(entry) && Number.isFinite(entry.aaaaRcode)) {
+          rcode = entry.aaaaRcode;
+        }
       }
       const header = Buffer.alloc(12);
       header.writeUInt16BE(id, 0);
-      // 0x8180: response, no error; 0x8183: NXDOMAIN.
-      header.writeUInt16BE(entry === undefined ? 0x8183 : 0x8180, 2);
+      // 0x8180: response, no error; 0x8183: NXDOMAIN; 0x8182: SERVFAIL.
+      header.writeUInt16BE(0x8180 | rcode, 2);
       header.writeUInt16BE(qdcount, 4);
       header.writeUInt16BE(addrs.length, 6);
       header.writeUInt16BE(0, 8);

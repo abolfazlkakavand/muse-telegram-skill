@@ -1,11 +1,11 @@
 // Live pinch zoom tests for the relay (round 4, stage 2, rows
-// 57-58): during a pinch the client sends the current
-// finger-distance ratio (a pinchZoom message) and the relay sets
-// the scale directly with Emulation.setPageScaleFactor, so the
-// page follows the fingers — no touchMove is sent during a pinch
-// and no CSS preview is applied. On release the correction still
-// sets the EXACT final scale. Runs against a real relay process
-// backed by the fake Chrome.
+// 57-58; row 65): during a pinch the client sends the current
+// finger-distance ratio (a pinchZoom message) and the relay zooms
+// with a synthesised pinch gesture, so the page follows the fingers
+// — no touchMove is sent during a pinch and no CSS preview is
+// applied. On release the correction still lands the exact final
+// scale (also a gesture, so the midpoint anchor survives). Runs
+// against a real relay process backed by the fake Chrome.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -130,8 +130,8 @@ after(async () => {
 });
 
 // (a) The scale is applied LIVE during the pinch, before any
-// release: a pinchZoom sets it via setPageScaleFactor, with no
-// touchMove at all. Before the fix the scale stayed at 1 until
+// release: a pinchZoom zooms via a synthesised pinch gesture, with
+// no touchMove at all. Before the fix the scale stayed at 1 until
 // the release move.
 test("during a pinch the scale is applied live, before release", async () => {
   const known = new Set(fake.targets.keys());
@@ -151,11 +151,14 @@ test("during a pinch the scale is applied live, before release", async () => {
   await waitFor(() => Math.abs(pageScaleOf(tabId) - 1.5) < 0.01, 5000);
   assert.equal(pageScaleOf(tabId), 1.5,
     "the live zoom must set the scale before release");
-  // No touchMove reached Chrome — the zoom came from the exact
-  // set, not from a gesture.
+  // No touchMove reached Chrome — the zoom came from the
+  // synthesised pinch gesture, not from a raw gesture.
   assert.equal(
     fake.touchEvents.filter((e) => e.type === "touchMove").length, 0,
     "no touchMove may be sent during a live pinch");
+  assert.ok(fake.calls.some((c) =>
+    c.method === "Input.synthesizePinchGesture" && c.target === tabId),
+    "a synthesised pinch gesture must carry the live zoom");
   // And the slider follows live: a state carrying the new scale.
   assert.ok(messages.find((m) => m.type === "state"
     && Math.abs(m.pageScale - 1.5) < 0.01),
@@ -233,13 +236,13 @@ test("pinchZoom without a pinch record is ignored", async () => {
   await waitFor(() => messages.find((m) => m.type === "state"));
   const send = (o) => ws.send(JSON.stringify(o));
   const callsBefore = fake.calls.filter(
-    (c) => c.method === "Emulation.setPageScaleFactor").length;
+    (c) => c.method === "Input.synthesizePinchGesture").length;
   send({ type: "pinchZoom", ratio: 1.5 });
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(pageScaleOf(tabId), 1, "the scale must stay 1");
   assert.equal(fake.calls.filter(
-    (c) => c.method === "Emulation.setPageScaleFactor").length,
-    callsBefore, "no scale set may happen without a pinch");
+    (c) => c.method === "Input.synthesizePinchGesture").length,
+    callsBefore, "no gesture may happen without a pinch");
   ws.close();
 });
 

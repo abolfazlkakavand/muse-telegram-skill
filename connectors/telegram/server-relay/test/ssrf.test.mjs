@@ -70,6 +70,61 @@ test("assertSafeNavigationUrl allows a public URL", async () => {
   assert.equal(u.hostname, "example.com");
 });
 
+// Row 64: a host whose AAAA answer fails with SERVFAIL (not
+// ENODATA/ENOTFOUND) must still resolve via its public A records.
+// us-east-1.signin.aws has A records but no AAAA records; the AAAA
+// answer (CNAME + NODATA) is surfaced by some resolvers as an error
+// other than ENODATA, and the old code turned that into "cannot
+// resolve host" — the Fetch interceptor then failed the document
+// with BlockedByClient (ERR_BLOCKED_BY_CLIENT).
+test("row 64: a SERVFAIL AAAA answer does not kill a public A record", async () => {
+  const flaky = await startFakeDns({
+    "flaky-aaaa.example": { a: "93.184.216.34", aaaaRcode: 2 },
+  });
+  try {
+    const u = await assertSafeNavigationUrl("https://flaky-aaaa.example/", {
+      dnsServers: [flaky.address],
+    });
+    assert.equal(u.hostname, "flaky-aaaa.example");
+  } finally {
+    await flaky.close();
+  }
+});
+
+// Row 64 (guard still holds): a hostname whose A records are
+// private is still blocked even when its AAAA answer fails.
+test("row 64: a private A record is still blocked when AAAA fails", async () => {
+  const flaky = await startFakeDns({
+    "private-flaky.example": { a: "10.0.0.5", aaaaRcode: 2 },
+  });
+  try {
+    await assert.rejects(
+      assertSafeNavigationUrl("https://private-flaky.example/", {
+        dnsServers: [flaky.address],
+      }),
+      /blocked address/);
+  } finally {
+    await flaky.close();
+  }
+});
+
+// Row 64 (fail-closed): a hostname with no address in either
+// family still fails, even when both families error.
+test("row 64: no address in either family still fails closed", async () => {
+  const flaky = await startFakeDns({
+    "no-addr.example": { aaaaRcode: 2 },
+  });
+  try {
+    await assert.rejects(
+      assertSafeNavigationUrl("https://no-addr.example/", {
+        dnsServers: [flaky.address],
+      }),
+      /cannot resolve host/);
+  } finally {
+    await flaky.close();
+  }
+});
+
 // Row 13: the blocklist gaps. Each blocked range is probed at its
 // edges (first/last address in the range, and the address just
 // outside it), plus the concrete metadata addresses.
