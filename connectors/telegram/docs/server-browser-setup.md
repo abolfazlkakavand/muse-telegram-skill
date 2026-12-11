@@ -28,6 +28,11 @@ sudo apt update && sudo apt install -y wget gnupg
 wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 sudo apt install -y ./google-chrome-stable_current_amd64.deb
 google-chrome --version   # check: prints a version like 158.x
+# Xvfb: Chrome runs HEADED under this virtual display so it looks
+# like a normal desktop browser — Google sign-in refuses headless
+# Chrome ("This browser or app may not be secure"). Without xvfb
+# the relay falls back to headless and sign-in stays blocked.
+sudo apt install -y xvfb
 ```
 
 ## 2. Node.js 22 (the relay needs Node 22 or newer; Ubuntu 24 ships 18)
