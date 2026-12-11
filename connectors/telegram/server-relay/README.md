@@ -30,8 +30,9 @@ Environment (see `server.js` header for the full list): `RELAY_SECRET`
 `3000`), `RELAY_PUBLIC_URL` (e.g. `https://browser.example.com`),
 `CHROME_BIN` (default `google-chrome`), `CHROME_PORT` (default `9222`,
 localhost only), `CHROME_PROFILE` (default `./chrome-profile`),
-`CHROME_HEADED` (default on: headed under Xvfb, `--use-angle=gl` for
-Mesa WebGL; `0` forces headless), `CHROME_TIMEZONE` (IANA zone
+`CHROME_HEADED` (default on: headed under Xvfb 1680x1050,
+`--use-angle=gl` + `LIBGL_ALWAYS_SOFTWARE=1` for Mesa WebGL,
+software compositing; `0` forces headless), `CHROME_TIMEZONE` (IANA zone
 matching the **server/IP location**, e.g. `America/New_York` for
 US-East — the default when unset; `off` disables; local tabs only,
 never forced on remote/Notte tabs),
@@ -42,6 +43,13 @@ defaults: 5 failures in 5 min lock an IP out for 15 min),
 `TELEGRAM_INITDATA_SECRET_HEX` / `TELEGRAM_OWNER_ID` (optional initData
 binding — only the HMAC-SHA256("WebAppData", bot token) value, never
 the token itself),
+`SCREENCAST_QUALITY` / `SCREENCAST_MAX_WIDTH` /
+`SCREENCAST_MAX_HEIGHT` (live frame JPEG, defaults 65 and 896x630 —
+sharper text than the old 720x506 q60), `SCREENCAST_MAX_FPS` /
+`SCREENCAST_IDLE_FPS` (frame-generation caps while interacting /
+reading, defaults 20 / 12, `0` = uncapped; ack pacing enforces
+them so a repainting page cannot make Chrome encode at display
+rate on a small server),
 `WS_HEARTBEAT_MS` (default 30000), `NOTTE_KEEPALIVE_MS` (default
 60000, remote sessions only — see below), `ALLOW_LOCAL_CDP_URL`
 (test-only: `"1"` lets a remote session use a loopback `ws://` CDP

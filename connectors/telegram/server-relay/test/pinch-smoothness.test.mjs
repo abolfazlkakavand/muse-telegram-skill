@@ -286,9 +286,9 @@ test("adaptive frame rate halves under backlog and recovers", async () => {
   ws.close();
 });
 
-// The HTTP screenshot uses the same quality 60 as the screencast —
-// it used to be 70, a bigger download for the same frame.
-test("screenshot action uses quality 60 like the screencast", async () => {
+// The HTTP screenshot uses the same quality as the screencast
+// (row 74: 65).
+test("screenshot action uses quality 65 like the screencast", async () => {
   const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
   const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
@@ -307,7 +307,7 @@ test("screenshot action uses quality 60 like the screencast", async () => {
   const shots = fake.calls.filter((c) =>
     c.method === "Page.captureScreenshot" && c.target === tabId);
   assert.ok(shots.length >= 1, "no captureScreenshot call recorded");
-  for (const s of shots) assert.equal(s.params.quality, 60);
+  for (const s of shots) assert.equal(s.params.quality, 65);
   ws.close();
 });
 

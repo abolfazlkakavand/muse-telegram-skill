@@ -101,6 +101,16 @@
 //                    The wait stays well under the skill's 15s
 //                    relay timeout, so the create call cannot
 //                    time out and retry (row 25).
+//   SCREENCAST_QUALITY / SCREENCAST_MAX_WIDTH / SCREENCAST_MAX_HEIGHT
+//                    live-frame JPEG quality and size (defaults
+//                    65, 896x630 — row 74: sharper text than the old
+//                    720x506 q60 without going to full 1280x900).
+//   SCREENCAST_MAX_FPS / SCREENCAST_IDLE_FPS
+//                    frame-generation caps while interacting /
+//                    while only reading (defaults 20 / 12; 0 =
+//                    uncapped). Ack pacing enforces them so a
+//                    repainting page cannot make Chrome encode at
+//                    display rate on a small server.
 //   ALLOW_LOCAL_CDP_URL  test-only: "1" lets a remote session use a
 //                    loopback ws:// CDP URL (the fake remote Chrome
 //                    in the tests). Never set in production: a
@@ -155,22 +165,39 @@ const CHROME_TIMEZONE = CHROME_TIMEZONE_RAW.toLowerCase() === "off"
 const TLS_CERT = process.env.RELAY_TLS_CERT || "";
 const TLS_KEY = process.env.RELAY_TLS_KEY || "";
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 24 * 60 * 60 * 1000);
-// JPEG quality of every frame (screencast, first-frame screenshot
-// and the HTTP screenshot action). 60 is the default: measured live
-// 2026-12-08 at ~300 KB/s, 8.7 fps on an idle page. Set
-// SCREENCAST_QUALITY=70 on the server to try higher quality —
-// measure the byte cost first (see the round-3 quality probe).
-const SCREENCAST_QUALITY = Number(process.env.SCREENCAST_QUALITY || 60);
+// Row 74 frame tuning. The old 720x506 q60 frame is downscaled
+// 1.78x from the 1280x900 viewport and then upscaled again on a
+// 1080px-wide phone — text softness came mostly from that
+// downscale, not JPEG quality. 896x630 q65 is the measured sweet
+// spot (recompressing live 1280x900 screenshots: ~65-70KB/frame
+// vs ~46KB at 720x506 q60, +24% linear resolution), and the ack
+// pacing below caps generation at 20fps interacting / 12fps
+// reading (live 2026-12-11 the uncapped stream generated 32.9fps
+// on a repainting page, ~15.8Mbit/s of base64 frames), so the
+// sharper frame does not raise net encode pressure. All tunable
+// per server; values are clamped so a typo cannot ask Chrome for
+// an absurd frame.
+function envIntClamped(name, fallback, min, max) {
+  const v = Number(process.env[name]);
+  if (!Number.isFinite(v) || process.env[name] === undefined
+      || process.env[name] === "") return fallback;
+  return Math.max(min, Math.min(max, Math.round(v)));
+}
+const SCREENCAST_QUALITY = envIntClamped("SCREENCAST_QUALITY", 65, 1, 95);
+const SCREENCAST_MAX_WIDTH = envIntClamped("SCREENCAST_MAX_WIDTH", 896, 320, 1280);
+const SCREENCAST_MAX_HEIGHT = envIntClamped("SCREENCAST_MAX_HEIGHT", 630, 180, 900);
+const SCREENCAST_MAX_FPS = envIntClamped("SCREENCAST_MAX_FPS", 20, 0, 60);
+const SCREENCAST_IDLE_FPS = envIntClamped("SCREENCAST_IDLE_FPS", 12, 0, 60);
 // A viewer that connects while the screencast is on but receives no
 // frame within this long is looking at a stuck stream (Chrome stopped
 // painting or the CDP session died): the screencast is restarted once.
 const SCREENCAST_STALL_MS = Number(process.env.SCREENCAST_STALL_MS || 5000);
 // Bytes a viewer may have queued before the relay drops a frame for
 // it instead of queueing a stale one behind it (see the screencast
-// handler). 128KB is ~4 frames at 720x506 quality 60: enough to ride
-// out a hiccup, small enough that the page does not lag the finger
-// on a slow connection.
-const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 131072);
+// handler). 192KB is ~2 frames at 896x630 quality 65 (base64):
+// enough to ride out a hiccup, small enough that the page does not
+// lag the finger on a slow connection.
+const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 196608);
 // Adaptive frame rate: when a viewer cannot drain the stream, the
 // relay used to only drop whole frames for it — bursts of nothing,
 // then a burst of stale frames. Instead, after enough drops in a
@@ -178,8 +205,8 @@ const FRAME_BACKLOG_BYTES = Number(process.env.FRAME_BACKLOG_BYTES || 131072);
 // Chrome generates fewer frames and the frames that do arrive stay
 // evenly spaced; once the viewer drains cleanly for a while it steps
 // back to full rate. The step up is fast, the step down is slow, so
-// it cannot flap. Quality stays 60 and frames stay 720 wide —
-// nothing the owner asked to keep is touched.
+// it cannot flap. The frame size/quality above are untouched —
+// only the generation rate halves under backlog pressure.
 const ADAPT_DROP_THRESHOLD = 8;
 const ADAPT_DROP_WINDOW_MS = 1000;
 const ADAPT_CLEAN_MS = 3000;
@@ -412,6 +439,12 @@ let xvfbProc = null;
 // restart that left Chrome running). Reported on /health so the
 // owner can confirm the headed mode actually took after a pull.
 let chromeMode = "unknown";
+// Row 74: true only when THIS relay spawned Chrome with TZ in its
+// environment. Then the per-tab Emulation.setTimezoneOverride is
+// redundant CDP surface and is skipped; a re-attached Chrome
+// (relay restart) may predate the env, so it still gets the
+// override. Reset whenever Chrome exits or is re-attached.
+let chromeLaunchedWithTimezone = false;
 
 async function chromeVersion() {
   try {
@@ -425,10 +458,12 @@ async function chromeVersion() {
 
 // Row 72: make sure a display exists for headed Chrome. An existing
 // DISPLAY (desktop session, xvfb-run wrapper) is used as-is;
-// otherwise the relay spawns its own Xvfb (1920x1080, so screen.*
-// looks like a normal desktop monitor and is larger than the
-// 1280x900 window — headless reported an 800x600 screen smaller
-// than its own window, a plain automation tell). Returns the
+// otherwise the relay spawns its own Xvfb. Row 74: 1680x1050
+// (a common 16:10 desktop monitor) instead of 1920x1080 — still
+// comfortably larger than the 1280x987 window (headless reported
+// an 800x600 screen smaller than its own window, a plain
+// automation tell), with ~15% fewer framebuffer pixels for Xvfb
+// and the compositor to move on a 2GB server. Returns the
 // DISPLAY value, or null when no display could be started (no xvfb
 // package, display taken, ...) — the caller then falls back to
 // headless instead of failing session creation.
@@ -440,7 +475,7 @@ async function ensureDisplay() {
   let failed = false;
   try {
     xvfbProc = spawn(CHROME_XVFB_BIN,
-      [CHROME_DISPLAY, "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
+      [CHROME_DISPLAY, "-screen", "0", "1680x1050x24", "-nolisten", "tcp"],
       { stdio: "ignore" });
   } catch {
     return null;
@@ -459,7 +494,12 @@ async function ensureDisplay() {
 }
 
 async function ensureChrome() {
-  if (await chromeVersion()) return true;
+  if (await chromeVersion()) {
+    // Re-attached to a Chrome this relay did not spawn: its launch
+    // flags/environment are unknown (see chromeLaunchedWithTimezone).
+    chromeLaunchedWithTimezone = false;
+    return true;
+  }
   // --no-sandbox is only needed when Chrome runs as root: Chrome
   // refuses to start as root with the sandbox on. The relay service
   // runs as a normal user (ubuntu), so the sandbox stays on there
@@ -496,8 +536,21 @@ async function ensureChrome() {
          // --enable-unsafe-swiftshader: Chromium warns that flag
          // lowers security for untrusted content, and this
          // browser signs in to real accounts.
-         "--use-angle=gl"]
+         "--use-angle=gl",
+         // Row 74: WebGL stays available through Mesa, but page
+         // compositing does not go through llvmpipe GL — on a
+         // GPU-less 2GB server GL compositing is CPU work with
+         // extra copies/readbacks, and the owner reported lag
+         // after headed+Mesa. Software compositing is the
+         // cheaper path for 2D pages/scrolling here; WebGL
+         // contexts still work (unlike --disable-gpu, which
+         // would kill them again).
+         "--disable-gpu-compositing"]
       : ["--hide-scrollbars"]),
+    // Row 74: cap raster threads so Chrome + Mesa + JPEG encode do
+    // not oversubscribe a 2-vCPU server (thread thrash reads as
+    // frame drops). Two threads still raster in parallel.
+    "--num-raster-threads=2",
     "--disable-blink-features=AutomationControlled",
     "about:blank",
   ];
@@ -516,6 +569,20 @@ async function ensureChrome() {
         ...process.env,
         ...(headed ? { DISPLAY: display } : {}),
         ...(CHROME_TIMEZONE ? { TZ: CHROME_TIMEZONE } : {}),
+        // Row 74: --use-angle=gl alone did NOT give WebGL live
+        // (2026-12-11, after the Mesa/font install: browserleaks
+        // WebGL/WebGL2 still "disabled or unavailable", CreepJS
+        // WebGL blocked). Mesa must be pinned to its software
+        // driver or ANGLE's GL surface finds no usable GLX
+        // config under Xvfb. LIBGL_ALWAYS_SOFTWARE=1 is the
+        // documented pin for GPU-less servers; LP_NUM_THREADS
+        // caps llvmpipe's worker threads at the server's core
+        // count so a WebGL page cannot starve the relay/encode.
+        // Operator-set values win.
+        ...(headed && process.env.LIBGL_ALWAYS_SOFTWARE === undefined
+          ? { LIBGL_ALWAYS_SOFTWARE: "1" } : {}),
+        ...(headed && process.env.LP_NUM_THREADS === undefined
+          ? { LP_NUM_THREADS: "2" } : {}),
       },
     });
   } catch (err) {
@@ -523,12 +590,14 @@ async function ensureChrome() {
     return false;
   }
   chromeMode = headed ? "headed" : "headless";
+  chromeLaunchedWithTimezone = !!CHROME_TIMEZONE;
   log(`chrome launching ${chromeMode}`
     + (headed ? ` (DISPLAY=${display})` : ""));
   chromeProc.on("error", (err) => { spawnError = err; chromeProc = null; });
   chromeProc.on("exit", () => {
     chromeProc = null;
     chromeMode = "unknown";
+    chromeLaunchedWithTimezone = false;
     // Row 3, belt-and-braces: if Chrome died, every local session
     // is dead too — the per-tab onClose above normally catches this
     // first, but a socket that never fires its close still leaves a
@@ -962,8 +1031,12 @@ async function applyStealth(cdp, { remote = false, probe = null } = {}) {
   // Emulation.setTimezoneOverride drives Intl/Date in the page;
   // TZ in Chrome's spawn env (ensureChrome) covers the process
   // side. Remote tabs are skipped (their proxy country varies).
-  // A bad zone name must not take the rest of stealth down.
-  if (!remote && CHROME_TIMEZONE) {
+  // Row 74: when this relay spawned Chrome with TZ already in its
+  // environment, the override is redundant CDP surface (an
+  // emulation tell a detector can probe) and is skipped; a
+  // re-attached Chrome still gets it. A bad zone name must not
+  // take the rest of stealth down.
+  if (!remote && CHROME_TIMEZONE && !chromeLaunchedWithTimezone) {
     try {
       await cdp.send("Emulation.setTimezoneOverride",
         { timezoneId: CHROME_TIMEZONE });
@@ -1394,7 +1467,7 @@ async function calibrateLocalWindow(cdp, targetId, probe) {
   // the override, exactly as before.
   if (!probe
       || !(probe.outerHeight >= probe.innerHeight + 20)
-      || !(probe.screenWidth >= 1600 && probe.screenHeight >= 900)) {
+      || !(probe.screenWidth >= 1320 && probe.screenHeight >= 1000)) {
     return false;
   }
   let browserCdp = null;
@@ -1459,7 +1532,7 @@ async function finishTab(session, targetId, cdp, url) {
   // its own size (observed 1365x681) and the whole input path assumes
   // 1280x900 — the frame aspect then differs from 1280:900 and taps
   // land off-target. Forcing the metrics here makes every frame
-  // 720x506 and the touch mapping exact. Best-effort like stealth:
+  // the same aspect and the touch mapping exact. Best-effort like stealth:
   // a failure must never break session creation (the mapping degrades,
   // the session still works).
   // Row 73: skipped when the real local window already gives an
@@ -1471,8 +1544,10 @@ async function finishTab(session, targetId, cdp, url) {
       // Row 72: without these, screen.* stays the real display —
       // headless reported 800x600, a screen SMALLER than its own
       // 1280x900 window (live 2026-12-11), which no real desktop
-      // does. 1920x1080 matches the Xvfb screen headed mode uses.
-      screenWidth: 1920, screenHeight: 1080,
+      // does. Row 74: 1680x1050 matches the Xvfb screen headed
+      // mode now uses, so fallback and natural geometry report
+      // the same monitor.
+      screenWidth: 1680, screenHeight: 1050,
     });
   } catch (err) {
     log(`viewport override failed: ${err.message || err}`);
@@ -1484,8 +1559,16 @@ async function finishTab(session, targetId, cdp, url) {
   // continued unmodified, blocked ones fail. Fail-closed: if
   // Fetch.enable throws, addTab throws and no session is created —
   // a tab that cannot be guarded must not browse.
+  // Row 74: only http(s) can reach the network, so only http(s)
+  // is paused. The old "*" pattern also paused every data:/blob:
+  // request just to continue it unchecked — pure latency on
+  // media-heavy pages. The guard itself is unchanged: every
+  // http(s) request still pauses and is checked.
   await cdp.send("Fetch.enable", {
-    patterns: [{ urlPattern: "*", requestStage: "Request" }],
+    patterns: [
+      { urlPattern: "http://*", requestStage: "Request" },
+      { urlPattern: "https://*", requestStage: "Request" },
+    ],
   });
   cdp.on("Fetch.requestPaused", (params) => {
     void handleFetchPaused(cdp, params);
@@ -1498,6 +1581,9 @@ async function finishTab(session, targetId, cdp, url) {
     screencastOn: false,
     screencastRestarted: false,
     frameSkip: 1, // everyNthFrame in force for this tab (adaptive rate)
+    lastFrameAckAt: 0, // row 74 ack pacing (see scheduleFrameAck)
+    frameAckTimer: null,
+    pendingFrameAckId: null,
     lastFrameAt: 0,
     canGoBack: false,
     canGoForward: false,
@@ -1519,9 +1605,11 @@ async function finishTab(session, targetId, cdp, url) {
   cdp.on("Page.screencastFrame", async (params) => {
     if (tab.id !== session.activeTabId) return;
     tab.lastFrameAt = Date.now();
-    try {
-      await cdp.send("Page.screencastFrameAck", { sessionId: params.sessionId });
-    } catch { /* frame ack is best-effort */ }
+    // Row 74: forward first, ack on the pacing schedule. The ack
+    // is what lets Chrome generate the next frame
+    // (maxFramesInFlight 1), so pacing acks caps encode rate
+    // without delaying the frame already in hand.
+    scheduleFrameAck(session, tab, params.sessionId);
     const frame = JSON.stringify({ type: "frame", data: params.data });
     let dropped = 0;
     for (const viewer of session.viewers) {
@@ -1985,19 +2073,57 @@ function resolveAddress(text) {
   return `https://www.google.com/search?q=${encodeURIComponent(t)}`;
 }
 
+// Row 74 ack pacing: Chrome generates the next screencast frame
+// only after the previous one is acked (maxFramesInFlight 1 in
+// startScreencast). Acking immediately let a repainting page drive
+// encode at display rate — live 2026-12-11: 32.9fps and ~15.8Mbit/s
+// of base64 frames on a page the owner was only reading, on a
+// 2GB/2-vCPU server. Pacing acks caps generation at
+// SCREENCAST_MAX_FPS while interacting (input in the last 2s) and
+// SCREENCAST_IDLE_FPS while reading; the frame in hand is always
+// forwarded immediately, so pacing adds no display latency, only
+// a regular frame interval. 0 fps = uncapped (old behaviour).
+function scheduleFrameAck(session, tab, sessionId) {
+  const interacting = Date.now() - (session.lastInputAt || 0) < 2000;
+  const fps = interacting ? SCREENCAST_MAX_FPS : SCREENCAST_IDLE_FPS;
+  if (!fps) {
+    tab.lastFrameAckAt = Date.now();
+    tab.cdp.send("Page.screencastFrameAck", { sessionId }).catch(() => {});
+    return;
+  }
+  const interval = 1000 / fps;
+  const delay = Math.max(0, (tab.lastFrameAckAt || 0) + interval - Date.now());
+  tab.pendingFrameAckId = sessionId;
+  if (tab.frameAckTimer) return;
+  tab.frameAckTimer = setTimeout(() => {
+    tab.frameAckTimer = null;
+    const id = tab.pendingFrameAckId;
+    tab.pendingFrameAckId = null;
+    tab.lastFrameAckAt = Date.now();
+    if (id !== null && id !== undefined) {
+      tab.cdp.send("Page.screencastFrameAck", { sessionId: id })
+        .catch(() => {});
+    }
+  }, delay);
+  if (typeof tab.frameAckTimer.unref === "function") {
+    tab.frameAckTimer.unref();
+  }
+}
+
 async function startScreencast(tab) {
   if (tab.screencastOn) return;
-  // Full frame rate: everyNthFrame 2 halved the frames and made scrolling
-  // look steppy on the phone. Quality stays 60, so each frame costs the
-  // same; only more of them flow. Frames are 720x506: the phone screen
-  // is 720 wide, so 720 is exactly the display width — nothing visible
-  // is lost — and each frame is ~70% smaller to download than 1280x900.
-  // everyNthFrame follows tab.frameSkip: the adaptive rate (see the
-  // screencast frame handler) halves it under backlog pressure and
-  // steps it back when the viewer drains cleanly; it starts at 1.
+  // Row 74: 896x630 q65 frames (see the constants) with ack pacing
+  // capping generation — sharper text than 720x506 q60, no higher
+  // net encode rate. everyNthFrame follows tab.frameSkip: the
+  // adaptive rate (see the screencast frame handler) halves it
+  // under backlog pressure and steps it back when the viewer
+  // drains cleanly; it starts at 1. maxFramesInFlight 1 makes the
+  // ack the pacing signal (Chrome's default of 3 would let it
+  // run ahead of the pacer).
   await tab.cdp.send("Page.startScreencast", {
     format: "jpeg", quality: SCREENCAST_QUALITY,
-    maxWidth: 720, maxHeight: 506, everyNthFrame: tab.frameSkip || 1,
+    maxWidth: SCREENCAST_MAX_WIDTH, maxHeight: SCREENCAST_MAX_HEIGHT,
+    everyNthFrame: tab.frameSkip || 1, maxFramesInFlight: 1,
   });
   tab.screencastOn = true;
   tab.screencastPaused = false; // a running stream is never paused (a new viewer connecting to a paused tab resumes it)
@@ -2028,6 +2154,13 @@ async function stopScreencast(tab) {
   // the stop completes behind it (CDP calls on one session are
   // ordered, so stop-then-start still ends with the stream on).
   tab.screencastOn = false;
+  // Row 74: a paced ack must not fire into a stopped/restarted
+  // stream (its sessionId belongs to the old stream).
+  if (tab.frameAckTimer) {
+    clearTimeout(tab.frameAckTimer);
+    tab.frameAckTimer = null;
+  }
+  tab.pendingFrameAckId = null;
   try { await tab.cdp.send("Page.stopScreencast"); } catch { /* ignore */ }
 }
 

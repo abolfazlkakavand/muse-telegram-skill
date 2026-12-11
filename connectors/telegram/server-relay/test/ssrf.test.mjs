@@ -303,3 +303,27 @@ test("row 13: bracketed IPv6 forms are judged by the blocklist, not rejected by 
     (await assertSafeNavigationUrl("http://[::ffff:8.8.8.8]/")).hostname,
     "[::ffff:808:808]");
 });
+
+// Row 74: simultaneous lookups for the same host share one DNS
+// query pair (a page load fires dozens of subresource checks to
+// one host in parallel), but nothing is cached past the lookup —
+// a later check resolves fresh, so no stale public verdict can
+// survive a DNS flip to a private address.
+test("row 74: concurrent same-host checks coalesce, later checks re-resolve", async () => {
+  const coalesceDns = await startFakeDns({
+    "coalesce.example": "93.184.216.34",
+  });
+  try {
+    const opts = { dnsServers: [coalesceDns.address] };
+    await Promise.all(Array.from({ length: 20 }, () =>
+      assertSafeNavigationUrl("https://coalesce.example/x", opts)));
+    const afterBurst = coalesceDns.queries("coalesce.example");
+    assert.ok(afterBurst <= 2,
+      `20 concurrent checks sent ${afterBurst} DNS queries, expected one A+AAAA pair`);
+    await assertSafeNavigationUrl("https://coalesce.example/y", opts);
+    assert.ok(coalesceDns.queries("coalesce.example") > afterBurst,
+      "a check after the burst must resolve fresh (no verdict cache)");
+  } finally {
+    await coalesceDns.close();
+  }
+});
