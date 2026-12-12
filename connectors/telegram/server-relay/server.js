@@ -140,6 +140,10 @@ import { verifyInitData } from "./lib/initdata.js";
 import { assertSafeNavigationUrl, isBlockedIp, resolveHost, pinnedLookupFor } from "./lib/ssrf.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Release version. Bump together with VERSION in ../bin/telegram.py for
+// every release; tests assert that they match. "-dev" = newer than the
+// last published release.
+const RELAY_VERSION = "3.7.0-dev";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -3827,10 +3831,10 @@ async function handleApi(req, res) {
   if (req.method === "GET" && url.pathname === "/health") {
     const chrome = !!(await chromeVersion());
     // Row 18: /health is unauthenticated, so it reports no session
-    // count — only liveness (ok/chrome/uptime). The skill never
-    // calls /health; it uses the authenticated session endpoints.
+    // count — only liveness (ok/version/chrome/uptime). The version is
+    // not sensitive and lets doctor prove which relay build is running.
     sendJson(res, 200, {
-      ok: true, chrome,
+      ok: true, version: RELAY_VERSION, chrome,
       // Row 72: "headed" | "headless" | "unknown" (re-attached to a
       // Chrome this relay did not launch). Not sensitive, and it is
       // how the owner confirms the headed mode took after a pull.

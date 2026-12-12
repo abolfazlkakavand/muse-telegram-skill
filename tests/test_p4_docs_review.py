@@ -45,8 +45,8 @@ class TestSkillReviewFixes(unittest.TestCase):
                        "at most 3 retries in a row"):
             self.assertIn(needle, self.skill, needle)
 
-    def test_confirmed_state_is_tests_only(self):
-        self.assertIn("confirmed is for tests only, never set it yourself", self.skill)
+    def test_confirmed_state_needs_owner_tap(self):
+        self.assertIn("confirmed needs an owner-confirmation tap", self.skill)
 
     def test_group_task_rules(self):
         for needle in ("never create `gm:` buttons yourself",
@@ -67,7 +67,7 @@ class TestSecurityReviewFixes(unittest.TestCase):
                        "| Conversation notes |",
                        "| Usage alerts |",
                        "never forwarded or quoted text",
-                       "`session set-rotation-prompt` can set any state"):
+                       "directly setting `confirmed` now needs the owner-confirmation tap"):
             self.assertIn(needle, sec, needle)
 
 

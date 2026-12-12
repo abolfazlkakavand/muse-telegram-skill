@@ -37,7 +37,10 @@ CALLBACK_SHAPES = [
     ("browser answer 12", "brw:12"),
     ("browser mode live", "brwmode:live"),
     ("browser mode shot", "brwmode:shot"),
+    ("owner confirm yes", "ownok:0123456789abcdef"),
+    ("owner confirm no", "ownno:0123456789abcdef"),
 ]
+RESERVED_PREFIXES = ("gm:", "clr:", "gr:", "ownok:", "ownno:")
 
 
 class TestCallbackLimit(W):
@@ -48,6 +51,12 @@ class TestCallbackLimit(W):
 
     def test_send_accepts_every_callback_shape(self):
         for name, data in CALLBACK_SHAPES:
+            if data.startswith(RESERVED_PREFIXES):
+                # Watchman-native confirmations are built in code, never by
+                # the agent through send --button.
+                with self.assertRaises(tg.CliError, msg=name):
+                    tg._buttons([f"X|cb:{data}"])
+                continue
             kb = tg._buttons([f"X|cb:{data}"])
             self.assertEqual(kb["inline_keyboard"][0][0]["callback_data"],
                              data, name)

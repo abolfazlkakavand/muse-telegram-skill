@@ -73,7 +73,13 @@ class TestMemoryQuestion(W):
 
     def test_mem_tap_rejected_in_group(self):
         self.pair(chat=-100, sender=42)
-        self._asked_memory()
+        # No owner private chat exists in this setup, so the CLI gate for
+        # asked_memory would fail closed; set the pending question directly
+        # to test the tap handler itself.
+        with tg.state_lock():
+            st = tg.load_state()
+            st["rotation_prompt"]["state"] = "asked_memory"
+            tg.save_state(st)
         code, res, _ = self._tap("mem:summary", chat=-100, sender=42)
         self.assertEqual((code, res["event"]), (0, "idle"))
         st = tg.load_state()

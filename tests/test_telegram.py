@@ -149,19 +149,50 @@ class Base(unittest.TestCase):
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_cli(self, *argv):
-        o, e = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+    def run_cli(self, *argv, auto_owner_approve=True):
+        def once(args):
+            o, e = io.StringIO(), io.StringIO()
+            stdin = sys.stdin
+            pos = None
             try:
-                code = tg.main(list(argv))
-            except SystemExit as exc:
-                code = exc.code
-        def j(s):
+                if stdin is not None and stdin.seekable():
+                    pos = stdin.tell()
+            except Exception:
+                pos = None
+            with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+                try:
+                    code = tg.main(list(args))
+                except SystemExit as exc:
+                    code = exc.code
+            def j(text):
+                try:
+                    return json.loads(text)
+                except ValueError:
+                    return None
+            return code, j(o.getvalue()), j(e.getvalue()), pos
+        code, res, err, pos = once(argv)
+        # Stage 1: sensitive commands now need a real owner tap. The shared
+        # harness simulates that tap (state record -> approved) and re-runs
+        # the exact command, so existing behaviour tests keep testing the
+        # operation itself. Security tests pass auto_owner_approve=False.
+        if (auto_owner_approve and code == 3 and isinstance(res, dict)
+                and res.get("owner_confirmation_required")
+                and res.get("confirmation_id")):
+            cid = res["confirmation_id"]
+            with tg.state_lock():
+                st = tg.load_state()
+                rec = st["owner_confirmations"][cid]
+                rec["status"] = "approved"
+                rec["description"] = ""
+                tg.save_state(st)
             try:
-                return json.loads(s)
-            except ValueError:
-                return None
-        return code, j(o.getvalue()), j(e.getvalue())
+                if pos is not None and sys.stdin.seekable():
+                    sys.stdin.seek(pos)
+            except Exception:
+                pass
+            code, res, err, _ = once(
+                list(argv) + ["--owner-approval", cid])
+        return code, res, err
 
     def pair(self, chat=111, uid=1, sender=None):
         code, res, _ = self.run_cli("pair")
