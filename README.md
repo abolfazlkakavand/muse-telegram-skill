@@ -13,7 +13,7 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 - Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.
 - Long-chat protection: after about 50 messages Muse saves a short memory and continues in a fresh chat, so each wake-up stays cheap. It asks first: it warns you with buttons, you can postpone the change by 10 or 20 messages, and you choose whether the fresh chat gets a full summary or only the main memory.
 - Usage alerts: Muse tells you in Telegram when the weekly quota passes 20, 40, 60, 80, 95 and 100 percent, when your extra tokens run low, and when the quota resets.
-- Safe by design: only chats paired with a one-time code or groups added by the owner can talk to Muse, every message-changing write (send, edit, delete, files, schedules) needs confirmation in code, the bot token is never visible. Details in [SECURITY.md](SECURITY.md).
+- Safe by design: only chats paired with a one-time code or groups added by the owner can talk to Muse, every message-changing write (send, edit, delete, files, schedules) needs confirmation in code, sensitive changes (pairing, revoke, settings, group mode, memory, relay add/remove/secret, alarm delete) need a real owner tap in Telegram bound to that exact operation, repeated delivery does not repeat side effects when the agent reuses its operation id, and the bot token is never visible. Details in [SECURITY.md](SECURITY.md).
 
 ## How it works
 
@@ -192,7 +192,7 @@ sudo ufw allow 2053/tcp
 sudo ufw allow 80/tcp   # only for certbot renewals
 ```
 
-If your server is on a cloud panel (for example AWS Lightsail), open the same port in its firewall too. Check the relay answers: `curl -sk https://127.0.0.1:2053/health` should show `{"ok":true,"chrome":true,...}`.
+If your server is on a cloud panel (for example AWS Lightsail), open the same port in its firewall too. Check the relay answers: `curl -sk https://127.0.0.1:2053/health` should show `{"ok":true,"version":"3.7.0-dev","chrome":true,...}` (the relay version; `doctor` shows the skill version and each configured relay version, and honestly reports an unreachable or too-old relay).
 
 ### 9. Connect the skill
 
@@ -200,7 +200,7 @@ In the Muse chat (private, never in a group):
 
 1. `config set relay_url https://browser.example.com:2053`
 2. `server-browser set-secret` — paste the secret from step 6 on stdin (the command never prints it back).
-3. `server-browser call --method GET --path /health` — check: `{"ok":true,"chrome":true,...}`
+3. `server-browser call --method GET --path /health` — check: `{"ok":true,"version":"3.7.0-dev","chrome":true,...}`
 
 Then say «مرورگر زنده رو باز کن» to the bot and test it live: Muse drives it, you take over by tapping in the WebApp, you close the WebApp and tap the button again to reconnect to the same browser, and you type a password in the WebApp — it goes straight to the browser, never through chat. Afterwards `/openmebrowser` reopens the same live browser with one tap and no Muse wake; `/closemebrowser` closes it the same way.
 
@@ -240,7 +240,7 @@ Messages arrive immediately by default — each message wakes Muse at once, with
 - **Tokens:** idle costs nothing. Each wake-up is one agent turn, and the longer the chat, the dearer a wake-up. Lower the rotation limit with "set the Telegram skill config rotate_after to 30" if you want cheaper chats; you can also send `/new` any time.
 - **Your account:** the paired chat controls your Muse. Turn on Two-Step Verification in Telegram and lock your phone.
 - **Secrets:** Telegram chats are not end-to-end encrypted. Do not send passwords or keys.
-- **Updating:** say "Telegram mode off", paste the install message of the new version, then "Telegram mode on". Your pairing and state in `~/workspace/telegram-state` are kept.
+- **Updating:** say "Telegram mode off", paste the install message of the new version, then "Telegram mode on". Your pairing and state in `~/workspace/telegram-state` are kept. Run `doctor` afterwards: it shows the running skill version and each relay version. A relay only reports its new version after you pull and restart it on the server — until then `doctor` honestly says the relay is too old or unreachable.
 - **Token leaked?** `/revoke` in `@BotFather`, then reconnect through the secure form.
 
 ## Troubleshooting
@@ -255,7 +255,7 @@ Messages arrive immediately by default — each message wakes Muse at once, with
 | Error 409 | A webhook or another program is reading the same bot. An active webhook exits `unhealthy` right away; another poller exits after 2 minutes. Ask Muse for `webhook-info`, and `webhook-delete` if a webhook is set. |
 | "watchman failing, hook disabled" | The watchman crashed repeatedly. Ask Muse for `status` and `events --tail 10`, fix the cause, then say "Telegram mode on". |
 | The internet was down for a long time | The watchman keeps retrying with backoff instead of exiting (set `max_errors` to a non-zero number if you want a cap). Run `status` to see how long it has been retrying and the last error; once the connection returns it resumes automatically and notifies you. |
-| A reply came twice | Rare: Muse took longer than the 10-minute lease and the message was handed over again. Ask Muse for `events --tail 20` and open an issue if it keeps happening. |
+| A reply came twice | Rare: Muse took longer than the 10-minute lease and the message was handed over again. Sends with `--ack-ids` (or an explicit `--operation-id`) are recorded in a durable ledger, so the redelivery returns the first result instead of sending again. Ask Muse for `events --tail 20` and open an issue if it keeps happening. |
 
 ## Limitations
 

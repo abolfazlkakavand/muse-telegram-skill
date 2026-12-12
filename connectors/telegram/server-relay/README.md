@@ -69,6 +69,14 @@ URL; never set in production).
 Full install steps for Ubuntu 24 over Termius SSH are in
 `../docs/server-browser-setup.md`.
 
+`GET /health` is unauthenticated liveness only and returns
+`{"ok":true,"version":"3.7.0-dev","chrome":...}` — no secret, no session
+count. The skill's `doctor` reads it (without sending the relay secret)
+to show which relay build is actually running; an older relay without
+`version`, or an unreachable relay, is reported honestly. Bump
+`RELAY_VERSION` here and `VERSION` in `../bin/telegram.py` together for
+every release.
+
 ## Remote browser (Notte cloud browser)
 
 `POST /sessions` with `{ "url": ..., "cdp_url": "wss://..." }` drives

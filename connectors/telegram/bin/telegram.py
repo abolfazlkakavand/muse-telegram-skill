@@ -6,12 +6,18 @@ Design goals
   that the Muse runtime swaps for the real token, only for api.telegram.org.
 - Incoming messages are untrusted data. Only chats that were paired by the
   owner (one-time code) are ever read; everything else is counted, not shown.
-- Message-changing writes (send, send-photo, send-document, edit, delete,
-  webhook-delete) need --confirm, enforced here in code, not just in prose.
-  `react` and `typing` do not, but they still require a paired chat. Local
-  settings commands (revoke, config, memory, ...) are run by the agent itself
-  and are not confirmation-gated: --confirm is an approval step, not a
-  security boundary against the agent.
+- Message-changing writes (send, send-photo, send-document, edit, delete)
+  need --confirm. Sensitive operations (revoke, config set, groupmode,
+  memory write, pairing changes, relay add/remove/set-secret,
+  webhook-delete, schedule remove and rotation confirmation changes)
+  additionally need a real owner tap in the owner's private Telegram chat,
+  bound to the exact operation fingerprint, once an owner is paired. The
+  agent cannot approve its own request with a flag. Before the first owner
+  is paired, setup operations are allowed so installation can bootstrap.
+- Side-effect commands accept --operation-id. A durable ledger records the
+  operation before it runs and its result after it succeeds, so a redelivered
+  Telegram message does not repeat a send, alarm, config change or browser
+  action when the agent reuses the same operation id.
 - Local files can only be sent from an allowed folder (default ~/workspace).
 - Standard library only. CI runs on Python 3.12 (the tested version).
 
@@ -54,6 +60,10 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
+# Release version. Bump this and RELAY_VERSION in server-relay/server.js
+# together for every release; tests assert that they match. A "-dev" suffix
+# means this build is newer than the last published release.
+VERSION = "3.7.0-dev"
 API_HOST = "api.telegram.org"
 ALLOWED_HOSTS = (API_HOST,)
 CRED_NAMES = ("custom.telegram",)
@@ -78,6 +88,11 @@ SCHEDULE_MAX = 20
 SCHEDULE_MAX_DELAY = 6 * 3600
 SCHEDULE_TEXT_LIMIT = 1000    # UTF-16 units
 GROUP_MODES = ("owner", "everyone", "allowlist")
+OWNER_CONFIRM_TTL = 600
+OWNER_CONFIRM_MAX = 50
+LEDGER_MAX = 500
+LEDGER_TTL = 30 * 24 * 3600
+_OPERATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 READ_ONLY_METHODS = ("getMe", "getUpdates", "getFile", "getWebhookInfo", "getChatMember")
 WATCH_ALLOWED_UPDATES = ["message", "edited_message", "callback_query", "my_chat_member"]
 UNTRUSTED_NOTICE = (
@@ -439,7 +454,8 @@ def _blank_state():
             "clear_pending": {}, "alarm_edit_pending": None,
             "rotation_prompt": _blank_rotation_prompt(),
             "refresh_watermark": 0, "group_role": {}, "usage": _blank_usage(),
-            "browser": _blank_browser(),
+            "browser": _blank_browser(), "ever_paired": False,
+            "owner_confirmations": {}, "operation_ledger": {},
             "server_browser": _blank_server_browser(),
             "notte_browser": _blank_notte_browser(),
             "active_browser": _blank_active_browser()}
@@ -470,7 +486,7 @@ def _public_notte_browser(nb):
     return nb
 
 
-def _clear_notte_browser_session():
+def _clear_notte_browser_session(operation_id=None, payload=None):
     """Clear the Notte session record. The active-browser pointer is
     cleared too when it points at Notte (either mode): otherwise the
     pointer keeps saying Notte is open after it was closed, and the
@@ -482,6 +498,11 @@ def _clear_notte_browser_session():
         ab = st.get("active_browser") or _blank_active_browser()
         if ab.get("kind") == "notte":
             st["active_browser"] = _blank_active_browser()
+        if operation_id:
+            _ledger_in_state(st, operation_id, "notte-browser-clear",
+                             payload or {},
+                             {"notte_browser": _public_notte_browser(
+                                 _blank_notte_browser())})
         save_state(st)
 
 
@@ -510,7 +531,7 @@ def _blank_server_browser():
             "relay_name": None}
 
 
-def _clear_server_browser_session():
+def _clear_server_browser_session(operation_id=None, payload=None):
     """Clear the live session state, keeping the stored relay secret, so
     the owner never has to paste it again after a session ends. The
     active-browser pointer is cleared too when it points at this
@@ -530,6 +551,11 @@ def _clear_server_browser_session():
                 ab.get("kind") == "notte"
                 and ab.get("notte_mode") == "live"):
             st["active_browser"] = _blank_active_browser()
+        if operation_id:
+            _ledger_in_state(st, operation_id, "server-browser-clear",
+                             payload or {},
+                             {"server_browser": _public_server_browser(
+                                 _blank_server_browser())})
         save_state(st)
 
 
@@ -1218,6 +1244,60 @@ def _normalize_state(raw, issues=None):
     elif cp is not None:
         issues.append("clear_pending")
     st["clear_pending"] = clear_pending
+    raw_conf = st.get("owner_confirmations")
+    confirmations = {}
+    if isinstance(raw_conf, dict):
+        for cid_key, rec in raw_conf.items():
+            if not (isinstance(cid_key, str) and isinstance(rec, dict)
+                    and isinstance(rec.get("op"), str)
+                    and isinstance(rec.get("fingerprint"), str)
+                    and rec.get("status") in ("pending", "approved", "rejected", "used")
+                    and _is_num(rec.get("created")) and _is_num(rec.get("expires"))):
+                issues.append("owner_confirmations")
+                continue
+            confirmations[cid_key] = {
+                "op": rec["op"], "fingerprint": rec["fingerprint"],
+                "status": rec["status"], "created": float(rec["created"]),
+                "expires": float(rec["expires"]),
+                "chat_id": rec.get("chat_id") if _is_int(rec.get("chat_id")) else None,
+                "owner_id": rec.get("owner_id") if _is_int(rec.get("owner_id")) else None,
+                "message_id": rec.get("message_id") if _is_int(rec.get("message_id")) else None,
+                "description": rec.get("description") if isinstance(rec.get("description"), str) else "",
+            }
+    elif raw_conf is not None:
+        issues.append("owner_confirmations")
+    st["owner_confirmations"] = confirmations
+    raw_ledger = st.get("operation_ledger")
+    ledger = {}
+    if isinstance(raw_ledger, dict):
+        for oid, rec in raw_ledger.items():
+            if not (isinstance(oid, str) and _OPERATION_ID_RE.fullmatch(oid)
+                    and isinstance(rec, dict)
+                    and isinstance(rec.get("op"), str)
+                    and isinstance(rec.get("fingerprint"), str)
+                    and rec.get("status") in ("started", "completed")
+                    and _is_num(rec.get("created")) and _is_num(rec.get("updated"))):
+                issues.append("operation_ledger")
+                continue
+            result = rec.get("result")
+            ledger[oid] = {
+                "op": rec["op"], "fingerprint": rec["fingerprint"],
+                "status": rec["status"], "created": float(rec["created"]),
+                "updated": float(rec["updated"]),
+                "result": result if isinstance(result, dict) else {},
+            }
+    elif raw_ledger is not None:
+        issues.append("operation_ledger")
+    st["operation_ledger"] = ledger
+    # Bootstrap is only for a never-paired installation. Once any trust
+    # state has existed, revoking the last owner must not silently reopen
+    # sensitive operations to an agent-only approval path.
+    # A legacy ownerless group (allowed chat, no tracked owner, no marker)
+    # must still be able to pair again / be revoked: that is the recovery
+    # path for pre-owner-tracking installs. Once an owner exists in this
+    # version the marker is persisted, so revoking the last owner later
+    # does not reopen bootstrap.
+    st["ever_paired"] = bool(st.get("ever_paired") is True or st.get("owners"))
     return st
 
 
@@ -1340,6 +1420,325 @@ def require_confirm(args, preview):
 
 
 # --------------------------------------------------------------------------
+# owner confirmation + idempotency ledger
+# --------------------------------------------------------------------------
+
+def _fingerprint(op, payload):
+    raw = json.dumps({"op": op, "payload": payload}, ensure_ascii=False,
+                     sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _prune_confirmations(st, now=None):
+    now = time.time() if now is None else now
+    confs = st.setdefault("owner_confirmations", {})
+    for cid in list(confs):
+        rec = confs[cid]
+        # Approved records get the same short life as pending ones. Used and
+        # rejected tombstones stay until expiry so a replay or an immediate
+        # re-request after "no" cannot spam the owner or reuse the tap.
+        if rec.get("expires", 0) < now:
+            del confs[cid]
+    while len(confs) > OWNER_CONFIRM_MAX:
+        oldest = min(confs, key=lambda k: confs[k].get("created", 0))
+        del confs[oldest]
+
+
+def _owner_private_chat(st):
+    owners = _owner_ids(st)
+    priv = [c for c in st["allowed_chats"] if c > 0 and c in owners]
+    return (priv[0] if priv else None), owners
+
+
+def _owner_confirmation_chat(st, allow_group=False):
+    """(chat_id, owner_id, owners) for a confirmation request.
+
+    The owner's private chat is always preferred. A group fallback exists
+    only for operations whose description is not private (pairing, revoke,
+    group mode, schedule delete, rotation, relay add/remove) and only when
+    no owner private chat is paired yet — otherwise an owner who paired a
+    group first could never pair their private chat. The tap is still
+    accepted only from the recorded owner id in that exact chat.
+    """
+    chat_id, owners = _owner_private_chat(st)
+    if chat_id is not None:
+        return chat_id, chat_id, owners
+    if allow_group and owners:
+        owner_of = st.get("owner_of") or {}
+        for cid in st["allowed_chats"]:
+            if cid < 0 and owner_of.get(str(cid)) in owners:
+                return cid, owner_of[str(cid)], owners
+        for cid in st["allowed_chats"]:
+            if cid < 0:
+                return cid, sorted(owners)[0], owners
+    return None, None, owners
+
+
+def _confirmation_exit(rec, cid):
+    out({"ok": False, "confirmation_required": True,
+         "owner_confirmation_required": True,
+         "confirmation_id": cid, "operation": rec["op"],
+         "expires_in_seconds": max(0, int(rec["expires"] - time.time())),
+         "how": "The owner must tap «تأیید می‌کنم ✅» in their private "
+                "Telegram chat. Then re-run the exact same command with "
+                f"--owner-approval {cid}. Use `confirm-wait --id {cid}` "
+                "to wait for the tap. Do not change the operation: the "
+                "approval is bound to its exact fingerprint."})
+    sys.exit(3)
+
+
+def _require_owner_approval(args, op, payload, description,
+                            allow_group=False):
+    """Require a real owner tap for one exact sensitive operation.
+
+    Returns a small dict when execution may proceed. Before any owner is
+    paired this is the bootstrap path (installation itself); afterwards the
+    agent must first create a request, the owner taps in private Telegram,
+    and the exact same command is re-run. A matching approved record is
+    consumed atomically before execution, so it can never approve twice.
+    """
+    fp = _fingerprint(op, payload)
+    approval_id = getattr(args, "owner_approval", None)
+    now = time.time()
+    created = None
+    with state_lock():
+        st = load_state()
+        _prune_confirmations(st, now)
+        chat_id, owner_id, owners = _owner_confirmation_chat(
+            st, allow_group=allow_group)
+        if not owners:
+            if not st.get("ever_paired"):
+                save_state(st)
+                return {"bootstrap": True}
+            save_state(st)
+            raise CliError(
+                "no paired owner private chat for confirmation", 4,
+                hint="This installation was paired before, so bootstrap is "
+                     "closed. Pair the owner's private chat again through "
+                     "the install/recovery flow; sensitive operations fail "
+                     "closed without an owner tap.")
+        confs = st.setdefault("owner_confirmations", {})
+        if approval_id:
+            rec = confs.get(approval_id)
+            if rec is None:
+                save_state(st)
+                raise CliError("owner approval not found or expired", 3,
+                               hint="Run the command without --owner-approval "
+                                    "to ask the owner again.")
+            if rec["op"] != op or not hmac.compare_digest(rec["fingerprint"], fp):
+                save_state(st)
+                raise CliError("owner approval does not match this operation", 3,
+                               hint="Approvals are bound to the exact operation. "
+                                    "Ask the owner for the changed operation.")
+            if rec["status"] == "rejected":
+                save_state(st)
+                raise CliError("the owner rejected this operation", 3)
+            if rec["status"] == "used":
+                save_state(st)
+                raise CliError("owner approval was already used", 3)
+            if rec["status"] != "approved":
+                save_state(st)
+                _confirmation_exit(rec, approval_id)
+            rec["status"] = "used"
+            rec["description"] = ""
+            save_state(st)
+            log_event("owner_confirmation_used", op=op, confirmation_id=approval_id)
+            return {"confirmation_id": approval_id}
+        # A matching approved tap can be consumed even if the agent lost the
+        # id in a redelivery; it still approves exactly one execution.
+        for cid, rec in sorted(confs.items(), key=lambda kv: kv[1]["created"]):
+            if (rec["op"] == op and rec["fingerprint"] == fp
+                    and rec["status"] == "approved"):
+                rec["status"] = "used"
+                rec["description"] = ""
+                save_state(st)
+                log_event("owner_confirmation_used", op=op, confirmation_id=cid)
+                return {"confirmation_id": cid}
+        for cid, rec in confs.items():
+            if rec["op"] == op and rec["fingerprint"] == fp:
+                if rec["status"] == "pending":
+                    save_state(st)
+                    _confirmation_exit(rec, cid)
+                if rec["status"] == "rejected":
+                    save_state(st)
+                    raise CliError("the owner rejected this operation", 3,
+                                   hint="Do not ask again until the owner "
+                                        "explicitly orders it in a new request.")
+        if chat_id is None:
+            save_state(st)
+            raise CliError("no paired owner private chat for confirmation", 4,
+                           hint="Pair the owner's private chat first; sensitive "
+                                "operations fail closed without it.")
+        cid = secrets.token_hex(8)
+        while cid in confs:
+            cid = secrets.token_hex(8)
+        rec = {"op": op, "fingerprint": fp, "status": "pending",
+               "created": now, "expires": now + OWNER_CONFIRM_TTL,
+               "chat_id": chat_id, "owner_id": owner_id,
+               "message_id": None, "description": description[:3000]}
+        confs[cid] = rec
+        _prune_confirmations(st, now)
+        save_state(st)
+        created = (cid, dict(rec))
+    cid, rec = created
+    text = ("⚠️ تأیید مالک لازم است\n\n"
+            f"{description}\n\n"
+            "اگر خودت این کار را خواسته‌ای، تأیید کن. "
+            "این تأیید فقط برای همین کار و فقط یک بار است و تا ۱۰ دقیقه اعتبار دارد.")
+    markup = {"inline_keyboard": [[
+        {"text": "تأیید می‌کنم ✅", "callback_data": f"ownok:{cid}"},
+        {"text": "نه، انجام نده ❌", "callback_data": f"ownno:{cid}"},
+    ]]}
+    try:
+        res = api("sendMessage", {"chat_id": rec["chat_id"], "text": text,
+                                  "reply_markup": markup}, retry=False)
+    except CliError:
+        with state_lock():
+            st = load_state()
+            st.get("owner_confirmations", {}).pop(cid, None)
+            save_state(st)
+        raise
+    with state_lock():
+        st = load_state()
+        if cid in st.get("owner_confirmations", {}):
+            st["owner_confirmations"][cid]["message_id"] = res.get("message_id")
+            save_state(st)
+    log_event("owner_confirmation_requested", op=op, confirmation_id=cid)
+    _confirmation_exit(rec, cid)
+
+
+def _validate_operation_id(value):
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not _OPERATION_ID_RE.fullmatch(value):
+        raise CliError("operation id must be 1-128 letters, digits, . _ : -", 2)
+    return value
+
+
+def _prune_ledger(st, now=None):
+    now = time.time() if now is None else now
+    ledger = st.setdefault("operation_ledger", {})
+    for oid in list(ledger):
+        if ledger[oid].get("updated", 0) < now - LEDGER_TTL:
+            del ledger[oid]
+    while len(ledger) > LEDGER_MAX:
+        # Never prune a started operation to make room: its outcome is
+        # unknown and pruning it would allow the duplicate we must prevent.
+        completed = [oid for oid, rec in ledger.items()
+                     if rec.get("status") == "completed"]
+        if not completed:
+            break
+        oldest = min(completed, key=lambda k: ledger[k].get("updated", 0))
+        del ledger[oldest]
+
+
+def _ledger_record(operation_id, op, payload):
+    """Return the ledger record for operation_id, or None.
+
+    A fingerprint mismatch is always an error: reusing an operation id for a
+    different action must never silently return the first action's result.
+    """
+    if not operation_id:
+        return None
+    fp = _fingerprint(op, payload)
+    with state_lock():
+        st = load_state()
+        _prune_ledger(st)
+        rec = st.get("operation_ledger", {}).get(operation_id)
+        save_state(st)
+    if rec is not None and (rec["op"] != op
+                            or not hmac.compare_digest(rec["fingerprint"], fp)):
+        raise CliError("operation id was already used for a different operation", 2,
+                       hint="Use a new --operation-id for a new action; reuse "
+                            "the same id only to retry the exact same action.")
+    return rec
+
+
+def _ledger_completed(operation_id, op, payload):
+    rec = _ledger_record(operation_id, op, payload)
+    return rec if rec and rec.get("status") == "completed" else None
+
+
+def _ledger_begin(operation_id, op, payload):
+    """Record intent before a side effect. Returns completed record if any."""
+    if not operation_id:
+        return None
+    fp = _fingerprint(op, payload)
+    now = time.time()
+    with state_lock():
+        st = load_state()
+        _prune_ledger(st)
+        ledger = st.setdefault("operation_ledger", {})
+        rec = ledger.get(operation_id)
+        if rec is not None:
+            if rec["op"] != op or not hmac.compare_digest(rec["fingerprint"], fp):
+                save_state(st)
+                raise CliError(
+                    "operation id was already used for a different operation", 2)
+            save_state(st)
+            if rec["status"] == "completed":
+                return rec
+            raise CliError(
+                "this operation already started; its outcome is unknown, "
+                "so it was not repeated", 1,
+                hint="Check whether the first attempt took effect before "
+                     "using a new operation id.",
+                extra={"operation_id": operation_id,
+                       "operation_status": "started",
+                       "result": rec.get("result") or {}})
+        ledger[operation_id] = {"op": op, "fingerprint": fp,
+                                "status": "started", "created": now,
+                                "updated": now, "result": {}}
+        _prune_ledger(st, now)
+        save_state(st)
+    return None
+
+
+def _ledger_update(operation_id, result, completed=False):
+    if not operation_id:
+        return
+    with state_lock():
+        st = load_state()
+        rec = st.get("operation_ledger", {}).get(operation_id)
+        if rec is not None:
+            rec["result"] = dict(result or {})
+            rec["updated"] = time.time()
+            if completed:
+                rec["status"] = "completed"
+            _prune_ledger(st)
+            save_state(st)
+
+
+def _ledger_complete(operation_id, result):
+    _ledger_update(operation_id, result, completed=True)
+
+
+def _ledger_forget(operation_id):
+    """Drop a started record after a definite pre-effect failure."""
+    if not operation_id:
+        return
+    with state_lock():
+        st = load_state()
+        rec = st.get("operation_ledger", {}).get(operation_id)
+        if rec is not None and rec.get("status") == "started":
+            del st["operation_ledger"][operation_id]
+            save_state(st)
+
+
+def _ledger_in_state(st, operation_id, op, payload, result):
+    """Complete a ledger entry inside a state mutation's own atomic save."""
+    if not operation_id:
+        return
+    now = time.time()
+    st.setdefault("operation_ledger", {})[operation_id] = {
+        "op": op, "fingerprint": _fingerprint(op, payload),
+        "status": "completed", "created": now, "updated": now,
+        "result": dict(result or {})}
+    _prune_ledger(st, now)
+
+
+# --------------------------------------------------------------------------
 # pairing
 # --------------------------------------------------------------------------
 _PAIR_RE = re.compile(r"^/pair(?:@\w+)?\s+(\d{8})\s*$")
@@ -1405,6 +1804,7 @@ def _try_pair(st, msg):
         if cid is not None:
             st["last_paired"] = {"chat_id": cid, "salt": pair["salt"],
                                  "at": time.time(), "reported": False}
+        st["ever_paired"] = True
         st["pair"] = None
         return {"result": cid, "status": "paired", "tries_left": None}
     by_user[key] = by_user.get(key, 0) + 1
@@ -1786,6 +2186,20 @@ def cmd_me(a):
 
 
 def cmd_pair(a):
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"action": "create_pairing_code"}
+    done = _ledger_completed(operation_id, "pair", payload)
+    if done:
+        out({"ok": True, "already_created": True,
+             "note": "This pairing-code operation already ran; the code is "
+                     "not shown again. Create a new code with a new "
+                     "operation id only if the owner asks."})
+        return
+    _require_owner_approval(
+        a, "pair", payload,
+        "ساختن کد جفت‌شدن تازه برای ربات. کد قبلیِ استفاده‌نشده باطل می‌شود و "
+        "هرکس کد تازه را در چت ربات بفرستد، به‌عنوان مالک/چت مجاز ثبت می‌شود.",
+        allow_group=True)
     code = f"{secrets.randbelow(10 ** 8):08d}"
     salt = secrets.token_hex(8)
     with state_lock():
@@ -1793,6 +2207,8 @@ def cmd_pair(a):
         st["pair"] = {"salt": salt, "hash": _pair_hash(code, salt),
                       "expires": time.time() + PAIR_TTL, "tries": 0, "by_user": {}}
         st["last_paired"] = None
+        _ledger_in_state(st, operation_id, "pair", payload,
+                         {"created": True})
         save_state(st)
     username = None
     try:
@@ -1923,6 +2339,69 @@ def cmd_pair_wait(a):
     _pair_wait_failed()
 
 
+def cmd_confirm_wait(a):
+    """Wait for an owner-confirmation tap without waking Muse.
+
+    With a watchman running this only watches state. Without one it takes
+    the watch lock and processes updates itself (messages still land in the
+    inbox), exactly like pair-wait, so a tap is never stranded.
+    """
+    deadline = time.monotonic() + max(1, min(a.seconds, 300))
+
+    def snapshot():
+        with state_lock():
+            st = load_state()
+            _prune_confirmations(st)
+            rec = st.get("owner_confirmations", {}).get(a.id)
+            save_state(st)
+            return dict(rec) if rec else None
+
+    def finish(rec):
+        if rec is None:
+            out({"ok": False, "confirmation_id": a.id, "status": "expired"})
+            sys.exit(1)
+        if rec["status"] in ("approved", "rejected", "used"):
+            out({"ok": rec["status"] in ("approved", "used"),
+                 "confirmation_id": a.id, "status": rec["status"],
+                 "operation": rec["op"]})
+            if rec["status"] == "rejected":
+                sys.exit(3)
+            return True
+        return False
+
+    if finish(snapshot()):
+        return
+    if _watch_pid():
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            if finish(snapshot()):
+                return
+        out({"ok": False, "confirmation_id": a.id, "status": "pending"})
+        sys.exit(1)
+    lock = _try_lock_watch(holder="confirm-wait")
+    if lock is None:
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            if finish(snapshot()):
+                return
+        out({"ok": False, "confirmation_id": a.id, "status": "pending"})
+        sys.exit(1)
+    try:
+        while time.monotonic() < deadline:
+            slice_ = int(min(25, max(1, deadline - time.monotonic())))
+            updates = _fetch(slice_, 100, retry=True,
+                             allowed_updates=WATCH_ALLOWED_UPDATES)
+            new, natives, paired = _apply(updates, include_edited=True,
+                                          native=True, edits_in_place=True)
+            _effects(new, natives, [], paired, "none")
+            if finish(snapshot()):
+                return
+    finally:
+        lock.close()
+    out({"ok": False, "confirmation_id": a.id, "status": "pending"})
+    sys.exit(1)
+
+
 def cmd_chats(a):
     out({"ok": True, "allowed_chats": load_state()["allowed_chats"]})
 
@@ -1948,6 +2427,16 @@ def _drop_owner(st, cid):
 
 def cmd_revoke(a):
     cid = parse_chat_id(a.chat_id)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"chat_id": cid}
+    done = _ledger_completed(operation_id, "revoke", payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True))
+        return
+    _require_owner_approval(
+        a, "revoke", payload,
+        f"قطع اتصال چت {cid} از ربات. پیام‌های در انتظار، تنظیمات گروه و "
+        "آلارم‌های همین چت هم حذف می‌شوند.", allow_group=True)
     with state_lock():
         st = load_state()
         existed = cid in st["allowed_chats"]
@@ -1965,6 +2454,10 @@ def cmd_revoke(a):
         st["schedules"] = [sc for sc in st.get("schedules", [])
                            if sc.get("chat_id") != cid]
         removed, note = _drop_owner(st, cid)
+        _ledger_in_state(st, operation_id, "revoke", payload, {
+            "revoked": existed, "allowed_chats": list(st["allowed_chats"]),
+            "discarded_pending": len(gone),
+            "owner_removed": removed is not None})
         save_state(st)
     body = {"ok": True, "revoked": existed, "allowed_chats": st["allowed_chats"],
             "discarded_pending": len(gone), "owner_removed": removed is not None}
@@ -2314,6 +2807,9 @@ def _one_button(spec):
     if target.startswith("cb:"):
         cb_data = target[3:].strip()
         cb_clean, _ = clean(cb_data, 200)
+        if cb_data.startswith(("gm:", "clr:", "gr:", "ownok:", "ownno:")):
+            raise CliError(
+                "callback data prefix is reserved for watchman confirmations", 2)
         if (not cb_data or cb_clean != cb_data
                 or len(cb_data.encode("utf-8")) > 64):
             raise CliError(
@@ -2420,16 +2916,52 @@ def cmd_send(a):
                     btn_preview.append({"label": btn["text"], "url": btn["url"]})
                 else:
                     btn_preview.append({"label": btn["text"], "callback_data": btn["callback_data"]})
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    if operation_id is None and plan and plan.get("ids"):
+        operation_id = (f"send:{cid}:"
+                        f"{_fingerprint('ack-ids', plan['ids'])[:16]}:"
+                        f"{_fingerprint('send', {'text': text})[:16]}")
+    op_payload = {"chat_id": cid, "text": text, "format": a.format,
+                  "buttons": btn_preview, "reply_to": a.reply_to,
+                  "thread_id": a.thread_id, "silent": a.silent,
+                  "no_preview": a.no_preview}
+    done = _ledger_completed(operation_id, "send", op_payload)
+    if done:
+        ack = _run_ack(plan)
+        out({"ok": True, "chat_id": cid,
+             "message_ids": done["result"].get("message_ids", []),
+             "parts": done["result"].get("parts", len(parts)),
+             "parse_fallback": done["result"].get("parse_fallback", False),
+             "ack": ack, "duplicate": True})
+        return
     require_confirm(a, {"action": "send", "chat_id": cid, "parts": len(parts),
                         "from_part": start + 1, "format": a.format,
                         "buttons": btn_preview,
                         "text_preview": preview_text[:500]})
+    prior = _ledger_record(operation_id, "send", op_payload)
+    resumed_ids = []
+    if prior and prior.get("status") == "started":
+        prior_result = prior.get("result") or {}
+        next_part = prior_result.get("next_part")
+        if _is_int(next_part) and start + 1 < next_part <= len(parts) + 1:
+            resumed_ids = list(prior_result.get("message_ids") or [])
+            start = next_part - 1
+        elif start == 0 and not prior_result.get("message_ids"):
+            raise CliError(
+                "this send already started; its outcome is unknown, so it "
+                "was not repeated", 1,
+                hint="Check the chat before sending again with a new "
+                     "operation id.",
+                extra={"operation_id": operation_id,
+                       "operation_status": "started"})
+    if prior is None:
+        _ledger_begin(operation_id, "send", op_payload)
     if a.typing:
         try:
             api("sendChatAction", {"chat_id": cid, "action": "typing"}, retry=False)
         except CliError:
             pass
-    ids, fallback = [], False
+    ids, fallback = list(resumed_ids), False
     for i in range(start, len(parts)):
         part_text = md_to_html(parts[i]) if a.format == "md" else parts[i]
         payload = {"chat_id": cid, "text": part_text}
@@ -2453,6 +2985,12 @@ def cmd_send(a):
                 else:
                     raise
         except CliError as exc:
+            if ids:
+                _ledger_update(operation_id, {
+                    "message_ids": ids, "parts": len(parts),
+                    "next_part": i + 1, "parse_fallback": fallback})
+            elif exc.extra.get("error_code") is not None:
+                _ledger_forget(operation_id)
             exc.extra = dict(exc.extra, sent_message_ids=ids, failed_part=i + 1,
                              total_parts=len(parts))
             if ids or start:
@@ -2461,6 +2999,12 @@ def cmd_send(a):
                     f"--from-part {i + 1}, not from the start.")
             raise
         ids.append(res.get("message_id"))
+        _ledger_update(operation_id, {
+            "message_ids": ids, "parts": len(parts),
+            "next_part": i + 2, "parse_fallback": fallback})
+    _ledger_complete(operation_id, {
+        "message_ids": ids, "parts": len(parts),
+        "next_part": len(parts) + 1, "parse_fallback": fallback})
     ack = _run_ack(plan)
     out({"ok": True, "chat_id": cid, "message_ids": ids, "parts": len(parts),
          "parse_fallback": fallback, "ack": ack})
@@ -2484,28 +3028,58 @@ def _send_media(a, method, field, max_bytes):
         fields["message_thread_id"] = a.thread_id
     if a.silent:
         fields["disable_notification"] = True
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    content = None
+    real = None
     if a.url:
         if not a.url.startswith("https://") or len(a.url) > 2000:
             raise CliError("--url must be an https:// link", 2)
-        require_confirm(a, {"action": method, "chat_id": cid, "url": a.url,
-                            "caption": caption})
-        fields[field] = a.url
-        res = api(method, {k: v for k, v in fields.items() if v is not None},
-                  retry=False)
+        source = {"url": a.url}
+        preview = {"action": method, "chat_id": cid, "url": a.url,
+                   "caption": caption}
     else:
         real = safe_file(a.file, max_bytes)
-        require_confirm(a, {"action": method, "chat_id": cid,
-                            "file": os.path.basename(real),
-                            "bytes": os.path.getsize(real), "caption": caption})
         with open(real, "rb") as fh:
             content = fh.read()
-        ctype = mimetypes.guess_type(real)[0] or "application/octet-stream"
-        form = {k: (json.dumps(v) if isinstance(v, dict)
-                    else ("true" if v is True else v))
-                for k, v in fields.items()}
-        res = api(method, form, timeout=120,
-                  multipart=(field, os.path.basename(real), content, ctype),
-                  retry=False)
+        source = {"file": os.path.basename(real), "bytes": len(content),
+                  "sha256": hashlib.sha256(content).hexdigest()}
+        preview = {"action": method, "chat_id": cid,
+                   "file": os.path.basename(real),
+                   "bytes": len(content), "caption": caption}
+    op_payload = {"chat_id": cid, "method": method, "source": source,
+                  "caption": caption, "reply_to": a.reply_to,
+                  "thread_id": a.thread_id, "silent": a.silent}
+    if operation_id is None and plan and plan.get("ids"):
+        operation_id = (f"{method}:{cid}:"
+                        f"{_fingerprint('ack-ids', plan['ids'])[:16]}:"
+                        f"{_fingerprint(method, op_payload)[:16]}")
+    done = _ledger_completed(operation_id, method, op_payload)
+    if done:
+        ack = _run_ack(plan)
+        out({"ok": True, "chat_id": cid,
+             "message_id": done["result"].get("message_id"),
+             "ack": ack, "duplicate": True})
+        return
+    require_confirm(a, preview)
+    _ledger_begin(operation_id, method, op_payload)
+    try:
+        if a.url:
+            fields[field] = a.url
+            res = api(method, {k: v for k, v in fields.items() if v is not None},
+                      retry=False)
+        else:
+            ctype = mimetypes.guess_type(real)[0] or "application/octet-stream"
+            form = {k: (json.dumps(v) if isinstance(v, dict)
+                        else ("true" if v is True else v))
+                    for k, v in fields.items()}
+            res = api(method, form, timeout=120,
+                      multipart=(field, os.path.basename(real), content, ctype),
+                      retry=False)
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        raise
+    _ledger_complete(operation_id, {"message_id": res.get("message_id")})
     ack = _run_ack(plan)
     out({"ok": True, "chat_id": cid, "message_id": res.get("message_id"), "ack": ack})
 
@@ -2524,6 +3098,15 @@ def cmd_edit(a):
     send_text = md_to_html(text) if a.format == "md" else text
     if not text.strip() or ulen(send_text) > TEXT_LIMIT:
         raise CliError("text must be 1-4000 characters", 2)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    op_payload = {"chat_id": cid, "message_id": a.message_id, "text": text,
+                  "format": a.format, "clear_buttons": a.clear_buttons}
+    done = _ledger_completed(operation_id, "edit", op_payload)
+    if done:
+        out({"ok": True, "chat_id": cid, "message_id": a.message_id,
+             "parse_fallback": done["result"].get("parse_fallback", False),
+             "duplicate": True})
+        return
     require_confirm(a, {"action": "edit", "chat_id": cid,
                         "message_id": a.message_id, "text_preview": text[:500]})
     payload = {"chat_id": cid, "message_id": a.message_id, "text": send_text}
@@ -2533,34 +3116,66 @@ def cmd_edit(a):
     if a.clear_buttons:
         payload["reply_markup"] = {"inline_keyboard": []}
     fallback = False
+    _ledger_begin(operation_id, "edit", op_payload)
     try:
-        api("editMessageText", payload, retry=False)
-    except CliError as exc:
-        if mode and "parse entities" in str(exc).lower():
-            payload.pop("parse_mode")
-            if a.format == "md":
-                payload["text"] = text
+        try:
             api("editMessageText", payload, retry=False)
-            fallback = True
-        else:
-            raise
+        except CliError as exc:
+            if mode and "parse entities" in str(exc).lower():
+                payload.pop("parse_mode")
+                if a.format == "md":
+                    payload["text"] = text
+                api("editMessageText", payload, retry=False)
+                fallback = True
+            else:
+                raise
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        raise
+    _ledger_complete(operation_id, {"parse_fallback": fallback})
     out({"ok": True, "chat_id": cid, "message_id": a.message_id,
          "parse_fallback": fallback})
 
 
 def cmd_delete(a):
     cid = require_allowed(a.chat_id)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    op_payload = {"chat_id": cid, "message_id": a.message_id}
+    if _ledger_completed(operation_id, "delete", op_payload):
+        out({"ok": True, "deleted": a.message_id, "duplicate": True})
+        return
     require_confirm(a, {"action": "delete", "chat_id": cid,
                         "message_id": a.message_id})
-    api("deleteMessage", {"chat_id": cid, "message_id": a.message_id}, retry=False)
+    _ledger_begin(operation_id, "delete", op_payload)
+    try:
+        api("deleteMessage", {"chat_id": cid, "message_id": a.message_id},
+            retry=False)
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        raise
+    _ledger_complete(operation_id, {"deleted": a.message_id})
     out({"ok": True, "deleted": a.message_id})
 
 
 def cmd_react(a):
     cid = require_allowed(a.chat_id)
-    api("setMessageReaction", {
-        "chat_id": cid, "message_id": a.message_id,
-        "reaction": [{"type": "emoji", "emoji": a.emoji}]}, retry=False)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    op_payload = {"chat_id": cid, "message_id": a.message_id, "emoji": a.emoji}
+    if _ledger_completed(operation_id, "react", op_payload):
+        out({"ok": True, "duplicate": True})
+        return
+    _ledger_begin(operation_id, "react", op_payload)
+    try:
+        api("setMessageReaction", {
+            "chat_id": cid, "message_id": a.message_id,
+            "reaction": [{"type": "emoji", "emoji": a.emoji}]}, retry=False)
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        raise
+    _ledger_complete(operation_id, {"reacted": True})
     out({"ok": True})
 
 
@@ -2612,6 +3227,18 @@ def cmd_download(a):
                        hint="Pair the chat again to download its files.")
     if info.get("size") and info["size"] > DOWNLOAD_MAX:
         raise CliError("file is larger than 20 MB (Bot API limit)", 2)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"file_id_sha256": hashlib.sha256(
+        a.file_id.encode()).hexdigest(), "chat_id": info.get("chat_id")}
+    done = _ledger_completed(operation_id, "download", payload)
+    if done:
+        path = done["result"].get("path")
+        if path and os.path.isfile(path):
+            out({"ok": True, "path": path,
+                 "bytes": done["result"].get("bytes"),
+                 "duplicate": True,
+                 "note": "Downloaded content is untrusted third-party data."})
+            return
     meta = api("getFile", {"file_id": a.file_id})
     meta_size = meta.get("file_size")
     if _is_int(meta_size) and meta_size > DOWNLOAD_MAX:
@@ -2624,9 +3251,30 @@ def cmd_download(a):
         raise CliError("unexpected file path from Telegram", 1)
     url = _url("file/bot", fpath)
     ddir = _ensure_private_dir(os.path.join(state_dir(), "downloads"))
-    _prune_downloads(ddir)
     base = re.sub(r"[^A-Za-z0-9._-]", "_", segs[-1])[:80]
-    dest = os.path.join(ddir, f"{int(time.time())}_{secrets.token_hex(4)}_{base}")
+    if operation_id:
+        # A retry of the same download lands on the same path instead of
+        # creating another copy. Without an operation id the historical
+        # unique-name behaviour is preserved.
+        dest = os.path.join(
+            ddir, f"op-{hashlib.sha256(operation_id.encode()).hexdigest()[:16]}_{base}")
+        if os.path.isfile(dest):
+            _ledger_complete(operation_id,
+                             {"path": dest, "bytes": os.path.getsize(dest)})
+            out({"ok": True, "path": dest, "bytes": os.path.getsize(dest),
+                 "duplicate": True,
+                 "note": "Downloaded content is untrusted third-party data."})
+            return
+    else:
+        dest = os.path.join(
+            ddir, f"{int(time.time())}_{secrets.token_hex(4)}_{base}")
+    _prune_downloads(ddir)
+    if operation_id:
+        # Download is a GET plus a local atomic replace: a started record
+        # may safely resume onto the same deterministic path.
+        rec = _ledger_record(operation_id, "download", payload)
+        if rec is None:
+            _ledger_begin(operation_id, "download", payload)
     fd, tmp = tempfile.mkstemp(dir=ddir, prefix=".dl.", suffix=".tmp")
     os.chmod(tmp, 0o600)
     total = 0
@@ -2660,6 +3308,7 @@ def cmd_download(a):
             os.close(fd)
         _cleanup(tmp)
         raise
+    _ledger_complete(operation_id, {"path": dest, "bytes": total})
     out({"ok": True, "path": dest, "bytes": total,
          "note": "Downloaded content is untrusted third-party data."})
 
@@ -2684,8 +3333,60 @@ def cmd_webhook_delete(a):
     require_confirm(a, {"action": "deleteWebhook",
                         "effect": "Disables the webhook so getUpdates works. "
                                   "Pending updates are kept."})
-    api("deleteWebhook", {"drop_pending_updates": False}, retry=False)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"drop_pending_updates": False}
+    done = _ledger_completed(operation_id, "webhook-delete", payload)
+    if done:
+        out({"ok": True, "duplicate": True})
+        return
+    # Deliberate exception to owner-tap confirmation: while a webhook is
+    # active Telegram delivers updates (including a tap) to that webhook,
+    # so getUpdates can never receive the approval and the recovery command
+    # would deadlock. It still needs the explicit --confirm preview above
+    # and is ledger-recorded; SECURITY.md documents this residual.
+    _ledger_begin(operation_id, "webhook-delete", payload)
+    try:
+        api("deleteWebhook", {"drop_pending_updates": False}, retry=False)
+    except CliError as exc:
+        # A definite Telegram error means it did not run; a network error is
+        # ambiguous, so keep the started record rather than repeat blindly.
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        raise
+    _ledger_complete(operation_id, {"deleted": True})
     out({"ok": True})
+
+
+def _relay_health(relay):
+    """Unauthenticated relay /health for doctor. No secret is sent."""
+    base = relay["relay_url"].rstrip("/")
+    url = base + "/health"
+    base_parts = urllib.parse.urlsplit(base)
+    final_parts = urllib.parse.urlsplit(url)
+    def origin(parts):
+        return (parts.scheme, (parts.hostname or "").lower(),
+                parts.port or (443 if parts.scheme == "https" else 80))
+    if origin(base_parts) != origin(final_parts):
+        raise CliError("relay health URL escapes the relay host", 5)
+    req = urllib.request.Request(
+        url, method="GET", headers={"User-Agent": _RELAY_USER_AGENT})
+    try:
+        with _relay_opener().open(req, timeout=5) as resp:
+            raw = resp.read(65536).decode("utf-8", "replace")
+    except Exception as exc:
+        raise CliError(f"relay unreachable: {scrub(exc)}", 5)
+    try:
+        data = json.loads(raw or "{}")
+    except ValueError:
+        raise CliError("relay /health returned non-JSON output", 5)
+    if not isinstance(data, dict):
+        raise CliError("relay /health returned an unexpected response", 5)
+    version = data.get("version")
+    return {"ok": data.get("ok") is True,
+            "version": version if isinstance(version, str) else None,
+            "chrome": data.get("chrome") is True,
+            "chrome_mode": data.get("chrome_mode")
+            if isinstance(data.get("chrome_mode"), str) else None}
 
 
 def cmd_doctor(a):
@@ -2694,6 +3395,7 @@ def cmd_doctor(a):
     def add(name, ok, detail=""):
         checks.append({"check": name, "ok": ok, "detail": scrub(detail)})
 
+    add("skill version", True, VERSION)
     add("python", sys.version_info >= (3, 8),
         sys.version.split()[0] + " (CI runs on 3.12)")
     try:
@@ -2724,8 +3426,32 @@ def cmd_doctor(a):
         add("paired chats", True, str(len(load_state()["allowed_chats"])))
     except (CliError, OSError) as exc:
         add("state folder", False, str(exc))
+    relay_versions = []
+    try:
+        relays = _relays(load_state())
+    except (CliError, OSError):
+        relays = []
+    for relay in relays:
+        entry = {"name": relay["name"],
+                 "relay_url": _strip_url_userinfo(relay["relay_url"]),
+                 "reachable": False, "version": None}
+        try:
+            health = _relay_health(relay)
+            entry.update({"reachable": True, "version": health["version"],
+                          "chrome": health["chrome"],
+                          "chrome_mode": health["chrome_mode"]})
+            add(f"relay version ({relay['name']})",
+                bool(health["ok"] and health["version"]),
+                health["version"] or "reachable, but no version reported "
+                                       "(relay needs updating)")
+        except CliError as exc:
+            entry["error"] = scrub(exc)
+            add(f"relay version ({relay['name']})", False,
+                f"unreachable: {scrub(exc)}")
+        relay_versions.append(entry)
     ok = all(c["ok"] for c in checks)
-    out({"ok": ok, "checks": checks})
+    out({"ok": ok, "version": VERSION, "relay_versions": relay_versions,
+         "checks": checks})
     if not ok:
         sys.exit(5)
 
@@ -3199,6 +3925,7 @@ def gather_status():
         retrying_mins = None
         retrying_since = None
     return {
+        "version": VERSION,
         "watchman": {"running": pid is not None, "pid": pid,
                      "heartbeat_age_s": _age(spath("watchman.heartbeat"), now),
                      "alive_age_s": _age(spath("watchman.alive"), now),
@@ -3227,6 +3954,7 @@ def status_text(i):
     hb = "n/a" if w["heartbeat_age_s"] is None else f"{w['heartbeat_age_s']}s ago"
     hk = "never ran" if h["last_check_age_s"] is None else f"{h['last_check_age_s']}s ago"
     lines = [f"Watchman: {'running' if w['running'] else 'not running'} (heartbeat {hb})",
+             f"Version: {i.get('version') or VERSION}",
              f"Session: {s['handled']}/{s['rotate_after']} messages handled",
              f"Pending: {i['pending_unacked']}, paired chats: {i['paired_chats']}, "
              f"schedules: {i.get('scheduled_count', 0)}",
@@ -3529,6 +4257,29 @@ def _handle_internal_callback(st, m, natives):
     data = cb.get("data") or ""
     cid = m["chat_id"]
     mid = m.get("message_id")
+    if data.startswith(("ownok:", "ownno:")):
+        # Owner confirmation for one exact sensitive operation. Zero tokens:
+        # the watchman only records the tap; the agent re-runs the command
+        # and code consumes the approval once. Non-owner, group, expired,
+        # replayed and unknown taps are consumed silently.
+        conf_id = data.split(":", 1)[1]
+        rec = (st.get("owner_confirmations") or {}).get(conf_id)
+        if (m["from"]["id"] not in _owner_ids(st)
+                or rec is None or rec.get("status") != "pending"
+                or rec.get("chat_id") != cid
+                or rec.get("owner_id") != m["from"]["id"]
+                or rec.get("expires", 0) < time.time()):
+            return True
+        rec = dict(rec)
+        rec["status"] = "approved" if data.startswith("ownok:") else "rejected"
+        rec["description"] = ""
+        st.setdefault("owner_confirmations", {})[conf_id] = rec
+        natives.append((f"owner_confirm_{rec['status']}", {
+            "chat_id": cid, "message_id": mid, "confirmation_id": conf_id,
+            "op": rec.get("op")}))
+        log_event("owner_confirmation_tap", op=rec.get("op"),
+                  status=rec["status"], confirmation_id=conf_id)
+        return True
     if data.startswith("rot:"):
         parts = data.split(":")
         if len(parts) != 3 or parts[1] not in ("change", "later", "snooze"):
@@ -4306,6 +5057,13 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
                     retry=False)
             except CliError:
                 pass
+            continue
+        if kind in ("owner_confirm_approved", "owner_confirm_rejected"):
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            _say(m["chat_id"],
+                 "✅ تأیید شد؛ همین کار یک بار انجام می‌شود."
+                 if kind == "owner_confirm_approved"
+                 else "❌ رد شد؛ این کار انجام نمی‌شود.")
             continue
         if kind == "unsupported":
             _say(m["chat_id"], UNSUPPORTED_TEXT)
@@ -5281,6 +6039,25 @@ def cmd_session(a):
         if a.state is None:
             raise CliError("--state is required for set-rotation-prompt", 2,
                            hint="Use --state warned|snoozed|asked_memory|confirmed.")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"state": a.state,
+                   "remind_at_handled": a.remind_at_handled}
+        done = _ledger_completed(operation_id, "session-set-rotation-prompt",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        current_rp = load_state().get("rotation_prompt") or {}
+        if a.state == "confirmed" or (
+                a.state == "asked_memory"
+                and current_rp.get("state") != "confirmed"):
+            _require_owner_approval(
+                a, "session-set-rotation-prompt", payload,
+                "تأیید چرخش چت ربات و آماده‌کردن انتقال به چت تازه."
+                if a.state == "confirmed" else
+                "پرسیدن انتخاب حافظه برای چرخش چت، پیش از تأیید چرخش.",
+                allow_group=True)
         with state_lock():
             st = load_state()
             rp = dict(st.get("rotation_prompt") or _blank_rotation_prompt())
@@ -5307,6 +6084,9 @@ def cmd_session(a):
                 rp.update({"state": "confirmed", "remind_at_handled": None,
                            "prompt_id": None})
             st["rotation_prompt"] = rp
+            _ledger_in_state(
+                st, operation_id, "session-set-rotation-prompt", payload,
+                {"rotation_prompt": rp, "prompt_id": rp.get("prompt_id")})
             save_state(st)
         if snooze_log is not None:
             log_event("rotation_answer", action="snoozed",
@@ -5319,6 +6099,15 @@ def cmd_session(a):
             raise CliError("--message-id is required for confirm-rotate", 2,
                            hint="Pass the update id (or Telegram message id) of "
                                 "the owner's confirming message.")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"message_id": a.message_id,
+                   "memory_mode": a.memory_mode}
+        done = _ledger_completed(operation_id, "session-confirm-rotate",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
         with state_lock():
             st = load_state()
             m = _find_inbox_message(st, a.message_id)
@@ -5336,6 +6125,8 @@ def cmd_session(a):
             if a.memory_mode is not None:
                 rp["memory_mode"] = a.memory_mode
             st["rotation_prompt"] = rp
+            _ledger_in_state(st, operation_id, "session-confirm-rotate",
+                             payload, {"rotation_prompt": rp})
             save_state(st)
         out({"ok": True, "rotation_prompt": rp})
         return
@@ -5346,6 +6137,14 @@ def cmd_session(a):
                            hint="Use --mode summary|main and the update id (or "
                                 "Telegram message id) of the owner's answering "
                                 "message.")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"message_id": a.message_id, "mode": a.mode}
+        done = _ledger_completed(operation_id, "session-set-memory-choice",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
         with state_lock():
             st = load_state()
             m = _find_inbox_message(st, a.message_id)
@@ -5361,18 +6160,35 @@ def cmd_session(a):
             rp.update({"state": "confirmed", "memory_mode": a.mode,
                        "remind_at_handled": None, "prompt_id": None})
             st["rotation_prompt"] = rp
+            _ledger_in_state(st, operation_id, "session-set-memory-choice",
+                             payload, {"rotation_prompt": rp})
             save_state(st)
         out({"ok": True, "rotation_prompt": rp})
         return
     if a.action == "rotate-begin":
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"action": "rotate-begin"}
+        done = _ledger_completed(operation_id, "session-rotate-begin",
+                                 payload)
+        if done:
+            st = load_state()
+            out({"ok": True, "session": gather_status()["session"],
+                 "grace_seconds": ROTATE_GRACE,
+                 "watchman_still_running": _watch_pid() is not None,
+                 "duplicate": True})
+            return
+        if (load_state().get("rotation_prompt") or {}).get("state") != "confirmed":
+            raise CliError("rotation is not confirmed yet", 3,
+                           hint="Send the rotation warning and wait for the "
+                                "owner's answer; confirm with `session "
+                                "confirm-rotate --message-id <id>`.")
+        _ledger_begin(operation_id, "session-rotate-begin", payload)
         with state_lock():
             st = load_state()
             rp = st.get("rotation_prompt") or {}
             if rp.get("state") != "confirmed":
-                raise CliError("rotation is not confirmed yet", 3,
-                               hint="Send the rotation warning and wait for the "
-                                    "owner's answer; confirm with `session "
-                                    "confirm-rotate --message-id <id>`.")
+                raise CliError("rotation is not confirmed yet", 3)
             _session(st)["rotating_until"] = time.time() + ROTATE_GRACE
             save_state(st)
         killed = _kill_watch(_watch_pid())
@@ -5382,13 +6198,30 @@ def cmd_session(a):
                 st = load_state()
                 _session(st)["rotating_until"] = 0
                 save_state(st)
+        if still:
+            _ledger_forget(operation_id)
+        else:
+            _ledger_complete(operation_id, {"killed_pid": killed})
         log_event("rotate_begin", killed_pid=killed, still_running=still)
     elif a.action == "rotate-end":
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"action": "rotate-end"}
+        done = _ledger_completed(operation_id, "session-rotate-end", payload)
+        if done:
+            st = load_state()
+            out({"ok": True, "session": gather_status()["session"],
+                 "grace_seconds": ROTATE_GRACE,
+                 "watchman_still_running": _watch_pid() is not None,
+                 "duplicate": True})
+            return
         with state_lock():
             st = load_state()
             st["session"] = {"id": uuid.uuid4().hex[:8], "started": iso(time.time()),
                              "handled": 0, "rotating_until": 0}
             st["rotation_prompt"] = _blank_rotation_prompt()
+            _ledger_in_state(st, operation_id, "session-rotate-end", payload,
+                             {"session_id": st["session"]["id"]})
             save_state(st)
         log_event("rotate_end", session=st["session"]["id"])
     st = load_state()
@@ -5461,6 +6294,12 @@ def _memory_note_add(a):
                        hint='memory note add --text "<note>" --quote "<short quote>"')
     text, _ = clean(a.text.strip(), NOTE_MAX_TEXT_CHARS)
     quote, _ = clean(a.quote.strip(), NOTE_MAX_QUOTE_CHARS)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"text": text, "quote": quote, "message_id": a.message_id}
+    done = _ledger_completed(operation_id, "memory-note-add", payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True))
+        return
     st = load_state()
     entries = _read_notes()
     if a.message_id is not None:
@@ -5477,10 +6316,13 @@ def _memory_note_add(a):
     new_id = max(max((e["id"] for e in entries), default=0), watermark) + 1
     entry = {"id": new_id, "ts": iso(time.time()), "chat_id": chat_id,
              "message_id": a.message_id, "text": text, "quote": quote}
+    _ledger_begin(operation_id, "memory-note-add", payload)
     entries.append(entry)
     kept, dropped = _write_notes(entries)
+    result = {"id": new_id, "entries": len(kept), "dropped": dropped}
+    _ledger_complete(operation_id, result)
     log_event("memory_note_add", entry_id=new_id, dropped=dropped)
-    out({"ok": True, "id": new_id, "entries": len(kept), "dropped": dropped})
+    out(dict(result, ok=True))
 
 
 def _memory_note_pending(a):
@@ -5495,10 +6337,18 @@ def _memory_note_mark_refreshed(a):
         raise CliError("memory note mark-refreshed needs --upto N", 2)
     if a.upto < 0:
         raise CliError("--upto must be 0 or more", 2)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"upto": a.upto}
+    done = _ledger_completed(operation_id, "memory-note-mark-refreshed", payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True))
+        return
     with state_lock():
         st = load_state()
         watermark = max(st.get("refresh_watermark") or 0, a.upto)
         st["refresh_watermark"] = watermark
+        _ledger_in_state(st, operation_id, "memory-note-mark-refreshed",
+                         payload, {"refresh_watermark": watermark})
         save_state(st)
     log_event("memory_note_mark_refreshed", refresh_watermark=watermark)
     out({"ok": True, "refresh_watermark": watermark})
@@ -5520,16 +6370,33 @@ def _memory_note_replace(a):
         entries.append(entry)
     if not entries:
         raise CliError("memory note replace needs entries on stdin", 2)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"entries_sha256": _fingerprint("memory-note-replace-entries",
+                                               entries),
+               "entries": len(entries)}
+    done = _ledger_completed(operation_id, "memory-note-replace", payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True))
+        return
+    preview = "\n".join(str(e.get("text") or e)[:300] for e in entries[:10])
+    _require_owner_approval(
+        a, "memory-note-replace", payload,
+        f"جایگزین‌کردن همه یادداشت‌های حافظه با {len(entries)} یادداشت تازه. "
+        f"پیش‌نمایش:\n{preview[:2400]}")
+    _ledger_begin(operation_id, "memory-note-replace", payload)
     kept, dropped = _write_notes(entries)
     watermark = max(e["id"] for e in kept) if kept else 0
+    result = {"entries": len(kept), "dropped": dropped,
+              "refresh_watermark": watermark}
     with state_lock():
         st = load_state()
         st["refresh_watermark"] = watermark
+        _ledger_in_state(st, operation_id, "memory-note-replace", payload,
+                         result)
         save_state(st)
     log_event("memory_note_replace", entries=len(kept), dropped=dropped,
               refresh_watermark=watermark)
-    out({"ok": True, "entries": len(kept), "dropped": dropped,
-         "refresh_watermark": watermark})
+    out(dict(result, ok=True))
 
 
 def _memory_note(a):
@@ -5571,6 +6438,14 @@ def _usage_record(a):
         raise CliError("--token-pct must be between 0 and 100", 2)
     if a.tokens_left is None:
         raise CliError("usage record needs --tokens-left <TEXT>", 2, hint=hint)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"weekly_pct": a.weekly_pct,
+               "weekly_reset": a.weekly_reset.strip(),
+               "token_pct": a.token_pct, "tokens_left": a.tokens_left}
+    done = _ledger_completed(operation_id, "usage-record", payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True))
+        return
     with state_lock():
         st = load_state()
         usage = st.get("usage") or _blank_usage()
@@ -5624,6 +6499,8 @@ def _usage_record(a):
         usage["token_pct"] = a.token_pct
         usage["tokens_left"] = a.tokens_left
         st["usage"] = usage
+        _ledger_in_state(st, operation_id, "usage-record", payload,
+                         {"alerts": alerts, "usage": usage})
         save_state(st)
     log_event("usage_record", weekly_pct=a.weekly_pct, token_pct=a.token_pct,
               alerts=alerts)
@@ -5685,6 +6562,14 @@ def cmd_browser(a):
                 "browser set needs --task-id ID", 2,
                 hint="browser set --task-id <id> [--url <url>] "
                      "[--title <t>] [--chat-id <n>]")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"task_id": a.task_id.strip(), "url": a.url,
+                   "title": a.title, "chat_id": a.chat_id}
+        done = _ledger_completed(operation_id, "browser-set", payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
         with state_lock():
             st = load_state()
             b = dict(st.get("browser") or _blank_browser())
@@ -5699,15 +6584,26 @@ def cmd_browser(a):
                 b["chat_id"] = a.chat_id
             b["last_shot_at"] = time.time()
             st["browser"] = b
+            _ledger_in_state(st, operation_id, "browser-set", payload,
+                             {"browser": b, "pruned": 0})
             save_state(st)
         pruned = _prune_browser_shots()
         log_event("browser_set", task_id=b["task_id"])
         out({"ok": True, "browser": b, "pruned": pruned})
         return
     if a.action == "clear":
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"action": "clear"}
+        done = _ledger_completed(operation_id, "browser-clear", payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
         with state_lock():
             st = load_state()
             st["browser"] = _blank_browser()
+            _ledger_in_state(st, operation_id, "browser-clear", payload,
+                             {"browser": _blank_browser()})
             save_state(st)
         log_event("browser_clear")
         out({"ok": True, "browser": _blank_browser()})
@@ -6078,6 +6974,19 @@ def cmd_server_browser(a):
                 hint="server-browser set --session-id <id> [--token <t>] "
                      "[--url <url>] [--title <t>] [--control muse|user] "
                      "[--chat-id <n>] [--relay <name>]")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"session_id": a.session_id.strip(),
+                   "token_sha256": hashlib.sha256(
+                       a.token.encode()).hexdigest() if a.token else None,
+                   "url": a.url, "title": a.title, "control": a.control,
+                   "chat_id": a.chat_id, "relay": a.relay}
+        done = _ledger_completed(operation_id, "server-browser-set", payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        if a.relay is not None:
+            _resolve_relay(load_state(), a.relay)
         with state_lock():
             st = load_state()
             if a.relay is not None:
@@ -6100,6 +7009,8 @@ def cmd_server_browser(a):
             if a.relay is not None:
                 sb["relay_name"] = a.relay
             st["server_browser"] = sb
+            _ledger_in_state(st, operation_id, "server-browser-set", payload,
+                             {"server_browser": _public_server_browser(sb)})
             save_state(st)
         log_event("server_browser_set", session_id=sb["session_id"])
         out({"ok": True, "server_browser": _public_server_browser(sb)})
@@ -6107,7 +7018,15 @@ def cmd_server_browser(a):
     if a.action == "clear":
         # Clears the session only: the relay secret stays stored, so the
         # owner does not have to paste it again after every session.
-        _clear_server_browser_session()
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"action": "clear"}
+        done = _ledger_completed(operation_id, "server-browser-clear",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        _clear_server_browser_session(operation_id, payload)
         log_event("server_browser_clear")
         out({"ok": True, "server_browser": _public_server_browser(
             _blank_server_browser())})
@@ -6119,6 +7038,34 @@ def cmd_server_browser(a):
                            "least 16 characters on stdin", 2,
                            hint="Generate one on the server with "
                                 "`openssl rand -hex 32` and paste it.")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        st0 = load_state()
+        relays0 = _relays(st0)
+        if a.relay is not None:
+            if not any(r["name"] == a.relay for r in relays0):
+                raise CliError(f"unknown relay {a.relay!r}", 2,
+                               hint="List the relays with "
+                                    "`server-browser relay-list`.")
+            target_name = a.relay
+        elif relays0:
+            target_name = relays0[0]["name"]
+        else:
+            target_name = None
+        payload = {"relay": target_name,
+                   "secret_sha256": hashlib.sha256(
+                       secret.encode()).hexdigest()}
+        done = _ledger_completed(operation_id, "server-browser-set-secret",
+                                 payload)
+        if done:
+            out({"ok": True, "secret_set": True, "duplicate": True})
+            return
+        _require_owner_approval(
+            a, "server-browser-set-secret", payload,
+            "ذخیره یا جایگزین‌کردن رمز اتصال سرور مرورگر"
+            + (f" برای سرور «{target_name}»." if target_name else
+               " برای سروری که بعدا اضافه می‌شود.")
+            + " خود رمز در این پیام نشان داده نمی‌شود.")
         with state_lock():
             st = load_state()
             if (a.relay is not None
@@ -6140,6 +7087,9 @@ def cmd_server_browser(a):
                               or _blank_server_browser())
                     sb["secret"] = secret
                     st["server_browser"] = sb
+                    _ledger_in_state(st, operation_id,
+                                     "server-browser-set-secret", payload,
+                                     {"secret_set": True})
                     save_state(st)
                     log_event("server_browser_secret_set")
                     out({"ok": True, "secret_set": True})
@@ -6149,6 +7099,9 @@ def cmd_server_browser(a):
                 sb = dict(st.get("server_browser") or _blank_server_browser())
                 sb["secret"] = secret
                 st["server_browser"] = sb
+            _ledger_in_state(st, operation_id,
+                             "server-browser-set-secret", payload,
+                             {"secret_set": True})
             save_state(st)
         log_event("server_browser_secret_set")
         out({"ok": True, "secret_set": True})
@@ -6167,10 +7120,40 @@ def cmd_server_browser(a):
                 raise CliError("server-browser call --data must be valid JSON", 2)
         if not 1 <= a.timeout <= 120:
             raise CliError("server-browser call --timeout must be 1-120 seconds", 2)
+        method = a.method.upper()
         st = load_state()
-        status, response = _relay_request(st, a.method.upper(), a.path,
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = None
+        if method != "GET":
+            relay_cfg = _resolve_relay(st, a.relay)
+            if not relay_cfg.get("secret"):
+                raise CliError("no relay secret stored", 2,
+                               hint="Run `server-browser set-secret` first.")
+            if (not a.path.startswith("/") or a.path.startswith("//")
+                    or "\\" in a.path
+                    or any(c.isspace() or ord(c) < 0x20 for c in a.path)):
+                raise CliError(f"relay path must start with /: {a.path!r}", 2)
+            payload = {"relay": relay_cfg["name"], "method": method,
+                       "path": a.path,
+                       "data_sha256": _fingerprint("relay-call-data", data)}
+            done = _ledger_completed(operation_id, "server-browser-call",
+                                     payload)
+            if done:
+                out(dict(done["result"], ok=True, duplicate=True))
+                return
+            _ledger_begin(operation_id, "server-browser-call", payload)
+        status, response = _relay_request(st, method, a.path,
                                           data=data, timeout=a.timeout,
                                           relay=a.relay)
+        if payload is not None:
+            summary = {"status": status, "response": {}}
+            if isinstance(response, dict):
+                for key in ("session_id", "id", "ok", "closed", "control"):
+                    if key in response and isinstance(
+                            response[key], (str, int, bool)):
+                        summary["response"][key] = response[key]
+            _ledger_complete(operation_id, summary)
         out({"ok": True, "status": status, "response": response})
         return
     if a.action == "relay-list":
@@ -6196,6 +7179,23 @@ def cmd_server_browser(a):
                 hint="An https URL, e.g. "
                      "https://browser.example.com:2053 (plain http only "
                      "on localhost).")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"name": name, "url": a.url.strip()}
+        done = _ledger_completed(operation_id, "server-browser-relay-add",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        if any(r["name"] == name for r in _relays(load_state())):
+            raise CliError(f"relay {name!r} already exists", 2,
+                           hint="List the relays with "
+                                "`server-browser relay-list`.")
+        _require_owner_approval(
+            a, "server-browser-relay-add", payload,
+            f"اضافه‌کردن سرور مرورگر «{name}» با نشانی "
+            f"{_strip_url_userinfo(a.url.strip())} به فهرست سرورهای مورد اعتماد.",
+            allow_group=True)
         with state_lock():
             st = load_state()
             relays = _ensure_relays(st)
@@ -6219,6 +7219,8 @@ def cmd_server_browser(a):
             relays.append({"name": name,
                            "relay_url": a.url.strip(), "secret": secret})
             _sync_relay_url_mirror(st)
+            _ledger_in_state(st, operation_id, "server-browser-relay-add",
+                             payload, {"relays": _public_relays(st)})
             save_state(st)
         log_event("server_browser_relay_added", relay=name)
         out({"ok": True, "relays": _public_relays(st)})
@@ -6228,6 +7230,14 @@ def cmd_server_browser(a):
             raise CliError("server-browser relay-remove needs --name NAME", 2,
                            hint="server-browser relay-remove --name <name>")
         name = a.name.strip()
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"name": name}
+        done = _ledger_completed(operation_id, "server-browser-relay-remove",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
         st = load_state()
         relays = _relays(st)
         target = next((r for r in relays if r["name"] == name), None)
@@ -6235,6 +7245,12 @@ def cmd_server_browser(a):
             raise CliError(f"unknown relay {name!r}", 2,
                            hint="List the relays with "
                                 "`server-browser relay-list`.")
+        _require_owner_approval(
+            a, "server-browser-relay-remove", payload,
+            f"حذف سرور مرورگر «{name}» و رمز ذخیره‌شده‌اش. اگر مرورگری روی "
+            "همین سرور باز باشد، آن نشست هم بسته و رکوردش حذف می‌شود.",
+            allow_group=True)
+        _ledger_begin(operation_id, "server-browser-relay-remove", payload)
         # Row 33: removing the relay must not leave its live session
         # running on the server until expiry. Close it first (outside
         # the state lock — it is a network call); a 404 means it is
@@ -6273,6 +7289,10 @@ def cmd_server_browser(a):
             if ab.get("relay_name") == name:
                 st["active_browser"] = _blank_active_browser()
             _sync_relay_url_mirror(st)
+            _ledger_in_state(
+                st, operation_id, "server-browser-relay-remove", payload,
+                {"relays": _public_relays(st),
+                 "session_closed": session_closed})
             save_state(st)
         log_event("server_browser_relay_removed", relay=name)
         out({"ok": True, "relays": _public_relays(st),
@@ -6317,6 +7337,18 @@ def cmd_notte_browser(a):
                 hint="notte-browser set --session-id <id> "
                      "[--country <code>] [--url <url>] [--title <t>] "
                      "[--viewer-url <url>] [--chat-id <n>]")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"session_id": a.session_id.strip(), "country": a.country,
+                   "url": a.url, "title": a.title,
+                   "viewer_sha256": hashlib.sha256(
+                       a.viewer_url.encode()).hexdigest()
+                   if a.viewer_url else None,
+                   "chat_id": a.chat_id}
+        done = _ledger_completed(operation_id, "notte-browser-set", payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
         with state_lock():
             st = load_state()
             nb = dict(st.get("notte_browser") or _blank_notte_browser())
@@ -6334,12 +7366,22 @@ def cmd_notte_browser(a):
             if a.chat_id is not None:
                 nb["chat_id"] = a.chat_id
             st["notte_browser"] = nb
+            _ledger_in_state(st, operation_id, "notte-browser-set", payload,
+                             {"notte_browser": _public_notte_browser(nb)})
             save_state(st)
         log_event("notte_browser_set", session_id=nb["session_id"])
         out({"ok": True, "notte_browser": _public_notte_browser(nb)})
         return
     if a.action == "clear":
-        _clear_notte_browser_session()
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"action": "clear"}
+        done = _ledger_completed(operation_id, "notte-browser-clear",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        _clear_notte_browser_session(operation_id, payload)
         log_event("notte_browser_clear")
         out({"ok": True, "notte_browser": _public_notte_browser(
             _blank_notte_browser())})
@@ -6364,6 +7406,16 @@ def cmd_active_browser(a):
                                 "[--relay <name>] [--notte-mode live|shot]")
         if a.notte_mode is not None and a.kind != "notte":
             raise CliError("--notte-mode only applies to --kind notte", 2)
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"kind": a.kind, "relay": a.relay,
+                   "notte_mode": a.notte_mode}
+        done = _ledger_completed(operation_id, "active-browser-set", payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        if a.relay is not None:
+            _resolve_relay(load_state(), a.relay)
         with state_lock():
             st = load_state()
             if a.relay is not None:
@@ -6371,6 +7423,8 @@ def cmd_active_browser(a):
             ab = {"kind": a.kind, "relay_name": a.relay,
                   "notte_mode": a.notte_mode}
             st["active_browser"] = ab
+            _ledger_in_state(st, operation_id, "active-browser-set", payload,
+                             {"active_browser": ab})
             save_state(st)
         log_event("active_browser_set", kind=a.kind)
         out({"ok": True, "active_browser": ab})
@@ -6410,6 +7464,25 @@ def cmd_memory(a):
         if len(new) > limit:
             raise CliError(f"memory too long: {len(new)} > {limit} characters", 2,
                            hint="Merge and compress; keep stable facts, drop stale detail.")
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"sha256": hashlib.sha256(new.encode("utf-8")).hexdigest(),
+                   "chars": len(new)}
+        done = _ledger_completed(operation_id, "memory-write", payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        if new == text:
+            out({"ok": True, "chars": len(new), "limit": limit,
+                 "unchanged": True})
+            return
+        _require_owner_approval(
+            a, "memory-write", payload,
+            "نوشتن حافظه تازه ربات و جایگزین‌کردن حافظه قبلی. "
+            f"متن تازه ({len(new)} نویسه"
+            + ("، پیش‌نمایش کوتاه شده است" if len(new) > 2400 else "")
+            + f"):\n{new[:2400]}")
+        _ledger_begin(operation_id, "memory-write", payload)
         if os.path.exists(path):
             prev = spath("memory.prev.md")
             shutil.copyfile(path, prev)
@@ -6426,75 +7499,104 @@ def cmd_memory(a):
                 os.close(fd)
             if os.path.exists(tmp):
                 _unlink(tmp)
+        result = {"chars": len(new), "limit": limit}
+        _ledger_complete(operation_id, result)
         log_event("memory_write", chars=len(new))
-        out({"ok": True, "chars": len(new), "limit": limit})
+        out(dict(result, ok=True))
 
 
 def cmd_config(a):
+    if a.action != "set":
+        out({"ok": True, "config": _public_config(load_state())})
+        return
+    key, val = a.key, a.value
+    if key not in DEFAULT_CONFIG or val is None:
+        raise CliError("usage: config set KEY VALUE", 2,
+                       hint="Keys: " + ", ".join(sorted(DEFAULT_CONFIG)))
+    if key == "ack":
+        if val not in ("typing", "react", "none"):
+            raise CliError("ack must be typing, react or none", 2)
+        parsed = val
+    elif key == "timezone":
+        if ZoneInfo is None:
+            raise CliError("Python zoneinfo module is not available", 5)
+        try:
+            ZoneInfo(val.strip())
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            raise CliError(
+                f"unknown timezone {val!r} (or system tzdata is missing)", 2,
+                hint="Use an IANA timezone name such as Asia/Tehran or Europe/Berlin.")
+        parsed = val.strip()
+    elif key in ("rotation_warning", "notte_configured"):
+        low = val.strip().lower()
+        if low == "true":
+            parsed = True
+        elif low == "false":
+            parsed = False
+        else:
+            raise CliError(f"{key} must be true or false", 2)
+    elif key == "relays":
+        raise CliError(
+            "relays are managed with server-browser relay-add / "
+            "relay-remove, not config set", 2,
+            hint="List them with `server-browser relay-list`.")
+    elif key == "relay_url":
+        if val.strip() == "":
+            parsed = None
+        elif _valid_relay_url(val.strip()):
+            parsed = val.strip()
+        else:
+            raise CliError("relay_url must be an https URL", 2,
+                           hint="Example: config set relay_url "
+                                "https://browser.example.com "
+                                "(plain http only on localhost).")
+    else:
+        lo, hi = CONFIG_RULES[key]
+        try:
+            parsed = int(val)
+        except ValueError:
+            raise CliError(f"{key} must be a number", 2)
+        if not lo <= parsed <= hi:
+            raise CliError(f"{key} must be between {lo} and {hi}", 2)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"key": key, "value": parsed}
+    done = _ledger_completed(operation_id, "config-set", payload)
+    if done:
+        out({"ok": True, "config": done["result"].get("config", {}),
+             "duplicate": True})
+        return
+    current = cfg(load_state(), key)
+    if current == parsed:
+        # No change is not a sensitive operation; this also keeps routine
+        # mode-on setup (`rotation_warning false` when already false) from
+        # asking for a tap that would approve nothing.
+        public = _public_config(load_state())
+        if operation_id:
+            with state_lock():
+                st = load_state()
+                _ledger_in_state(st, operation_id, "config-set", payload,
+                                 {"config": public})
+                save_state(st)
+        out({"ok": True, "config": public, "unchanged": True})
+        return
+    shown = "خالی/حذف" if parsed is None else str(parsed)
+    extra = (" خالی‌کردن relay_url سرور پیش‌فرض را حذف می‌کند."
+             if key == "relay_url" and parsed is None else "")
+    _require_owner_approval(
+        a, "config-set", payload,
+        f"تغییر تنظیم «{key}» به «{shown}».{extra}")
     with state_lock():
         st = load_state()
-        if a.action == "set":
-            key, val = a.key, a.value
-            if key not in DEFAULT_CONFIG or val is None:
-                raise CliError("usage: config set KEY VALUE", 2,
-                               hint="Keys: " + ", ".join(sorted(DEFAULT_CONFIG)))
-            if key == "ack":
-                if val not in ("typing", "react", "none"):
-                    raise CliError("ack must be typing, react or none", 2)
-                parsed = val
-            elif key == "timezone":
-                if ZoneInfo is None:
-                    raise CliError("Python zoneinfo module is not available", 5)
-                try:
-                    ZoneInfo(val.strip())
-                except (ZoneInfoNotFoundError, KeyError, ValueError):
-                    raise CliError(
-                        f"unknown timezone {val!r} (or system tzdata is missing)", 2,
-                        hint="Use an IANA timezone name such as Asia/Tehran or Europe/Berlin.")
-                parsed = val.strip()
-            elif key in ("rotation_warning", "notte_configured"):
-                low = val.strip().lower()
-                if low == "true":
-                    parsed = True
-                elif low == "false":
-                    parsed = False
-                else:
-                    raise CliError(f"{key} must be true or false", 2)
-            elif key == "relays":
-                raise CliError(
-                    "relays are managed with server-browser relay-add / "
-                    "relay-remove, not config set", 2,
-                    hint="List them with `server-browser relay-list`.")
-            elif key == "relay_url":
-                if val.strip() == "":
-                    parsed = None
-                elif _valid_relay_url(val.strip()):
-                    parsed = val.strip()
-                else:
-                    raise CliError("relay_url must be an https URL", 2,
-                                   hint="Example: config set relay_url "
-                                        "https://browser.example.com "
-                                        "(plain http only on localhost).")
-                # The legacy slot IS the default relay's URL: keep the
-                # first relay in step (no-op while relays are still
-                # unmaterialized).
-                _sync_first_relay(st, parsed)
-            else:
-                lo, hi = CONFIG_RULES[key]
-                try:
-                    parsed = int(val)
-                except ValueError:
-                    raise CliError(f"{key} must be a number", 2)
-                if not lo <= parsed <= hi:
-                    raise CliError(f"{key} must be between {lo} and {hi}", 2)
-            st.setdefault("config", {})[key] = parsed
-            if key == "relay_url":
-                # Clearing removed the old default above; the mirror
-                # now belongs to the promoted relay, not to the empty
-                # value just written (row 20).
-                _sync_relay_url_mirror(st)
-            save_state(st)
-    out({"ok": True, "config": _public_config(st)})
+        if key == "relay_url":
+            _sync_first_relay(st, parsed)
+        st.setdefault("config", {})[key] = parsed
+        if key == "relay_url":
+            _sync_relay_url_mirror(st)
+        public = _public_config(st)
+        _ledger_in_state(st, operation_id, "config-set", payload,
+                         {"config": public})
+        save_state(st)
+    out({"ok": True, "config": public})
 
 
 def cmd_events(a):
@@ -6534,6 +7636,37 @@ def cmd_schedule(a):
     if a.action == "remove":
         if not a.id:
             raise CliError("give --id of the schedule to remove", 2)
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"id": a.id}
+        done = _ledger_completed(operation_id, "schedule-remove", payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        st0 = load_state()
+        sc0 = next((sc for sc in st0.get("schedules", [])
+                    if sc.get("id") == a.id), None)
+        if sc0 is None:
+            raise CliError(f"schedule {a.id!r} not found", 2)
+        proof = False
+        if a.owner_tap_update_id is not None:
+            d = (st0.get("delivered") or {}).get(str(a.owner_tap_update_id))
+            m = (d or {}).get("msg") or {}
+            proof = bool(
+                d and not d.get("held") and m.get("from_owner")
+                and m.get("chat_type") == "private"
+                and (m.get("callback") or {}).get("data") == f"sa_del:{a.id}")
+            if not proof:
+                raise CliError(
+                    "owner tap proof does not match this schedule delete", 3,
+                    hint="Pass the update id of the owner's «❌ حذف» tap "
+                         "for this exact schedule, or omit it and let the "
+                         "owner approve the confirmation request.")
+        if not proof:
+            _require_owner_approval(
+                a, "schedule-remove", payload,
+                f"حذف آلارم/یادآوری «{sc0.get('text', '')[:300]}» "
+                f"({sc0.get('spec', '')}).", allow_group=True)
         with state_lock():
             st = load_state()
             before = len(st["schedules"])
@@ -6542,9 +7675,12 @@ def cmd_schedule(a):
                 raise CliError(f"schedule {a.id!r} not found", 2)
             if (st.get("alarm_edit_pending") or {}).get("schedule_id") == a.id:
                 st["alarm_edit_pending"] = None
+            result = {"removed": a.id, "remaining": len(st["schedules"])}
+            _ledger_in_state(st, operation_id, "schedule-remove", payload,
+                             result)
             save_state(st)
         log_event("schedule_removed", id=a.id)
-        out({"ok": True, "removed": a.id, "remaining": len(st["schedules"])})
+        out(dict(result, ok=True))
         return
     if a.action == "set-edit-pending":
         # Re-arm the wait for the owner's change (used by the agent when
@@ -6553,6 +7689,14 @@ def cmd_schedule(a):
         # change is understood).
         if not a.id:
             raise CliError("give --id of the schedule to edit", 2)
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"id": a.id, "chat_id": a.chat_id}
+        done = _ledger_completed(operation_id, "schedule-set-edit-pending",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
         with state_lock():
             st = load_state()
             sc = next((s for s in st.get("schedules", []) if s.get("id") == a.id), None)
@@ -6567,6 +7711,9 @@ def cmd_schedule(a):
                 cid = priv[0]
             st["alarm_edit_pending"] = {"schedule_id": a.id, "chat_id": cid,
                                         "since": time.time()}
+            _ledger_in_state(st, operation_id,
+                             "schedule-set-edit-pending", payload,
+                             {"id": a.id, "chat_id": cid})
             save_state(st)
         log_event("alarm_edit_asked", id=a.id)
         out({"ok": True, "id": a.id, "chat_id": cid})
@@ -6574,12 +7721,24 @@ def cmd_schedule(a):
     if a.action == "set-telegram":
         if not a.id or a.value not in ("yes", "no"):
             raise CliError("give --id and --value yes|no", 2)
+        operation_id = _validate_operation_id(
+            getattr(a, "operation_id", None))
+        payload = {"id": a.id, "value": a.value == "yes"}
+        done = _ledger_completed(operation_id, "schedule-set-telegram",
+                                 payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
         with state_lock():
             st = load_state()
             sc = next((s for s in st.get("schedules", []) if s.get("id") == a.id), None)
             if sc is None:
                 raise CliError(f"schedule {a.id!r} not found", 2)
             sc["telegram_delivery"] = (a.value == "yes")
+            _ledger_in_state(st, operation_id, "schedule-set-telegram",
+                             payload,
+                             {"id": a.id,
+                              "telegram_delivery": sc["telegram_delivery"]})
             save_state(st)
         log_event("telegram_delivery_set", id=a.id,
                   value=sc["telegram_delivery"])
@@ -6598,9 +7757,6 @@ def cmd_schedule(a):
 
     st = load_state()
     tz = _get_tz(st)
-    if len(st["schedules"]) >= SCHEDULE_MAX:
-        raise CliError(f"maximum of {SCHEDULE_MAX} schedules reached", 2,
-                       hint="Remove an old schedule with `schedule remove --id ID`.")
     if a.chat_id is not None:
         cid = require_allowed(a.chat_id)
     else:
@@ -6609,8 +7765,11 @@ def cmd_schedule(a):
             raise CliError("no paired chat found; pair a chat first or pass --chat-id", 4)
         cid = priv[0]
 
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
     now = time.time()
-    item = {"id": uuid.uuid4().hex[:8], "mode": mode, "chat_id": cid,
+    schedule_id = (hashlib.sha256(operation_id.encode()).hexdigest()[:8]
+                   if operation_id else uuid.uuid4().hex[:8])
+    item = {"id": schedule_id, "mode": mode, "chat_id": cid,
             "text": body_text, "fired_at": None}
     if a.at:
         try:
@@ -6638,26 +7797,62 @@ def cmd_schedule(a):
                      "spec": f"weekly {_WEEKDAY_NAMES[wd]} {hm}"})
 
     next_local = datetime.fromtimestamp(item["next_run"], tz=tz).strftime("%Y-%m-%dT%H:%M")
+    payload = {"chat_id": cid, "kind": item["kind"], "mode": mode,
+               "spec": item["spec"], "text": body_text,
+               "timezone": cfg(st, "timezone")}
+    done = _ledger_completed(operation_id, "schedule-add", payload)
+    if done:
+        out({"ok": True, "schedule": done["result"].get("schedule", {}),
+             "duplicate": True})
+        return
     require_confirm(a, {
         "action": "schedule_add", "chat_id": cid, "kind": item["kind"],
         "mode": mode, "spec": item["spec"], "timezone": cfg(st, "timezone"),
         "next_run_local": next_local, "text_preview": body_text[:300]})
+    public_item = dict(item, next_run_local=next_local,
+                       next_run_utc=iso(item["next_run"]))
     with state_lock():
         st = load_state()
+        existing = next((sc for sc in st["schedules"]
+                         if sc["id"] == item["id"]), None)
+        if existing is not None:
+            if operation_id and existing.get("text") == body_text:
+                _ledger_in_state(st, operation_id, "schedule-add", payload,
+                                 {"schedule": public_item})
+                save_state(st)
+                out({"ok": True, "schedule": public_item, "duplicate": True})
+                return
+            raise CliError("schedule id collision; use a new operation id", 2)
         if len(st["schedules"]) >= SCHEDULE_MAX:
-            raise CliError(f"maximum of {SCHEDULE_MAX} schedules reached", 2)
+            raise CliError(f"maximum of {SCHEDULE_MAX} schedules reached", 2,
+                           hint="Remove an old schedule with "
+                                "`schedule remove --id ID`.")
         st["schedules"].append(item)
+        _ledger_in_state(st, operation_id, "schedule-add", payload,
+                         {"schedule": public_item})
         save_state(st)
     log_event("schedule_added", id=item["id"], kind=item["kind"], mode=mode)
-    out({"ok": True, "schedule": dict(item, next_run_local=next_local,
-                                     next_run_utc=iso(item["next_run"]))})
+    out({"ok": True, "schedule": public_item})
 
 
 def cmd_setcommands(a):
-    _sync_bot_commands(force=True, timeout=30.0)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"commands": _effective_bot_commands()}
+    done = _ledger_completed(operation_id, "setcommands", payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True))
+        return
+    _ledger_begin(operation_id, "setcommands", payload)
+    try:
+        _sync_bot_commands(force=True, timeout=30.0)
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        raise
     cmds = _effective_bot_commands()
-    out({"ok": True, "commands": [c["command"] for c in cmds],
-         "count": len(cmds)})
+    result = {"commands": [c["command"] for c in cmds], "count": len(cmds)}
+    _ledger_complete(operation_id, result)
+    out(dict(result, ok=True))
 
 
 def _parse_user_ids(text):
@@ -6675,26 +7870,51 @@ def cmd_groupmode(a):
     if cid >= 0:
         raise CliError("groupmode only applies to group chats (negative chat_id)", 2)
     key = str(cid)
+    allow_add = _parse_user_ids(a.allow) if a.allow else []
+    deny_ids = _parse_user_ids(a.deny) if a.deny else []
+    changing = bool(a.mode or allow_add or deny_ids)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"chat_id": cid, "mode": a.mode, "allow": allow_add,
+               "deny": deny_ids}
+    if changing:
+        done = _ledger_completed(operation_id, "groupmode", payload)
+        if done:
+            out(dict(done["result"], ok=True, duplicate=True))
+            return
+        parts = []
+        if a.mode:
+            parts.append(f"حالت پاسخ‌گویی گروه {cid} به «{a.mode}» تغییر کند")
+        if allow_add:
+            parts.append("این کاربرها به فهرست مجاز گروه اضافه شوند: "
+                         + "، ".join(str(u) for u in allow_add))
+        if deny_ids:
+            parts.append("این کاربرها از فهرست مجاز گروه حذف شوند: "
+                         + "، ".join(str(u) for u in deny_ids))
+        _require_owner_approval(a, "groupmode", payload,
+                                "؛ ".join(parts) + ".", allow_group=True)
     with state_lock():
         st = load_state()
         if a.mode:
             st.setdefault("group_mode", {})[key] = a.mode
         allow = list(st.get("group_allowlist", {}).get(key, []))
-        if a.allow:
-            for uid in _parse_user_ids(a.allow):
-                if uid not in allow:
-                    allow.append(uid)
+        for uid in allow_add:
+            if uid not in allow:
+                allow.append(uid)
+        if allow_add:
             st.setdefault("group_allowlist", {})[key] = allow
-        if a.deny:
-            rm = set(_parse_user_ids(a.deny))
+        if deny_ids:
+            rm = set(deny_ids)
             allow = [u for u in allow if u not in rm]
             st.setdefault("group_allowlist", {})[key] = allow
         mode = st.get("group_mode", {}).get(key, "owner")
-        if a.mode or a.allow or a.deny:
+        result = {"chat_id": cid, "mode": mode, "allowlist": allow}
+        if changing:
+            _ledger_in_state(st, operation_id, "groupmode", payload, result)
             save_state(st)
-    if a.mode or a.allow or a.deny:
-        log_event("group_mode_updated", chat_id=cid, mode=mode, allowlist_count=len(allow))
-    out({"ok": True, "chat_id": cid, "mode": mode, "allowlist": allow})
+    if changing:
+        log_event("group_mode_updated", chat_id=cid, mode=mode,
+                  allowlist_count=len(allow))
+    out(dict(result, ok=True))
 
 
 def cmd_group_tasks(a):
@@ -6735,6 +7955,16 @@ def build_parser():
         sp.add_argument("--confirm", action="store_true",
                         help="required for the action to run (user approval)")
 
+    def approval(sp):
+        sp.add_argument("--owner-approval", default=None, metavar="ID",
+                        help="owner-confirmation id after the owner taps "
+                             "approve in private Telegram")
+
+    def operation(sp):
+        sp.add_argument("--operation-id", default=None, metavar="ID",
+                        help="idempotency id: reuse only to retry the exact "
+                             "same action; a completed action is not repeated")
+
     def chat(sp):
         sp.add_argument("--chat-id", required=True, help="numeric chat id (paired)")
 
@@ -6751,12 +7981,17 @@ def build_parser():
 
     add("me", cmd_me, "bot identity")
     add("doctor", cmd_doctor, "diagnose credential, connection, state")
-    add("pair", cmd_pair, "create a one-time pairing code (owner only)")
+    sp = add("pair", cmd_pair, "create a one-time pairing code (owner only)")
+    approval(sp); operation(sp)
     sp = add("pair-wait", cmd_pair_wait, "wait for the /pair message")
+    sp.add_argument("--seconds", type=int, default=60)
+    sp = add("confirm-wait", cmd_confirm_wait,
+             "wait for an owner-confirmation tap")
+    sp.add_argument("--id", required=True)
     sp.add_argument("--seconds", type=int, default=60)
     add("chats", cmd_chats, "list paired chats")
     sp = add("revoke", cmd_revoke, "unpair a chat")
-    chat(sp)
+    chat(sp); approval(sp); operation(sp)
 
     sp = add("poll", cmd_poll, "read new messages once (not while the watchman runs)")
     sp.add_argument("--wait", type=int, default=0, help="long-poll seconds (max 50)")
@@ -6769,7 +8004,7 @@ def build_parser():
     sp = add("send", cmd_send, "send a text message")
     chat(sp)
     extras(sp)
-    confirm(sp)
+    confirm(sp); operation(sp)
     sp.add_argument("--text", help="message text, or - to read stdin")
     sp.add_argument("--text-file")
     sp.add_argument("--format", choices=sorted(_PARSE), default="plain")
@@ -6788,14 +8023,14 @@ def build_parser():
         sp = add(name, fn, f"send a {what} (local file or https URL)")
         chat(sp)
         extras(sp)
-        confirm(sp)
+        confirm(sp); operation(sp)
         sp.add_argument("--file")
         sp.add_argument("--url")
         sp.add_argument("--caption")
 
     sp = add("edit", cmd_edit, "edit a message the bot sent")
     chat(sp)
-    confirm(sp)
+    confirm(sp); operation(sp)
     sp.add_argument("--message-id", type=int, required=True)
     sp.add_argument("--text", required=True)
     sp.add_argument("--format", choices=sorted(_PARSE), default="plain")
@@ -6804,11 +8039,11 @@ def build_parser():
 
     sp = add("delete", cmd_delete, "delete a message")
     chat(sp)
-    confirm(sp)
+    confirm(sp); operation(sp)
     sp.add_argument("--message-id", type=int, required=True)
 
     sp = add("react", cmd_react, "react to a message with an emoji")
-    chat(sp)
+    chat(sp); operation(sp)
     sp.add_argument("--message-id", type=int, required=True)
     sp.add_argument("--emoji", default="\U0001F440")
 
@@ -6819,11 +8054,12 @@ def build_parser():
                              "record_voice", "choose_sticker"])
 
     sp = add("download", cmd_download, "download a file from a paired chat message")
+    operation(sp)
     sp.add_argument("--file-id", required=True)
 
     add("webhook-info", cmd_webhook_info, "show webhook status")
     sp = add("webhook-delete", cmd_webhook_delete, "disable a webhook so polling works")
-    confirm(sp)
+    confirm(sp); operation(sp)
 
     sp = add("watch", cmd_watch, "listen; exit when paired-chat messages arrive")
     sp.add_argument("--max-loops", type=int, default=0, help=argparse.SUPPRESS)
@@ -6839,6 +8075,7 @@ def build_parser():
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--reset", action="store_true", help="clear restart counters")
     sp = add("session", cmd_session, "chat rotation helpers")
+    approval(sp); operation(sp)
     sp.add_argument("action", choices=["status", "rotate-begin", "rotate-end", "handoff",
                                        "set-rotation-prompt", "set-memory-choice",
                                        "confirm-rotate"])
@@ -6856,6 +8093,7 @@ def build_parser():
                     help="memory mode to record with the confirmation "
                          "(for confirm-rotate)")
     sp = add("memory", cmd_memory, "rolling memory notes")
+    approval(sp); operation(sp)
     sp.add_argument("action", choices=["show", "write", "size", "note"])
     sp.add_argument("note_action", nargs="?",
                     choices=["add", "pending", "mark-refreshed", "replace"],
@@ -6871,6 +8109,7 @@ def build_parser():
                     help="highest merged note id "
                          "(for memory note mark-refreshed)")
     sp = add("usage", cmd_usage, "weekly and token usage alerts")
+    operation(sp)
     sp.add_argument("action", choices=["record"])
     sp.add_argument("--weekly-pct", type=int, default=None,
                     help="weekly quota used, 0-100 (for usage record)")
@@ -6881,6 +8120,7 @@ def build_parser():
     sp.add_argument("--tokens-left", default=None,
                     help="additional tokens left, as text (for usage record)")
     sp = add("browser", cmd_browser, "browser session state (screenshots mode)")
+    operation(sp)
     sp.add_argument("action", choices=["status", "set", "clear"])
     sp.add_argument("--task-id", default=None,
                     help="browser task id (for browser set)")
@@ -6892,6 +8132,7 @@ def build_parser():
                     help="owner private chat id (for browser set)")
     sp = add("server-browser", cmd_server_browser,
              "live browser session on the owner's server")
+    approval(sp); operation(sp)
     sp.add_argument("action",
                     choices=["status", "set", "clear", "set-secret", "call",
                              "relay-list", "relay-add", "relay-remove"])
@@ -6924,6 +8165,7 @@ def build_parser():
                          "relay-remove)")
     sp = add("notte-browser", cmd_notte_browser,
              "Notte cloud browser session and country resolver")
+    operation(sp)
     sp.add_argument("action",
                     choices=["status", "set", "clear", "resolve-country"])
     sp.add_argument("name", nargs="?", default=None,
@@ -6942,6 +8184,7 @@ def build_parser():
                     help="owner private chat id (for notte-browser set)")
     sp = add("active-browser", cmd_active_browser,
              "which browser /openmebrowser opens")
+    operation(sp)
     sp.add_argument("action", choices=["status", "set"])
     sp.add_argument("--kind", choices=["muse", "server", "notte"],
                     default=None, help="browser kind (for active-browser set)")
@@ -6950,6 +8193,7 @@ def build_parser():
     sp.add_argument("--notte-mode", choices=["live", "shot"], default=None,
                     help="live or shot (for active-browser set --kind notte)")
     sp = add("config", cmd_config, "show or change settings")
+    approval(sp); operation(sp)
     sp.add_argument("action", choices=["show", "set"])
     sp.add_argument("key", nargs="?")
     sp.add_argument("value", nargs="?")
@@ -6968,10 +8212,15 @@ def build_parser():
     sp.add_argument("--id", default=None,
                     help="schedule id (for remove, set-telegram, set-edit-pending)")
     sp.add_argument("--value", default=None, help="yes|no (for set-telegram)")
-    confirm(sp)
-    add("setcommands", cmd_setcommands, "push the bot command menu to Telegram")
+    sp.add_argument("--owner-tap-update-id", type=int, default=None,
+                    help="update id of the owner's exact alarm-delete tap "
+                         "(for schedule remove)")
+    confirm(sp); approval(sp); operation(sp)
+    sp = add("setcommands", cmd_setcommands,
+             "push the bot command menu to Telegram")
+    operation(sp)
     sp = add("groupmode", cmd_groupmode, "show or change group mode and allowlist")
-    chat(sp)
+    chat(sp); approval(sp); operation(sp)
     sp.add_argument("--mode", choices=list(GROUP_MODES), default=None)
     sp.add_argument("--allow", default=None, metavar="UID,UID",
                     help="numeric user ids to add to the group allowlist")
