@@ -381,3 +381,5 @@ test("panel refresh: every tap requests fresh data; debounce joins pending doubl
   assert.equal(r5.deduped, false);
   assert.equal(r5.seq, r4.seq + 1);
 });
+
+// CI retrigger 3.8.1: node suite flake on main (same tree green on claude-phase-4 run 48967230379, local 278/278).
