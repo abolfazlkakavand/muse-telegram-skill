@@ -223,7 +223,7 @@ class TestMenus(Stage2):
         self.assertTrue(any("میوز" in c["description"] for c in fa))
         group = by[("all_group_chats", "fa")]
         self.assertEqual([c["command"] for c in group],
-                         ["start", "pair", "status", "help"])
+                         ["start", "status", "help", "pair"])
         # /data joined the private menu in stage 4; groups stay minimal.
         self.assertIn("data",
                       [c["command"] for c in by[("all_private_chats", None)]])

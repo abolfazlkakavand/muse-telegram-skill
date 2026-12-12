@@ -143,6 +143,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import WebSocket, { WebSocketServer } from "ws";
 import { createAuthLimiter, isTokenExpired } from "./lib/auth.js";
 import { verifyInitData } from "./lib/initdata.js";
@@ -154,7 +155,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.8.2";
+const RELAY_VERSION = "3.8.3";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -3863,6 +3864,50 @@ function appBaseUrl(req) {
   return `${proto}://${host}`;
 }
 
+// Static WebApp/panel files: no secrets, same for everyone. The
+// owner saw the Telegram splash hang for seconds on open
+// (2026-12-12): app.js is ~64 KB and was re-downloaded in full,
+// uncompressed, on every open (no-cache, no ETag, no gzip).
+// Revalidation stays (no-cache) so a relay update is never stale,
+// but an unchanged file now answers 304 and a changed one ships
+// gzipped (~5x smaller). The gzip body is cached per ETag.
+const staticGzipCache = new Map();
+function serveStaticFile(req, res, file) {
+  const full = path.join(PUBLIC_DIR, file);
+  fs.readFile(full, (err, data) => {
+    if (err) { sendJson(res, 404, { error: "not_found" }); return; }
+    const etag = '"' + crypto.createHash("sha256")
+      .update(data).digest("hex").slice(0, 32) + '"';
+    const headers = {
+      "Content-Type": MIME[path.extname(full)]
+        || "application/octet-stream",
+      "Cache-Control": "no-cache",
+      ETag: etag,
+      Vary: "Accept-Encoding",
+    };
+    if (req.headers["if-none-match"] === etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    if (/\bgzip\b/.test(req.headers["accept-encoding"] || "")) {
+      let gz = staticGzipCache.get(file);
+      if (!gz || gz.etag !== etag) {
+        gz = { etag, body: zlib.gzipSync(data, { level: 9 }) };
+        staticGzipCache.set(file, gz);
+      }
+      res.writeHead(200, { ...headers,
+        "Content-Encoding": "gzip",
+        "Content-Length": gz.body.length });
+      res.end(gz.body);
+      return;
+    }
+    res.writeHead(200, { ...headers,
+      "Content-Length": data.length });
+    res.end(data);
+  });
+}
+
 function serveStatic(req, res) {
   const url = new URL(req.url, "http://localhost");
   let file = url.pathname === "/app/" || url.pathname === "/app"
@@ -3871,17 +3916,7 @@ function serveStatic(req, res) {
     sendJson(res, 404, { error: "not_found" });
     return;
   }
-  const full = path.join(PUBLIC_DIR, file);
-  fs.readFile(full, (err, data) => {
-    if (err) { sendJson(res, 404, { error: "not_found" }); return; }
-    const ext = path.extname(full);
-    res.writeHead(200, {
-      "Content-Type": MIME[ext] || "application/octet-stream",
-      "Content-Length": data.length,
-      "Cache-Control": "no-cache",
-    });
-    res.end(data);
-  });
+  serveStaticFile(req, res, file);
 }
 
 // The dashboard page is two static files with no data and no secrets
@@ -3901,17 +3936,7 @@ function servePanelStatic(req, res) {
   const url = new URL(req.url, "http://localhost");
   const file = PANEL_FILES[url.pathname];
   if (!file) { sendJson(res, 404, { error: "not_found" }); return; }
-  const full = path.join(PUBLIC_DIR, file);
-  fs.readFile(full, (err, data) => {
-    if (err) { sendJson(res, 404, { error: "not_found" }); return; }
-    const ext = path.extname(full);
-    res.writeHead(200, {
-      "Content-Type": MIME[ext] || "application/octet-stream",
-      "Content-Length": data.length,
-      "Cache-Control": "no-cache",
-    });
-    res.end(data);
-  });
+  serveStaticFile(req, res, file);
 }
 
 const KEY_CODES = {

@@ -83,7 +83,9 @@ class TestPanelMenu(Stage6):
             "name": "r", "relay_url": "https://browser.example.com:2053",
             "secret": "x"}]}}
         self.assertEqual(len(names(relay)), 19)
-        self.assertEqual(names(relay)[-1], "panel")
+        self.assertEqual(names(relay)[6:10],
+                         ["browser", "openmebrowser",
+                          "closemebrowser", "panel"])
         fa = [c["command"] for c in tg._effective_bot_commands_fa(relay)]
         self.assertEqual(fa, names(relay))
         fa_desc = {c["command"]: c["description"]

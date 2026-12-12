@@ -296,7 +296,10 @@ class TestRow2NotteLiveCloseClearsRecord(RelayServerCase):
         self.assertEqual(res["messages"][0]["owner_command"],
                          "closemebrowser_notte")
         st = tg.load_state()
-        self.assertEqual(st["server_browser"]["session_id"], "s-1")
+        # Multi-browser: the legacy server-slot record migrated to
+        # Notte's own slot; both records stay until Muse verifies.
+        self.assertEqual(st["notte_live_browser"]["session_id"], "s-1")
+        self.assertIsNone(st["server_browser"]["session_id"])
         self.assertEqual(st["notte_browser"]["session_id"], "n-1")
         texts = [s.get("text") or "" for s in self.fake.sent]
         self.assertTrue(any("دارم مرورگر Notte رو می‌بندم" in t

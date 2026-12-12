@@ -433,6 +433,8 @@ class TestNativeRouting(W):
                      "--chat-id", "111")
 
     def test_muse_kind_says_there_is_no_web_app(self):
+        self.run_cli("browser", "set", "--task-id", "task-1",
+                     "--chat-id", "111")
         self.run_cli("active-browser", "set", "--kind", "muse")
         code, res = self._tap("/openmebrowser")
         self.assertEqual(code, 0)
@@ -441,7 +443,10 @@ class TestNativeRouting(W):
         self.assertTrue(any("وب‌اپ نداره" in t for t in self._sent_texts()))
         code, res = self._tap("/closemebrowser")
         self.assertEqual(code, 0)
-        self.assertTrue(any("/browser close" in t
+        # Single open Muse browser closes directly: its record is
+        # cleared and the line says so honestly.
+        self.assertIsNone(tg.load_state()["browser"]["task_id"])
+        self.assertTrue(any("از فهرست بازها برداشته شد" in t
                             for t in self._sent_texts()))
 
     def test_notte_shot_open_sends_the_viewer_button(self):
@@ -578,7 +583,7 @@ class TestNativeRouting(W):
         code, res = self._tap("/openmebrowser")
         self.assertEqual(code, 0)
         self.assertIsNone(self._sent_button_url())
-        self.assertTrue(any("مرورگر Notte باز نیست" in t
+        self.assertTrue(any("مرورگری باز نیست" in t
                             for t in self._sent_texts()))
 
     def test_notte_live_close_wakes_muse_and_keeps_records(self):
@@ -602,7 +607,10 @@ class TestNativeRouting(W):
         self.assertEqual(m["notte_close"]["mode"], "live")
         self.assertEqual(m["notte_close"]["relay_session_id"], "s-1")
         st = tg.load_state()
-        self.assertEqual(st["server_browser"]["session_id"], "s-1")
+        # Multi-browser: the Notte-live relay session lives in its
+        # own slot; the own-server slot is untouched (empty here).
+        self.assertEqual(st["notte_live_browser"]["session_id"], "s-1")
+        self.assertIsNone(st["server_browser"]["session_id"])
         self.assertEqual(st["notte_browser"]["session_id"], "n-1")
         self.assertTrue(any("دارم مرورگر Notte رو می‌بندم" in t
                             for t in self._sent_texts()))

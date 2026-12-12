@@ -94,7 +94,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.8.2"
+VERSION = "3.8.3"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -141,7 +141,8 @@ WATCH_ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
 # button with one of these could otherwise fake an owner confirmation, a
 # group-mode change, a live-status cancel or a group-reply choice.
 RESERVED_CALLBACK_PREFIXES = ("gm:", "clr:", "gr:", "ownok:", "ownno:",
-                              "stcancel:", "ephchoice:", "datareq:", "upd:")
+                              "stcancel:", "ephchoice:", "datareq:", "upd:",
+                              "brwclose:", "brwopen:")
 # /data (capability stage 4): the confirmation question and its two
 # buttons are answered natively with zero tokens; only a «بله» tap wakes
 # the agent to assemble and send the bundle. The bundle is a tidy,
@@ -776,6 +777,7 @@ def _blank_state():
             "data_requests": {}, "pair_link": None, "pair_pending": None,
             "update": _blank_update(),
             "server_browser": _blank_server_browser(),
+            "notte_live_browser": _blank_server_browser(),
             "notte_browser": _blank_notte_browser(),
             "active_browser": _blank_active_browser(),
             "panel": _blank_panel()}
@@ -809,7 +811,7 @@ def _blank_notte_browser():
     output (the native /openmebrowser handler reads it from state)."""
     return {"session_id": None, "country": None, "url": None,
             "title": None, "viewer_url": None, "opened_at": None,
-            "chat_id": None}
+            "chat_id": None, "mode": None}
 
 
 def _public_notte_browser(nb):
@@ -828,6 +830,10 @@ def _clear_notte_browser_session(operation_id=None, payload=None):
     with state_lock():
         st = load_state()
         st["notte_browser"] = _blank_notte_browser()
+        # The Notte-live relay session is Notte's own slot: clearing
+        # Notte clears it too, but NEVER the own-server session —
+        # several browsers can be open at once (owner 2026-12-12).
+        st["notte_live_browser"] = _blank_server_browser()
         ab = st.get("active_browser") or _blank_active_browser()
         if ab.get("kind") == "notte":
             st["active_browser"] = _blank_active_browser()
@@ -865,30 +871,94 @@ def _blank_server_browser():
 
 
 def _clear_server_browser_session(operation_id=None, payload=None):
-    """Clear the live session state, keeping the stored relay secret, so
-    the owner never has to paste it again after a session ends. The
-    active-browser pointer is cleared too when it points at this
-    session — the own-server live browser, or a Notte-live browser
-    (which runs on the relay session): otherwise the pointer keeps
-    saying the server browser is open after it was closed, and the
-    Notte-open flow asks about a browser that is already gone
-    (row 53). A Notte screenshots pick is untouched: it does not run
-    on the relay, so it stays open."""
+    """Clear the OWN-SERVER live session state, keeping the stored
+    relay secret. Only this browser: a Notte (live or screenshots)
+    or Muse session open at the same time stays open — several
+    browsers coexist (owner 2026-12-12). The active-browser pointer
+    is cleared only when it points at the server browser."""
     with state_lock():
         st = load_state()
         secret = (st.get("server_browser") or {}).get("secret")
         st["server_browser"] = _blank_server_browser()
         st["server_browser"]["secret"] = secret
         ab = st.get("active_browser") or _blank_active_browser()
-        if ab.get("kind") == "server" or (
-                ab.get("kind") == "notte"
-                and ab.get("notte_mode") == "live"):
+        if ab.get("kind") == "server":
             st["active_browser"] = _blank_active_browser()
         if operation_id:
             _ledger_in_state(st, operation_id, "server-browser-clear",
                              payload or {},
                              {"server_browser": _public_server_browser(
                                  _blank_server_browser())})
+        save_state(st)
+
+# Several browsers can be open at once (owner order 2026-12-12):
+# the own-server live session, the Notte session (live on its OWN
+# relay slot notte_live_browser, or screenshots) and the Muse
+# screenshots session each have their own record, and opening one
+# never closes another. active_browser is only the owner's last
+# pick, never the sole open browser.
+BROWSER_LABELS = {"notte": "☁️ مرورگر Notte",
+                  "server": "🌐 مرورگر سرور",
+                  "muse": "📸 مرورگر میوز"}
+BROWSER_ORDER = ("notte", "server", "muse")
+
+
+def _open_browsers(st):
+    """Recorded-open browser kinds, in the owner's listing order
+    (Notte, server, Muse). Recorded is not verified-live: the tap
+    paths verify honestly before claiming anything (row 83)."""
+    nb = st.get("notte_browser") or _blank_notte_browser()
+    nl = st.get("notte_live_browser") or _blank_server_browser()
+    sb = st.get("server_browser") or _blank_server_browser()
+    mb = st.get("browser") or _blank_browser()
+    open_kinds = []
+    if nb.get("session_id") or nl.get("session_id"):
+        open_kinds.append("notte")
+    if sb.get("session_id"):
+        open_kinds.append("server")
+    if mb.get("task_id"):
+        open_kinds.append("muse")
+    return open_kinds
+
+
+def _notte_mode(st):
+    """live when a Notte-live relay session is recorded (or the
+    record says live), else shot."""
+    nb = st.get("notte_browser") or _blank_notte_browser()
+    nl = st.get("notte_live_browser") or _blank_server_browser()
+    if nl.get("session_id") or nb.get("mode") == "live":
+        return "live"
+    if nb.get("mode") == "shot":
+        return "shot"
+    ab = st.get("active_browser") or _blank_active_browser()
+    if ab.get("kind") == "notte" and ab.get("notte_mode") in ("live", "shot"):
+        return ab["notte_mode"]
+    return "shot"
+
+
+def _clear_notte_live_session(operation_id=None, payload=None):
+    """Clear ONLY the Notte-live relay-session record. The Notte
+    cloud record and the own-server session stay untouched."""
+    with state_lock():
+        st = load_state()
+        st["notte_live_browser"] = _blank_server_browser()
+        if operation_id:
+            _ledger_in_state(st, operation_id, "server-browser-clear",
+                             payload or {},
+                             {"notte_live_browser":
+                              _public_server_browser(
+                                  _blank_server_browser())})
+        save_state(st)
+
+
+def _clear_muse_browser_session():
+    """Clear ONLY the Muse screenshots session record."""
+    with state_lock():
+        st = load_state()
+        st["browser"] = _blank_browser()
+        ab = st.get("active_browser") or _blank_active_browser()
+        if ab.get("kind") == "muse":
+            st["active_browser"] = _blank_active_browser()
         save_state(st)
 
 
@@ -1958,39 +2028,36 @@ def _normalize_state(raw, issues=None):
     elif raw_browser is not None:
         issues.append("browser")
     st["browser"] = browser
-    raw_server_browser = st.get("server_browser")
-    server_browser = _blank_server_browser()
-    if isinstance(raw_server_browser, dict):
-        for key in ("session_id", "token", "url", "title", "secret",
-                    "relay_name"):
-            val = raw_server_browser.get(key)
-            if val is None or isinstance(val, str):
-                server_browser[key] = val
+    for _slot in ("server_browser", "notte_live_browser"):
+        raw_slot = st.get(_slot)
+        slot = _blank_server_browser()
+        if isinstance(raw_slot, dict):
+            for key in ("session_id", "token", "url", "title", "secret",
+                        "relay_name"):
+                val = raw_slot.get(key)
+                if val is None or isinstance(val, str):
+                    slot[key] = val
+                else:
+                    issues.append(f"{_slot}.{key}")
+            ctl = raw_slot.get("control")
+            if ctl is None or ctl in ("muse", "user"):
+                slot["control"] = ctl
             else:
-                issues.append(f"server_browser.{key}")
-        ctl = raw_server_browser.get("control")
-        if ctl is None or ctl in ("muse", "user"):
-            server_browser["control"] = ctl
-        else:
-            issues.append("server_browser.control")
-        val = raw_server_browser.get("opened_at")
-        if val is None or _is_num(val):
-            server_browser["opened_at"] = float(val) if val is not None else None
-        else:
-            issues.append("server_browser.opened_at")
-        val = raw_server_browser.get("token_at")
-        if val is None or _is_num(val):
-            server_browser["token_at"] = float(val) if val is not None else None
-        else:
-            issues.append("server_browser.token_at")
-        cid = raw_server_browser.get("chat_id")
-        if cid is None or _is_int(cid):
-            server_browser["chat_id"] = cid
-        else:
-            issues.append("server_browser.chat_id")
-    elif raw_server_browser is not None:
-        issues.append("server_browser")
-    st["server_browser"] = server_browser
+                issues.append(f"{_slot}.control")
+            for key in ("opened_at", "token_at"):
+                val = raw_slot.get(key)
+                if val is None or _is_num(val):
+                    slot[key] = float(val) if val is not None else None
+                else:
+                    issues.append(f"{_slot}.{key}")
+            cid = raw_slot.get("chat_id")
+            if cid is None or _is_int(cid):
+                slot["chat_id"] = cid
+            else:
+                issues.append(f"{_slot}.chat_id")
+        elif raw_slot is not None:
+            issues.append(_slot)
+        st[_slot] = slot
     raw_active = st.get("active_browser")
     active_browser = _blank_active_browser()
     if isinstance(raw_active, dict):
@@ -2031,9 +2098,34 @@ def _normalize_state(raw, issues=None):
             notte_browser["chat_id"] = cid
         else:
             issues.append("notte_browser.chat_id")
+        mode = raw_notte.get("mode")
+        if mode is None or mode in ("live", "shot"):
+            notte_browser["mode"] = mode
+        else:
+            issues.append("notte_browser.mode")
     elif raw_notte is not None:
         issues.append("notte_browser")
     st["notte_browser"] = notte_browser
+    # Legacy migration (multi-browser, 2026-12-12): before 3.8.3 a
+    # Notte-LIVE relay session was stored in the own-server slot,
+    # so opening Notte overwrote (closed) the server browser. When
+    # the last pick is Notte-live, a Notte session is recorded and
+    # the notte_live slot is still empty, that server-slot session
+    # IS the Notte relay session: move it to its own slot and free
+    # the server slot. The stored relay secret stays put.
+    _ab = st.get("active_browser") or _blank_active_browser()
+    if (_ab.get("kind") == "notte" and _ab.get("notte_mode") == "live"
+            and st["notte_browser"].get("session_id")
+            and st["server_browser"].get("session_id")
+            and not st["notte_live_browser"].get("session_id")):
+        moved = dict(st["server_browser"])
+        secret = moved.pop("secret", None)
+        moved["secret"] = None
+        st["notte_live_browser"] = moved
+        st["server_browser"] = _blank_server_browser()
+        st["server_browser"]["secret"] = secret
+        if st["notte_browser"].get("mode") is None:
+            st["notte_browser"]["mode"] = "live"
     if st.get("menu_hash") is not None and not isinstance(st.get("menu_hash"), str):
         issues.append("menu_hash")
         st["menu_hash"] = None
@@ -7226,23 +7318,27 @@ CONFIG_RULES = {"rotate_after": (10, 500), "batch_wait": (0, 10),
                 "memory_max_chars": (1000, 8000),
                 "group_rate_per_sender": (1, 200),
                 "group_rate_per_group": (1, 1000)}
+# Grouped by category/priority (owner 2026-12-12): entry,
+# status/info, browser (+open/close/panel inserted after
+# /browser), chat control (new/stop/clear adjacent),
+# memory/data, admin, version/pairing.
 BOT_COMMANDS = [
     {"command": "start", "description": "Welcome and quick help"},
-    {"command": "pair", "description": "Pair this chat with a one-time code"},
-    {"command": "status", "description": "Watchman health and session status"},
-    {"command": "stop", "description": "Stop the watchman"},
-    {"command": "new", "description": "Start a fresh chat with a short summary"},
     {"command": "help", "description": "List available commands"},
-    {"command": "chats", "description": "List paired chats (private)"},
-    {"command": "events", "description": "Show recent events (private)"},
-    {"command": "memory", "description": "Show saved memory notes (private)"},
-    {"command": "clear", "description": "Clear stuck inbox messages for this chat"},
+    {"command": "status", "description": "Watchman health and session status"},
     {"command": "used", "description": "Show weekly usage (private, wakes Muse)"},
     {"command": "task", "description": "Show active tasks (private, wakes Muse)"},
     {"command": "alarms", "description": "Show alarms (private, wakes Muse)"},
-    {"command": "data", "description": "Get your Muse data bundle (private)"},
     {"command": "browser", "description": "Open the browser with screenshots (private, wakes Muse)"},
+    {"command": "new", "description": "Start a fresh chat with a short summary"},
+    {"command": "stop", "description": "Stop the watchman"},
+    {"command": "clear", "description": "Clear stuck inbox messages for this chat"},
+    {"command": "memory", "description": "Show saved memory notes (private)"},
+    {"command": "data", "description": "Get your Muse data bundle (private)"},
+    {"command": "chats", "description": "List paired chats (private)"},
+    {"command": "events", "description": "Show recent events (private)"},
     {"command": "checkupdate", "description": "Check for a new version (private, wakes Muse)"},
+    {"command": "pair", "description": "Pair this chat with a one-time code"},
 ]
 # /openmebrowser and /closemebrowser are NOT in the base menu: they
 # appear only when a browser with a WebApp exists — at least one relay
@@ -7251,31 +7347,31 @@ BOT_COMMANDS = [
 # _effective_bot_commands.
 BOT_COMMANDS_FA = [
     {"command": "start", "description": "شروع و راهنمای ربات"},
-    {"command": "pair", "description": "وصل کردن این چت به میوز"},
-    {"command": "status", "description": "وضعیت اتصال و نسخه"},
-    {"command": "stop", "description": "قطع اتصال این چت"},
-    {"command": "new", "description": "شروع چت تازه"},
     {"command": "help", "description": "راهنما"},
-    {"command": "chats", "description": "چت‌های وصل‌شده"},
-    {"command": "events", "description": "رویدادهای اخیر"},
-    {"command": "memory", "description": "حافظه‌ی ذخیره‌شده"},
-    {"command": "clear", "description": "پاک کردن حافظه‌ی چت"},
+    {"command": "status", "description": "وضعیت اتصال و نسخه"},
     {"command": "used", "description": "میزان مصرف"},
     {"command": "task", "description": "کارهای در حال انجام"},
     {"command": "alarms", "description": "آلارم‌ها و یادآورها"},
-    {"command": "data", "description": "دریافت اطلاعات من"},
     {"command": "browser", "description": "باز کردن مرورگر"},
+    {"command": "new", "description": "شروع چت تازه"},
+    {"command": "stop", "description": "قطع اتصال این چت"},
+    {"command": "clear", "description": "پاک کردن حافظه‌ی چت"},
+    {"command": "memory", "description": "حافظه‌ی ذخیره‌شده"},
+    {"command": "data", "description": "دریافت اطلاعات من"},
+    {"command": "chats", "description": "چت‌های وصل‌شده"},
+    {"command": "events", "description": "رویدادهای اخیر"},
     {"command": "checkupdate", "description": "بررسی نسخهٔ جدید"},
+    {"command": "pair", "description": "وصل کردن این چت به میوز"},
 ]
 OPENMEBROWSER_COMMAND_FA = {"command": "openmebrowser",
-                           "description": "باز کردن مرورگر سرور"}
+                           "description": "ورود به مرورگر باز"}
 CLOSEMEBROWSER_COMMAND_FA = {"command": "closemebrowser",
-                            "description": "بستن مرورگر سرور"}
-GROUP_COMMAND_NAMES = ("start", "pair", "status", "help")
+                            "description": "بستن مرورگر باز"}
+GROUP_COMMAND_NAMES = ("start", "status", "help", "pair")
 OPENMEBROWSER_COMMAND = {"command": "openmebrowser",
-                     "description": "Open the live browser WebApp (private, no wake)"}
+                     "description": "Enter an open browser (private, no wake)"}
 CLOSEMEBROWSER_COMMAND = {"command": "closemebrowser",
-                      "description": "Close the live browser (private, no wake)"}
+                      "description": "Close an open browser (private, no wake)"}
 # /panel (mini-app dashboard, stage 6) is stricter than the browser
 # commands: it needs the owner's own relay (the dashboard lives on
 # <relay>/panel), so Notte alone does not earn it. A server-less
@@ -7305,11 +7401,15 @@ def _effective_bot_commands(st=None):
     cmds = list(BOT_COMMANDS)
     if st is None:
         st = load_state()
+    extra = []
     if _relays(st) or cfg(st, "notte_configured"):
-        cmds.append(dict(OPENMEBROWSER_COMMAND))
-        cmds.append(dict(CLOSEMEBROWSER_COMMAND))
+        extra += [dict(OPENMEBROWSER_COMMAND),
+                  dict(CLOSEMEBROWSER_COMMAND)]
     if _relays(st):
-        cmds.append(dict(PANEL_COMMAND))
+        extra.append(dict(PANEL_COMMAND))
+    if extra:
+        at = [c["command"] for c in cmds].index("browser") + 1
+        cmds[at:at] = extra
     return cmds
 
 
@@ -7317,11 +7417,15 @@ def _effective_bot_commands_fa(st=None):
     cmds = list(BOT_COMMANDS_FA)
     if st is None:
         st = load_state()
+    extra = []
     if _relays(st) or cfg(st, "notte_configured"):
-        cmds.append(dict(OPENMEBROWSER_COMMAND_FA))
-        cmds.append(dict(CLOSEMEBROWSER_COMMAND_FA))
+        extra += [dict(OPENMEBROWSER_COMMAND_FA),
+                  dict(CLOSEMEBROWSER_COMMAND_FA)]
     if _relays(st):
-        cmds.append(dict(PANEL_COMMAND_FA))
+        extra.append(dict(PANEL_COMMAND_FA))
+    if extra:
+        at = [c["command"] for c in cmds].index("browser") + 1
+        cmds[at:at] = extra
     return cmds
 
 
@@ -7333,10 +7437,14 @@ def _menu_plan(st=None):
         st = load_state()
     full_en = _effective_bot_commands(st)
     full_fa = _effective_bot_commands_fa(st)
-    group_en = [c for c in BOT_COMMANDS
-                if c["command"] in GROUP_COMMAND_NAMES]
-    group_fa = [c for c in BOT_COMMANDS_FA
-                if c["command"] in GROUP_COMMAND_NAMES]
+    group_en = sorted((c for c in BOT_COMMANDS
+                       if c["command"] in GROUP_COMMAND_NAMES),
+                      key=lambda c: GROUP_COMMAND_NAMES.index(
+                          c["command"]))
+    group_fa = sorted((c for c in BOT_COMMANDS_FA
+                       if c["command"] in GROUP_COMMAND_NAMES),
+                      key=lambda c: GROUP_COMMAND_NAMES.index(
+                          c["command"]))
     plan = []
     for scope_type, en, fa in (
             ("default", full_en, full_fa),
@@ -7378,24 +7486,24 @@ _NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", 
 HELP_TEXT = (
     "Owner commands:\n"
     "/start - welcome and quick help\n"
-    "/pair CODE - pair a chat with a one-time code\n"
-    "/status - watchman health and session status\n"
-    "/stop - stop the watchman\n"
-    "/new - continue in a fresh chat with a short summary\n"
     "/help - this list\n"
-    "/chats - list paired chats (private chat only)\n"
-    "/events - recent events log (private chat only)\n"
-    "/memory - show saved memory notes (private chat only)\n"
-    "/clear - clear stuck inbox messages (requires /clear confirm)\n"
+    "/status - watchman health and session status\n"
     "/used - show weekly usage (private chat only, wakes Muse)\n"
     "/task - show active tasks (private chat only, wakes Muse)\n"
     "/alarms - show alarms (private chat only, wakes Muse)\n"
-    "/data - get your Muse data bundle (private chat only; asks first, wakes Muse on yes)\n"
     "/browser - open the browser with screenshots (private chat only, wakes Muse)\n"
-    "/checkupdate - check for a new skill version now (private chat only, wakes Muse)\n"
-    "/openmebrowser - open the live browser WebApp directly (private chat only, no Muse wake; only when a server browser or Notte is connected)\n"
-    "/closemebrowser - close the live browser directly (private chat only, no Muse wake; only when a server browser or Notte is connected)\n"
+    "/openmebrowser - enter an open browser directly (several open: asks which; private chat only, no Muse wake; only when a server browser or Notte is connected)\n"
+    "/closemebrowser - close an open browser (several open: asks which, plus all-close; private chat only, no Muse wake; only when a server browser or Notte is connected)\n"
     "/panel - open the status dashboard mini-app (private chat only, no Muse wake; only when a server browser relay is connected)"
+    "/new - continue in a fresh chat with a short summary\n"
+    "/stop - stop the watchman\n"
+    "/clear - clear stuck inbox messages (requires /clear confirm)\n"
+    "/memory - show saved memory notes (private chat only)\n"
+    "/data - get your Muse data bundle (private chat only; asks first, wakes Muse on yes)\n"
+    "/chats - list paired chats (private chat only)\n"
+    "/events - recent events log (private chat only)\n"
+    "/checkupdate - check for a new skill version now (private chat only, wakes Muse)\n"
+    "/pair CODE - pair a chat with a one-time code\n"
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")
@@ -8444,6 +8552,70 @@ def _handle_internal_callback(st, m, natives):
             "takes over and confirm to the owner that the connection is "
             "back. Do not retry a failed install in a loop.")
         return "deliver"
+    if data.startswith(("brwclose:", "brwopen:")):
+        # Multi-browser choice buttons (owner 2026-12-12): several
+        # browsers can be open at once; /closemebrowser and
+        # /openmebrowser list ONLY the open ones. The choice itself
+        # is native zero-token; closing Notte (or all, which includes
+        # Notte) wakes Muse for the verified API stop, while the
+        # server/Muse parts close natively with per-browser honest
+        # lines. Owner private chat only; ledger-keyed by update id
+        # so a redelivered tap never closes twice.
+        action, _, choice = data.partition(":")
+        if (m.get("chat_type") != "private"
+                or m["from"]["id"] not in _owner_ids(st)):
+            return True
+        kinds = _open_browsers(st)
+        if action == "brwopen":
+            if choice not in kinds:
+                natives.append(("brw_choice_stale",
+                                {"chat_id": cid, "message_id": mid}))
+                return True
+            natives.append(("brw_open", {"chat_id": cid,
+                                         "message_id": mid,
+                                         "kind": choice}))
+            log_event("browser_open_choice", kind=choice)
+            return True
+        if choice != "all" and choice not in kinds:
+            natives.append(("brw_choice_stale",
+                            {"chat_id": cid, "message_id": mid}))
+            return True
+        op_id = f"brwclose:{m.get('update_id')}:{choice}"
+        if op_id in (st.get("operation_ledger") or {}):
+            return True
+        _ledger_in_state(st, op_id, "browser-close-choice",
+                         {"choice": choice}, {"choice": choice})
+        close_kinds = list(kinds) if choice == "all" else [choice]
+        native_kinds = [k for k in close_kinds if k != "notte"]
+        if "notte" not in close_kinds:
+            natives.append(("brw_close", {"chat_id": cid,
+                                          "message_id": mid,
+                                          "kinds": native_kinds,
+                                          "all": choice == "all"}))
+            log_event("browser_close_choice", choice=choice)
+            return True
+        # Notte part: wake Muse (row 79). Native parts (all-close)
+        # still close natively and report their own lines.
+        nb = st.get("notte_browser") or _blank_notte_browser()
+        nl = st.get("notte_live_browser") or _blank_server_browser()
+        if native_kinds:
+            natives.append(("brw_close", {"chat_id": cid,
+                                          "message_id": mid,
+                                          "kinds": native_kinds,
+                                          "all": True}))
+        natives.append(("closemebrowser_notte_ack", {"chat_id": cid}))
+        m["owner_command"] = "closemebrowser_notte"
+        m["notte_close"] = {
+            "session_id": nb.get("session_id"),
+            "mode": _notte_mode(st),
+            "relay_session_id": nl.get("session_id"),
+            "relay_name": nl.get("relay_name"),
+            "chat_id": cid,
+            "also_close": native_kinds,
+        }
+        log_event("closemebrowser_notte_wake",
+                  session_id=nb.get("session_id"))
+        return "deliver"
     if data.startswith("sa_edit:"):
         # Change a skill alarm from its /alarms detail view. The tap is
         # recorded here (which alarm, in which chat) and delivered to the
@@ -8832,17 +9004,22 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                 # stops the session through the Notte API, verifies
                 # it is closed, and only then clears the records and
                 # reports. Nothing is cleared here.
-                ab = st.get("active_browser") or _blank_active_browser()
+                # Multi-browser: wake Muse directly ONLY when Notte
+                # is the single open browser. With several open, the
+                # native handler asks which to close first (choice
+                # buttons); a Notte/all tap wakes Muse then.
                 nb = st.get("notte_browser") or _blank_notte_browser()
-                if ab.get("kind") == "notte" and nb.get("session_id"):
-                    sb = st.get("server_browser") or _blank_server_browser()
+                if _open_browsers(st) == ["notte"] and nb.get("session_id"):
+                    nl = st.get("notte_live_browser") \
+                        or _blank_server_browser()
                     m["owner_command"] = "closemebrowser_notte"
                     m["notte_close"] = {
                         "session_id": nb["session_id"],
-                        "mode": ab.get("notte_mode"),
-                        "relay_session_id": sb.get("session_id"),
-                        "relay_name": sb.get("relay_name"),
+                        "mode": _notte_mode(st),
+                        "relay_session_id": nl.get("session_id"),
+                        "relay_name": nl.get("relay_name"),
                         "chat_id": m["chat_id"],
+                        "also_close": [],
                     }
                     natives.append(("closemebrowser_notte_ack",
                                     {"chat_id": m["chat_id"]}))
@@ -9098,21 +9275,59 @@ def _bot_is_group_admin(chat_id, fallback=False):
     return fallback
 
 
+def _browser_choice_markup(kinds, prefix, include_all=False):
+    rows = [[{"text": BROWSER_LABELS[k],
+              "callback_data": f"{prefix}:{k}"}] for k in kinds]
+    if include_all:
+        rows.append([{"text": "❌ همه مرورگرها بسته شوند",
+                      "callback_data": f"{prefix}:all"}])
+    return {"inline_keyboard": rows}
+
+
+def _send_browser_choice(cid, kinds, action):
+    """Native zero-token choice when several browsers are open at
+    once. Only actually-open browsers are listed (+ «همه» for close)."""
+    lines = "\n".join(f"• {BROWSER_LABELS[k]} بازه" for k in kinds)
+    if action == "close":
+        text = ("🌐 مرورگرهای باز\n\n"
+                f"{lines}\n\n"
+                "کدوم مرورگر بسته بشه؟")
+        markup = _browser_choice_markup(kinds, "brwclose",
+                                        include_all=True)
+    else:
+        text = ("🌐 مرورگرهای باز\n\n"
+                f"{lines}\n\n"
+                "وارد کدوم مرورگر بشم؟")
+        markup = _browser_choice_markup(kinds, "brwopen")
+    _say(cid, text, reply_markup=markup)
+    log_event(f"browser_{action}_choice_sent", kinds=",".join(kinds))
+
+
 def _native_openmebrowser(m):
-    """Native /openmebrowser: one tap opens the live WebApp directly — no
-    wake, no tokens. The watchman answers in-process. Which browser opens
-    is the owner's last pick (state active_browser): the relay WebApp for
-    an own-server or Notte-live session, Notte's viewer link for a
-    Notte screenshots session, and nothing for the Muse browser (it has
-    no WebApp). No pick yet means the legacy single-relay flow."""
+    """Native /openmebrowser: one tap opens the live WebApp directly —
+    no wake, no tokens. Several browsers can be open at once: with
+    exactly one open it opens directly; with several, the owner picks
+    which to enter (native choice buttons); with none, it says so
+    honestly and never opens a session by itself."""
     cid = m["chat_id"]
     st = load_state()
-    active = st.get("active_browser") or _blank_active_browser()
-    kind = active.get("kind")
+    kinds = _open_browsers(st)
+    if not kinds:
+        _say(cid, "مرورگری باز نیست. اول با /browser بازش کن، "
+                  "بعد /openmebrowser مستقیم واردش می‌شه.")
+        return
+    if len(kinds) > 1:
+        _send_browser_choice(cid, kinds, "open")
+        return
+    _native_open_browser_kind(cid, kinds[0])
+
+
+def _native_open_browser_kind(cid, kind):
+    st = load_state()
     if kind == "muse":
         _say(cid, "مرورگر میوز وب‌اپ نداره — عکس‌هاش رو با /browser می‌بینی.")
         return
-    if kind == "notte" and active.get("notte_mode") == "shot":
+    if kind == "notte" and _notte_mode(st) == "shot":
         nb = st.get("notte_browser") or _blank_notte_browser()
         viewer_url = nb.get("viewer_url")
         if not nb.get("session_id") or not viewer_url:
@@ -9128,23 +9343,21 @@ def _native_openmebrowser(m):
              reply_markup=markup)
         log_event("openmebrowser_sent", session_id=nb.get("session_id"))
         return
-    if kind == "notte" and active.get("notte_mode") == "live":
-        # The relay session IS the Notte session (same session_id/token);
-        # only the label changes — the server flow below would name it
-        # «مرورگر سرور», which is the wrong browser.
+    if kind == "notte":
         _native_openmebrowser_server(cid, st, label="مرورگر Notte",
-                                     emoji="☁️", notte_live=True)
+                                     emoji="☁️", slot="notte_live_browser")
         return
     _native_openmebrowser_server(cid, st)
 
 
 def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="🌐",
-                                 notte_live=False):
-    """The relay WebApp button for the open live session (own server or
-    Notte-live): the button carries a fresh token — a stale one (tokens
-    live 2h) is refreshed first. The session runs on its own relay
-    (server_browser.relay_name), or the default relay when unset."""
-    sb = st.get("server_browser") or _blank_server_browser()
+                                 slot="server_browser"):
+    """The relay WebApp button for one open live session (own server
+    or Notte-live, each in its own slot): the button carries a fresh
+    token — a stale one (tokens live 2h) is refreshed first. The
+    session runs on its own relay (slot.relay_name), or the default
+    relay when unset."""
+    sb = st.get(slot) or _blank_server_browser()
     relay_name = sb.get("relay_name")
     try:
         relay_cfg = _resolve_relay(st, relay_name)
@@ -9171,9 +9384,14 @@ def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="
                            relay=relay_name, timeout=10.0)
         except CliError as e:
             if "HTTP 404" in str(e):
-                _clear_server_browser_session()
-                if notte_live:
-                    _clear_notte_browser_session()
+                # Only THIS slot's record is stale. A dead Notte-live
+                # relay session does not prove the Notte cloud
+                # session closed, so its record stays for Muse to
+                # stop/verify; the other browsers stay open.
+                if slot == "notte_live_browser":
+                    _clear_notte_live_session()
+                else:
+                    _clear_server_browser_session()
                 log_event("openmebrowser_dead_session", session_id=sid)
                 _say(cid, f"{label} باز نیست. اول با /browser بازش کن، بعد /openmebrowser مستقیم واردش می‌شه.")
                 return
@@ -9195,11 +9413,12 @@ def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="
             return
         with state_lock():
             st = load_state()
-            sb = dict(st.get("server_browser") or _blank_server_browser())
-            sb["token"] = token
-            sb["token_at"] = time.time()
-            st["server_browser"] = sb
-            save_state(st)
+            sb = dict(st.get(slot) or _blank_server_browser())
+            if sb.get("session_id") == sid:
+                sb["token"] = token
+                sb["token_at"] = time.time()
+                st[slot] = sb
+                save_state(st)
     app_url = f"{relay_url.rstrip('/')}/app/?s={sid}&t={token}"
     try:
         markup = _buttons([f"{emoji} {label}|web_app:{app_url}"])
@@ -9215,81 +9434,102 @@ def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="
     log_event("openmebrowser_sent", session_id=sid)
 
 
-def _native_closemebrowser(m):
-    """Native /closemebrowser: one tap closes the live browser — no
-    second confirmation (same pattern as alarm delete).
-
-    Row 79: a NOTTE session is never closed here. The watchman has
-    no Notte API key and the relay close does not stop the cloud
-    session, so claiming «بسته شد» was a lie (owner screenshot
-    2026-12-12: the session stayed open and /checkupdate still
-    reported it on Google). The routing layer intercepts that case
-    and wakes Muse instead (owner_command closemebrowser_notte);
-    this handler only ever sees it defensively, and then it clears
-    nothing and claims nothing.
-
-    For the own-server browser the relay session is closed and then
-    VERIFIED gone (GET /sessions/<id> must answer 404) before the
-    record is cleared and «بسته شد» is said. A 404 on the close
-    itself means it was already gone — also verified. Anything else
-    keeps the record and says honestly that the close failed."""
-    cid = m["chat_id"]
+def _close_server_verified():
+    """Close the own-server relay session and VERIFY it is gone
+    (GET must 404) before clearing its record. Returns (ok, line):
+    one honest Persian line for the owner. Other open browsers are
+    never touched."""
     st = load_state()
-    active = st.get("active_browser") or _blank_active_browser()
-    kind = active.get("kind")
-    if kind == "muse":
-        _say(cid, "مرورگر میوز رو با «مرورگر رو ببند» یا /browser close ببند.")
-        return
-    nb = st.get("notte_browser") or _blank_notte_browser()
-    if kind == "notte" and nb.get("session_id"):
-        # Defensive only (routing wakes Muse): never lie, never clear.
-        log_event("closemebrowser_notte_needs_muse",
-                  session_id=nb.get("session_id"))
-        _say(cid, "بستن مرورگر Notte با میوزه — بهش بگو «مرورگر Notte رو ببند» تا خودش متوقفش کنه و تأیید بده.")
-        return
-    if kind == "notte" and active.get("notte_mode") == "shot":
-        _say(cid, "مرورگر Notte باز نیست — چیزی برای بستن نیست.")
-        return
-    notte_live = kind == "notte" and active.get("notte_mode") == "live"
-    label = "مرورگر Notte" if notte_live else "مرورگر سرور"
     sb = st.get("server_browser") or _blank_server_browser()
+    sid = sb.get("session_id")
+    if not sid:
+        return True, "🌐 مرورگر سرور باز نبود — چیزی برای بستن نبود."
     try:
         _resolve_relay(st, sb.get("relay_name"))
     except CliError:
-        _say(cid, f"{label} وصل نیست — اول سرور رو وصل کن یا از میوز بخواه.")
-        return
-    sid = sb.get("session_id")
-    if not sid:
-        _say(cid, f"{label} باز نیست — چیزی برای بستن نیست.")
-        return
+        return False, "🌐 مرورگر سرور وصل نیست — نتونستم ببندمش."
     try:
         _relay_request(st, "POST", f"/sessions/{sid}/close",
                        relay=sb.get("relay_name"))
     except CliError as e:
         if "HTTP 404" not in str(e):
             log_event("closemebrowser_close_failed", session_id=sid)
-            _say(cid, "نتونستم مرورگر رو ببندم. دوباره امتحان کن یا از میوز بخواه.")
-            return
+            return False, "🌐 مرورگر سرور بسته نشد — دوباره امتحان کن یا از میوز بخواه."
         log_event("closemebrowser_already_closed", session_id=sid)
     else:
-        # Verify the relay really dropped it before claiming closed.
         try:
             _relay_request(st, "GET", f"/sessions/{sid}",
                            relay=sb.get("relay_name"), timeout=10.0)
         except CliError as e:
             if "HTTP 404" not in str(e):
                 log_event("closemebrowser_verify_failed", session_id=sid)
-                _say(cid, "درخواست بستن فرستاده شد ولی نتونستم تأیید کنم بسته شده. دوباره امتحان کن یا از میوز بخواه.")
-                return
+                return False, ("🌐 درخواست بستن مرورگر سرور فرستاده شد ولی "
+                               "نتونستم تأیید کنم بسته شده.")
         else:
             log_event("closemebrowser_still_open", session_id=sid)
-            _say(cid, "مرورگر هنوز بازه و بسته نشد. دوباره امتحان کن یا از میوز بخواه.")
-            return
+            return False, "🌐 مرورگر سرور هنوز بازه و بسته نشد."
     _clear_server_browser_session()
-    if notte_live:
-        _clear_notte_browser_session()
     log_event("closemebrowser_closed", session_id=sid)
-    _say(cid, f"{label} بسته شد ✅")
+    return True, "🌐 مرورگر سرور بسته شد ✅"
+
+
+def _close_muse_recorded():
+    """Clear the Muse screenshots session record honestly: there is
+    no WebApp session to verify, so the line says the record was
+    removed, not that a verified window died."""
+    st = load_state()
+    if not (st.get("browser") or {}).get("task_id"):
+        return True, "📸 مرورگر میوز باز نبود — چیزی برای بستن نبود."
+    _clear_muse_browser_session()
+    log_event("closemebrowser_muse_cleared")
+    return True, "📸 مرورگر میوز از فهرست بازها برداشته شد ✅"
+
+
+def _native_close_kinds(cid, kinds, header=None):
+    """Close the native-closable kinds (server/muse) and report one
+    honest line per browser, partial failure included. Notte is
+    never closed here (Muse stops it via the API, row 79)."""
+    lines = []
+    for kind in kinds:
+        if kind == "server":
+            _ok, line = _close_server_verified()
+            lines.append(line)
+        elif kind == "muse":
+            _ok, line = _close_muse_recorded()
+            lines.append(line)
+    if lines:
+        text = "\n".join(lines)
+        if header:
+            text = header + "\n\n" + text
+        _say(cid, text)
+    return lines
+
+
+def _native_closemebrowser(m):
+    """Native /closemebrowser. Several browsers can be open at once:
+    none open -> honest «مرورگری باز نیست»; exactly one -> close it
+    directly (Notte via the Muse wake in the routing layer, server
+    verified 404, Muse record cleared); several -> native zero-token
+    choice buttons listing only the open ones plus «همه»."""
+    cid = m["chat_id"]
+    st = load_state()
+    kinds = _open_browsers(st)
+    if not kinds:
+        _say(cid, "مرورگری باز نیست — چیزی برای بستن نیست.")
+        return
+    if len(kinds) > 1:
+        _send_browser_choice(cid, kinds, "close")
+        return
+    kind = kinds[0]
+    if kind == "notte":
+        # Defensive only (routing wakes Muse): never lie, never clear.
+        nb = st.get("notte_browser") or _blank_notte_browser()
+        log_event("closemebrowser_notte_needs_muse",
+                  session_id=nb.get("session_id"))
+        _say(cid, "بستن مرورگر Notte با میوزه — بهش بگو «مرورگر Notte رو ببند» تا خودش متوقفش کنه و تأیید بده.")
+        return
+    _native_close_kinds(cid, [kind])
+
 
 
 # ---------------------------------------------------------------------------
@@ -9362,6 +9602,7 @@ def _panel_snapshot(st, now=None):
     sb = st.get("server_browser") or _blank_server_browser()
     nb = st.get("notte_browser") or _blank_notte_browser()
     active = st.get("active_browser") or _blank_active_browser()
+    open_kinds = _open_browsers(st)
     return {
         "generated_at": iso(now),
         "today_fa": (f"{JALALI_WEEKDAYS_FA[local.weekday()]} "
@@ -9394,11 +9635,13 @@ def _panel_snapshot(st, now=None):
         "alarms_total": len(scheds),
         "browser": {
             "active_kind": active.get("kind"),
-            "server_open": bool(sb.get("session_id")),
+            "open_browsers": open_kinds,
+            "server_open": "server" in open_kinds,
             "server_relay": sb.get("relay_name"),
             "control": sb.get("control"),
-            "notte_open": bool(nb.get("session_id")),
+            "notte_open": "notte" in open_kinds,
             "notte_country": nb.get("country"),
+            "muse_open": "muse" in open_kinds,
         },
         "update": _panel_update_info(upd, now),
     }
@@ -9892,6 +10135,21 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             continue
         if kind == "checkupdate_ack":
             _say(m["chat_id"], "دارم بررسی می‌کنم… 🔍")
+            continue
+        if kind == "brw_open":
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            _native_open_browser_kind(m["chat_id"], m["kind"])
+            continue
+        if kind == "brw_close":
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            _native_close_kinds(
+                m["chat_id"], m.get("kinds") or [],
+                header="❌ بستن مرورگرها" if m.get("all") else None)
+            continue
+        if kind == "brw_choice_stale":
+            _clear_keyboard(m["chat_id"], m.get("message_id"))
+            _say(m["chat_id"],
+                 "این مرورگر دیگه باز نیست — چیزی انجام نشد.")
             continue
         if kind == "closemebrowser_notte_ack":
             # Row 79: honest ack only — the close itself is Muse's
@@ -11426,7 +11684,8 @@ def cmd_browser(a):
     if a.action == "status":
         st = load_state()
         b = st.get("browser") or _blank_browser()
-        out({"ok": True, "browser": b, "open": bool(b.get("task_id"))})
+        out({"ok": True, "browser": b, "open": bool(b.get("task_id")),
+             "open_browsers": _open_browsers(st)})
         return
     if a.action == "set":
         if not a.task_id or not a.task_id.strip():
@@ -11837,7 +12096,10 @@ def cmd_server_browser(a):
         # else (relay unreachable, no secret) -> open false with
         # recorded true and live null — never claim live unverified.
         st = load_state()
-        sb = st.get("server_browser") or _blank_server_browser()
+        slot_key = ("notte_live_browser"
+                    if getattr(a, "slot", None) == "notte"
+                    else "server_browser")
+        sb = st.get(slot_key) or _blank_server_browser()
         relays = _relays(st)
         if a.relay is not None:
             relay = _resolve_relay(st, a.relay)
@@ -11848,7 +12110,7 @@ def cmd_server_browser(a):
             relay_url = _strip_url_userinfo(relay["relay_url"])
             relay_pub = {"name": relay["name"], "relay_url": relay_url}
         else:
-            secret_set = bool(sb.get("secret"))
+            secret_set = bool((st.get("server_browser") or {}).get("secret"))
             relay_url = None
             relay_pub = None
         recorded = bool(sb.get("session_id"))
@@ -11862,10 +12124,15 @@ def cmd_server_browser(a):
                     relay=sb.get("relay_name"), timeout=10.0)
             except CliError as e:
                 if "HTTP 404" in str(e):
-                    _clear_server_browser_session()
+                    # Only this slot is stale; other browsers and
+                    # the Notte cloud record stay untouched.
+                    if slot_key == "notte_live_browser":
+                        _clear_notte_live_session()
+                    else:
+                        _clear_server_browser_session()
                     stale_cleared = True
                     live = False
-                    sb = load_state().get("server_browser") \
+                    sb = load_state().get(slot_key) \
                         or _blank_server_browser()
                     log_event("server_browser_stale_cleared",
                               session_id=None)
@@ -11879,16 +12146,21 @@ def cmd_server_browser(a):
                             "height": resp.get("viewport_height")}
                     with state_lock():
                         st2 = load_state()
-                        sb2 = dict(st2.get("server_browser")
+                        sb2 = dict(st2.get(slot_key)
                                    or _blank_server_browser())
                         if sb2.get("session_id") == sb.get("session_id"):
                             for key in ("url", "title", "control"):
                                 if resp.get(key) is not None:
                                     sb2[key] = resp[key]
-                            st2["server_browser"] = sb2
+                            st2[slot_key] = sb2
                             save_state(st2)
                             sb = sb2
-        out({"ok": True, "server_browser": _public_server_browser(sb),
+        st_now = load_state()
+        out({"ok": True, "slot": getattr(a, "slot", None) or "server",
+             "server_browser": _public_server_browser(sb),
+             "notte_live_browser": _public_server_browser(
+                 st_now.get("notte_live_browser")),
+             "open_browsers": _open_browsers(st_now),
              "open": live is True,
              "recorded": recorded and not stale_cleared,
              "live": live,
@@ -11913,11 +12185,15 @@ def cmd_server_browser(a):
                      "[--chat-id <n>] [--relay <name>]")
         operation_id = _validate_operation_id(
             getattr(a, "operation_id", None))
+        slot_key = ("notte_live_browser"
+                    if getattr(a, "slot", None) == "notte"
+                    else "server_browser")
         payload = {"session_id": a.session_id.strip(),
                    "token_sha256": hashlib.sha256(
                        a.token.encode()).hexdigest() if a.token else None,
                    "url": a.url, "title": a.title, "control": a.control,
-                   "chat_id": a.chat_id, "relay": a.relay}
+                   "chat_id": a.chat_id, "relay": a.relay,
+                   "slot": getattr(a, "slot", None) or "server"}
         done = _ledger_completed(operation_id, "server-browser-set", payload)
         if done:
             out(dict(done["result"], ok=True, duplicate=True))
@@ -11928,8 +12204,8 @@ def cmd_server_browser(a):
             st = load_state()
             if a.relay is not None:
                 _resolve_relay(st, a.relay)  # unknown relay is an error
-            sb = dict(st.get("server_browser") or _blank_server_browser())
-            if not sb.get("session_id"):
+            sb = dict(st.get(slot_key) or _blank_server_browser())
+            if sb.get("session_id") != a.session_id.strip():
                 sb["opened_at"] = time.time()
             sb["session_id"] = a.session_id.strip()
             if a.token is not None:
@@ -11945,28 +12221,37 @@ def cmd_server_browser(a):
                 sb["chat_id"] = a.chat_id
             if a.relay is not None:
                 sb["relay_name"] = a.relay
-            st["server_browser"] = sb
+            st[slot_key] = sb
             _ledger_in_state(st, operation_id, "server-browser-set", payload,
-                             {"server_browser": _public_server_browser(sb)})
+                             {"server_browser": _public_server_browser(sb),
+                              "slot": payload["slot"]})
             save_state(st)
         log_event("server_browser_set", session_id=sb["session_id"])
-        out({"ok": True, "server_browser": _public_server_browser(sb)})
+        out({"ok": True, "slot": payload["slot"],
+             "server_browser": _public_server_browser(sb),
+             "open_browsers": _open_browsers(load_state())})
         return
     if a.action == "clear":
         # Clears the session only: the relay secret stays stored, so the
         # owner does not have to paste it again after every session.
         operation_id = _validate_operation_id(
             getattr(a, "operation_id", None))
-        payload = {"action": "clear"}
+        slot = getattr(a, "slot", None) or "server"
+        payload = {"action": "clear", "slot": slot}
         done = _ledger_completed(operation_id, "server-browser-clear",
                                  payload)
         if done:
             out(dict(done["result"], ok=True, duplicate=True))
             return
-        _clear_server_browser_session(operation_id, payload)
+        if slot == "notte":
+            _clear_notte_live_session(operation_id, payload)
+        else:
+            _clear_server_browser_session(operation_id, payload)
         log_event("server_browser_clear")
-        out({"ok": True, "server_browser": _public_server_browser(
-            _blank_server_browser())})
+        out({"ok": True, "slot": slot,
+             "server_browser": _public_server_browser(
+                 _blank_server_browser()),
+             "open_browsers": _open_browsers(load_state())})
         return
     if a.action == "set-secret":
         secret = sys.stdin.read().strip()
@@ -12193,20 +12478,31 @@ def cmd_server_browser(a):
         # the state lock — it is a network call); a 404 means it is
         # already gone. Removal proceeds either way, and the result
         # says honestly whether the session was closed.
+        # Both live slots can run on this relay at once (own-server
+        # and Notte-live): close each session that lives here. The
+        # Notte CLOUD session is not stopped by a relay close; its
+        # record stays so Muse can stop/verify it via the API.
+        def _on_target(rec):
+            rn = rec.get("relay_name")
+            return rn == name or (rn is None and relays
+                                  and relays[0]["name"] == name)
         sb = st.get("server_browser") or _blank_server_browser()
-        session_relay = sb.get("relay_name")
-        on_target = (session_relay == name or (
-            session_relay is None and relays
-            and relays[0]["name"] == name))
+        nl = st.get("notte_live_browser") or _blank_server_browser()
+        on_target = _on_target(sb)
+        notte_on_target = _on_target(nl)
         session_closed = None
-        if on_target and sb.get("session_id"):
-            try:
-                _relay_request(st, "POST",
-                               f"/sessions/{sb['session_id']}/close",
-                               relay=name)
-                session_closed = True
-            except CliError as e:
-                session_closed = "HTTP 404" in str(e)
+        for rec, is_on in ((sb, on_target), (nl, notte_on_target)):
+            if is_on and rec.get("session_id"):
+                try:
+                    _relay_request(
+                        st, "POST",
+                        f"/sessions/{rec['session_id']}/close",
+                        relay=name)
+                    closed = True
+                except CliError as e:
+                    closed = "HTTP 404" in str(e)
+                session_closed = closed if session_closed is None \
+                    else (session_closed and closed)
         with state_lock():
             st = load_state()
             relays = _ensure_relays(st)
@@ -12217,6 +12513,8 @@ def cmd_server_browser(a):
                                     "`server-browser relay-list`.")
             st["config"]["relays"] = kept
             sb = st.get("server_browser") or _blank_server_browser()
+            if notte_on_target:
+                st["notte_live_browser"] = _blank_server_browser()
             if on_target:
                 # The open session ran on the removed relay: drop it.
                 secret = sb.get("secret")
@@ -12256,6 +12554,10 @@ def cmd_notte_browser(a):
         out({"ok": True, "notte_browser": _public_notte_browser(nb),
              "open": bool(nb.get("session_id")),
              "recorded": bool(nb.get("session_id")),
+             "mode": _notte_mode(st),
+             "notte_live_browser": _public_server_browser(
+                 st.get("notte_live_browser")),
+             "open_browsers": _open_browsers(st),
              "live": None, "verified": False})
         return
     if a.action == "resolve-country":
@@ -12285,6 +12587,7 @@ def cmd_notte_browser(a):
             getattr(a, "operation_id", None))
         payload = {"session_id": a.session_id.strip(), "country": a.country,
                    "url": a.url, "title": a.title,
+                   "mode": getattr(a, "mode", None),
                    "viewer_sha256": hashlib.sha256(
                        a.viewer_url.encode()).hexdigest()
                    if a.viewer_url else None,
@@ -12309,6 +12612,8 @@ def cmd_notte_browser(a):
                 nb["viewer_url"] = a.viewer_url
             if a.chat_id is not None:
                 nb["chat_id"] = a.chat_id
+            if getattr(a, "mode", None) is not None:
+                nb["mode"] = a.mode
             st["notte_browser"] = nb
             _ledger_in_state(st, operation_id, "notte-browser-set", payload,
                              {"notte_browser": _public_notte_browser(nb)})
@@ -12340,7 +12645,8 @@ def cmd_active_browser(a):
         st = load_state()
         out({"ok": True,
              "active_browser": st.get("active_browser")
-             or _blank_active_browser()})
+             or _blank_active_browser(),
+             "open_browsers": _open_browsers(st)})
         return
     if a.action == "set":
         if a.kind is None:
@@ -14747,6 +15053,10 @@ def build_parser():
     sp.add_argument("--name", default=None,
                     help="relay name (for server-browser relay-add, "
                          "relay-remove)")
+    sp.add_argument("--slot", choices=["server", "notte"], default="server",
+                    help="which live session slot: server (own-server) "
+                         "or notte (Notte-live relay session); several "
+                         "browsers can be open at once")
     sp = add("notte-browser", cmd_notte_browser,
              "Notte cloud browser session and country resolver")
     operation(sp)
@@ -14766,6 +15076,9 @@ def build_parser():
                     help="live viewer url (for notte-browser set; never printed)")
     sp.add_argument("--chat-id", type=int, default=None,
                     help="owner private chat id (for notte-browser set)")
+    sp.add_argument("--mode", choices=["live", "shot"], default=None,
+                    help="live (relay WebApp) or shot (screenshots) "
+                         "(for notte-browser set)")
     sp = add("active-browser", cmd_active_browser,
              "which browser /openmebrowser opens")
     operation(sp)
