@@ -553,7 +553,7 @@ export async function startFakeChrome(opts = {}) {
           message: "TouchStart/TouchMove must contain at least one touch point" };
         touchProtocolViolations.push({ type, touchPoints: tp || [] });
       } else {
-        touchEvents.push({ type, touchPoints: tp });
+        touchEvents.push({ type, touchPoints: tp, target: target.id });
         // Chrome's touch state: which point ids are down. An empty
         // end/cancel ends every finger at once (the stuck-finger
         // recovery: a phantom point is freed by one empty

@@ -97,6 +97,9 @@
   var hasFrame = false; // a screencast frame has arrived (row 54)
   var control = "muse";
   var closedByUser = false;
+  var lastMsgAt = 0; // last message from the relay (zombie check)
+  var connectStartedAt = 0;
+  var probeTimer = null;
 
   function setStatus(text, cls) {
     stateEl.innerHTML = '<span class="dot ' + (cls || "") + '"></span>' + text;
@@ -425,10 +428,12 @@
       + encodeURIComponent(sessionId) + "&t=" + encodeURIComponent(token);
     var sock = new WebSocket(url);
     ws = sock;
+    connectStartedAt = Date.now();
     setStatus("در حال وصل شدن…", "");
 
     sock.onopen = function () {
       connected = true;
+      lastMsgAt = Date.now();
       retries = 0;
       hint.style.display = "none";
       setConnectedStatus();
@@ -447,6 +452,7 @@
     };
 
     sock.onmessage = function (ev) {
+      lastMsgAt = Date.now();
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === "frame" && msg.data) {
@@ -1526,15 +1532,53 @@
   // at once when the page is visible again: the connection should only
   // truly stop when the WebApp is closed. The manual button stays as
   // a fallback.
-  function reconnectNow() {
-    if (closedByUser) return;
-    if (connected) return;
-    if (ws && (ws.readyState === WebSocket.OPEN
-        || ws.readyState === WebSocket.CONNECTING)) return;
+  function forceReconnect() {
     retries = 0;
-    try { if (ws) ws.close(); } catch (e) { /* ignore */ }
+    connected = false;
+    var old = ws;
+    ws = null;
+    try { if (old) old.close(); } catch (e) { /* ignore */ }
     connect();
   }
+  function reconnectNow() {
+    if (closedByUser) return;
+    if (ws && ws.readyState === WebSocket.CONNECTING) {
+      // A handshake that started before the page was hidden can hang
+      // forever; only a fresh one is worth waiting for.
+      if (Date.now() - connectStartedAt > 8000) forceReconnect();
+      return;
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      // Half-open zombie: minimized/backgrounded WebApps often keep
+      // a socket that still reads OPEN but carries nothing (no close
+      // event ever fires) — re-entering then showed a frozen page
+      // until the relay heartbeat killed it up to a minute later.
+      // Probe with an app-level ping; any relay message proves life,
+      // silence for 2.5s forces a fresh socket on the same session.
+      var sock = ws;
+      var probedAt = Date.now();
+      try { sock.send(JSON.stringify({ type: "ping" })); }
+      catch (e) { forceReconnect(); return; }
+      if (probeTimer) clearTimeout(probeTimer);
+      probeTimer = setTimeout(function () {
+        probeTimer = null;
+        if (ws === sock && lastMsgAt < probedAt
+            && !document.hidden && !closedByUser) {
+          forceReconnect();
+        }
+      }, 2500);
+      return;
+    }
+    forceReconnect();
+  }
+  // While visible, a quiet socket is probed every 15s so a death is
+  // found in seconds, not at the next tap (static pages send no
+  // frames, so silence alone proves nothing without the probe).
+  if (typeof setInterval === "function") setInterval(function () {
+    if (document.hidden || closedByUser) return;
+    if (ws && ws.readyState === WebSocket.OPEN
+        && Date.now() - lastMsgAt > 15000) reconnectNow();
+  }, 5000);
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden) reconnectNow();
     else cancelAllPointers(); // a touch down when the page hides is dead — end it in Chrome too

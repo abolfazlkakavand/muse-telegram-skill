@@ -442,22 +442,28 @@ test("pinch lift: the remaining finger keeps scrolling", async () => {
 // this end-to-end test proves a swipe reaches Chrome whole and in
 // order through the relay.
 test("a swipe reaches Chrome end to end, in order", async () => {
+  const known = new Set(fake.targets.keys());
   const created = await createSession("https://example.com");
+  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
   const { ws, messages } = connectViewer(created.session_id, created.token);
   await waitFor(() => messages.find((m) => m.type === "state"));
   const send = (o) => ws.send(JSON.stringify(o));
-  const before = fake.touchEvents.length;
+  // Only this session's tab: a previous test's async pinch
+  // correction can still land touch events on ITS tab while this
+  // test runs (faster session creation exposed the overlap).
+  const mine = () => fake.touchEvents.filter((e) => e.target === tabId);
+  const before = mine().length;
   const violationsBefore = fake.touchProtocolViolations.length;
   send({ type: "touch", kind: "touchStart",
     points: [{ id: 1, x: 640, y: 700 }] });
-  await waitFor(() => fake.touchEvents.length > before);
+  await waitFor(() => mine().length > before);
   for (let i = 1; i <= 6; i++) {
     send({ type: "touch", kind: "touchMove",
       points: [{ id: 1, x: 640, y: 700 - i * 40 }] });
   }
   send({ type: "touch", kind: "touchEnd", points: [] });
-  await waitFor(() => fake.touchEvents.length >= before + 8, 5000);
-  const got = fake.touchEvents.slice(before);
+  await waitFor(() => mine().length >= before + 8, 5000);
+  const got = mine().slice(before);
   assert.deepEqual(got.map((e) => e.type), [
     "touchStart", "touchMove", "touchMove", "touchMove",
     "touchMove", "touchMove", "touchMove", "touchEnd",

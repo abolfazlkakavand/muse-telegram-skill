@@ -105,7 +105,7 @@
 //                    after the tab is wired up, POST /sessions waits
 //                    this long at most for the tab to be ready to
 //                    show a page (document complete), polling every
-//                    REMOTE_READY_POLL_MS (default 500). Notte hands
+//                    REMOTE_READY_POLL_MS (default 150). Notte hands
 //                    the session back before its Chrome is ready, so
 //                    without this the bot says "open" at once and the
 //                    owner stares at a black WebApp (row 54). A slow
@@ -155,7 +155,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.8.3";
+const RELAY_VERSION = "3.8.4";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -300,7 +300,7 @@ const NOTTE_KEEPALIVE_MS = Number(process.env.NOTTE_KEEPALIVE_MS || 60000);
 // Row 54: how long POST /sessions waits, at most, for a remote tab
 // to be ready to show a page (see waitForRemoteTabReady).
 const REMOTE_READY_MS = Number(process.env.REMOTE_READY_MS || 10000);
-const REMOTE_READY_POLL_MS = Number(process.env.REMOTE_READY_POLL_MS || 500);
+const REMOTE_READY_POLL_MS = Number(process.env.REMOTE_READY_POLL_MS || 150);
 // One readiness probe may not hang the wait: a Chrome that accepts
 // the socket but never answers would otherwise eat the whole budget
 // in a single 15s CDP call.
@@ -1134,37 +1134,41 @@ async function applyStealth(cdp, { remote = false, probe = null } = {}) {
     // detectable fakes, so send nothing.
     return;
   }
-  const info = await chromeVersion();
+  const info = remote ? null : await chromeVersion();
   const browser = info && typeof info.Browser === "string" ? info.Browser : "";
   const { major, full } = chromeVersionParts(browser);
-  await cdp.send("Emulation.setUserAgentOverride", {
-    userAgent: desktopUserAgent(browser),
-    // Row 55: navigator.userAgentData (Client Hints) is a separate
-    // surface from the UA string — without metadata it still reports
-    // the real headless browser's brands. Keep it consistent with
-    // the desktop UA above (same major version, Linux, not mobile).
-    // Row 73: brands and fullVersionList must agree with each
-    // other too (live: Not-A.Brand 99 vs 24.0.0.0).
-    userAgentMetadata: {
-      brands: [
-        { brand: "Chromium", version: major },
-        { brand: "Google Chrome", version: major },
-        { brand: "Not-A.Brand", version: "24" },
-      ],
-      fullVersionList: [
-        { brand: "Chromium", version: full },
-        { brand: "Google Chrome", version: full },
-        { brand: "Not-A.Brand", version: "24.0.0.0" },
-      ],
-      fullVersion: full,
-      platform: "Linux",
-      platformVersion: "6.8.0",
-      architecture: "x86",
-      bitness: "64",
-      model: "",
-      mobile: false,
-    },
-  });
+  // Independent CDP sends: issue them together instead of one
+  // round trip at a time (a remote/Notte tab pays full latency
+  // per await — this chain was a felt part of its late open).
+  await Promise.all([
+    cdp.send("Emulation.setUserAgentOverride", {
+      userAgent: desktopUserAgent(browser),
+      // Row 55: navigator.userAgentData (Client Hints) is a separate
+      // surface from the UA string — without metadata it still reports
+      // the real headless browser's brands. Keep it consistent with
+      // the desktop UA above (same major version, Linux, not mobile).
+      // Row 73: brands and fullVersionList must agree with each
+      // other too (live: Not-A.Brand 99 vs 24.0.0.0).
+      userAgentMetadata: {
+        brands: [
+          { brand: "Chromium", version: major },
+          { brand: "Google Chrome", version: major },
+          { brand: "Not-A.Brand", version: "24" },
+        ],
+        fullVersionList: [
+          { brand: "Chromium", version: full },
+          { brand: "Google Chrome", version: full },
+          { brand: "Not-A.Brand", version: "24.0.0.0" },
+        ],
+        fullVersion: full,
+        platform: "Linux",
+        platformVersion: "6.8.0",
+        architecture: "x86",
+        bitness: "64",
+        model: "",
+        mobile: false,
+      },
+    }),
   // Row 55: the hides below are defined on Navigator.prototype —
   // where the real getters live — not as own properties on navigator.
   // An own-property defineProperty hide is itself detectable (a
@@ -1174,26 +1178,27 @@ async function applyStealth(cdp, { remote = false, probe = null } = {}) {
   // Row 73: each hide is a conditional no-op when the real value
   // is already correct, so a partially-real browser (real
   // webdriver/languages, headless UA) keeps its native getters.
-  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "if (navigator.webdriver !== false) Object.defineProperty(Object.getPrototypeOf(navigator), 'webdriver', { get: () => false, configurable: true });",
-  });
+    cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: "if (navigator.webdriver !== false) Object.defineProperty(Object.getPrototypeOf(navigator), 'webdriver', { get: () => false, configurable: true });",
+    }),
   // window.chrome as a data property (a value), like real Chrome —
   // not an accessor getter — with the top-level members a desktop
   // Chrome has (runtime, app, webstore), not just runtime.
   // Row 72: only when missing. Headed Chrome has the real object;
   // overwriting it with a plain-object fake is a tell of its own.
-  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "if (!(window.chrome && window.chrome.runtime)) Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false }, webstore: {} }, writable: true, configurable: true, enumerable: true });",
-  });
-  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "if (JSON.stringify(Array.from(navigator.languages || [])) !== '[\"en-US\",\"en\"]') Object.defineProperty(Object.getPrototypeOf(navigator), 'languages', { get: () => ['en-US', 'en'], configurable: true });",
-  });
-  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: STEALTH_PLUGINS_SOURCE,
-  });
-  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: STEALTH_WEBGL_SOURCE,
-  });
+    cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: "if (!(window.chrome && window.chrome.runtime)) Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false }, webstore: {} }, writable: true, configurable: true, enumerable: true });",
+    }),
+    cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: "if (JSON.stringify(Array.from(navigator.languages || [])) !== '[\"en-US\",\"en\"]') Object.defineProperty(Object.getPrototypeOf(navigator), 'languages', { get: () => ['en-US', 'en'], configurable: true });",
+    }),
+    cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: STEALTH_PLUGINS_SOURCE,
+    }),
+    cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: STEALTH_WEBGL_SOURCE,
+    }),
+  ]);
 }
 
 async function createSession(url, opts = {}) {
@@ -1593,7 +1598,7 @@ async function calibrateLocalWindow(cdp, targetId, probe) {
 // is a per-target socket (local) or a flattened child of the
 // browser socket (remote) — both speak the same send/on surface.
 async function finishTab(session, targetId, cdp, url) {
-  await cdp.send("Page.enable");
+  const pageEnable = cdp.send("Page.enable");
   // Row 73: NO Runtime.enable. It is a known CDP automation tell
   // (live 2026-12-11: deviceandbrowserinfo isAutomatedWithCDP
   // true in headed mode, everything else passing): enabling the
@@ -1603,6 +1608,7 @@ async function finishTab(session, targetId, cdp, url) {
   // Runtime.evaluate works without the domain enabled — so the
   // domain is simply never enabled, on local or remote tabs.
   const probe = await probeBrowser(cdp);
+  await pageEnable;
   try {
     await applyStealth(cdp, { remote: !!session.remote, probe });
   } catch (err) {
@@ -1650,7 +1656,8 @@ async function finishTab(session, targetId, cdp, url) {
   // tab: stateMessage reports it to the WebApp and every input path
   // maps through tabViewport(), so even a refused override leaves
   // touch exact instead of silently wrong.
-  const measured = await probeBrowser(cdp);
+  const measured = (alreadyViewport || naturalGeometry)
+    ? probe : await probeBrowser(cdp);
   const viewportWidth = measured && Number.isFinite(measured.innerWidth)
     && measured.innerWidth > 0 ? measured.innerWidth : VIEWPORT_WIDTH;
   const viewportHeight = measured && Number.isFinite(measured.innerHeight)
@@ -2159,13 +2166,20 @@ async function chromeAlive(session) {
 // that instead of failing, so the tab stays usable. Works on any page
 // object with {cdp, url}.
 async function navigateAndVerify(page, url) {
-  await page.cdp.send("Page.navigate", { url });
-  await sleep(800);
-  await refreshPageInfo(page);
-  if (page.url && page.url !== "about:blank") return true;
-  await page.cdp.send("Page.navigate", { url });
-  await sleep(800);
-  await refreshPageInfo(page);
+  // Poll for the landing instead of a fixed 800ms sleep: a fast page
+  // (and every remote/Notte tab, where each fixed wait is felt) is
+  // verified as soon as it lands; a slow one still gets the same
+  // 800ms window, then one retry with the same window.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await page.cdp.send("Page.navigate", { url });
+    const deadline = Date.now() + 800;
+    for (;;) {
+      await refreshPageInfo(page);
+      if (page.url && page.url !== "about:blank") return true;
+      if (Date.now() >= deadline) break;
+      await sleep(100);
+    }
+  }
   return Boolean(page.url && page.url !== "about:blank");
 }
 
@@ -4504,21 +4518,23 @@ wss.on("connection", async (ws, req) => {
           log(`viewer verified ${sid} user ${v.user.id}`);
           session.viewers.add(ws);
           log(`viewer connected ${sid}`);
+          // Re-entry must paint fast: state and the first frame go
+          // out at once; the screencast start and the page-info
+          // refresh (remote tabs: real round trips) finish behind
+          // them and broadcast when done.
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(stateMessage(session)));
           try {
             const tab = activeTab(session);
             if (tab) {
+              void sendFirstFrame(tab, [ws]);
               await startScreencast(tab);
               watchScreencast(session, tab);
-              // One screenshot-frame to this viewer only: a static
-              // page emits no screencast frames, so without this the
-              // viewer sees black until something repaints.
-              sendFirstFrame(tab, [ws]);
             }
             await refreshActive(session);
+            broadcastState(session);
           } catch (err) {
             log(`screencast start failed ${sid}: ${err.message || err}`);
           }
-          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(stateMessage(session)));
         } else {
           log(`ws initData failed (${v.reason}) ${sid}`);
           ws.close(4401, "bad initData");
@@ -4527,6 +4543,15 @@ wss.on("connection", async (ws, req) => {
       return; // ignore everything else until the WebApp is verified
     }
     try {
+      if (msg.type === "ping") {
+        // App-level liveness probe (re-entry after minimize): the
+        // WebApp cannot see protocol pings, so it asks and the
+        // relay answers at once; no answer = half-open socket.
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "pong" }));
+        }
+        return;
+      }
       if (msg.type === "control"
           && (msg.control === "muse" || msg.control === "user")) {
         // The bottom button is a toggle: "back to Muse" or "back to
@@ -5056,21 +5081,19 @@ wss.on("connection", async (ws, req) => {
   } else {
     session.viewers.add(ws);
     log(`viewer connected ${sid}`);
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(stateMessage(session)));
     try {
       const tab = activeTab(session);
       if (tab) {
+        void sendFirstFrame(tab, [ws]);
         await startScreencast(tab);
         watchScreencast(session, tab);
-        // One screenshot-frame to this viewer only: a static page
-        // emits no screencast frames, so without this the viewer
-        // sees black until something repaints.
-        sendFirstFrame(tab, [ws]);
       }
       await refreshActive(session);
+      broadcastState(session);
     } catch (err) {
       log(`screencast start failed ${sid}: ${err.message || err}`);
     }
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(stateMessage(session)));
   }
 });
 
