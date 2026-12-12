@@ -17,6 +17,15 @@
 //     (Page.startScreencast) plus mouse/keyboard input back to the page.
 //   - Serves the WebApp page itself (public/), so nginx only has to proxy
 //     one origin over TLS.
+//   - Serves the mini-app dashboard ("panel", capability stage 6) on
+//     the same origin/port under /panel: a static Persian page plus
+//     POST /panel/data. The skill pushes a minimized status snapshot
+//     (POST /panel/snapshot, Bearer RELAY_SECRET) and registers the
+//     paired owner id + a short-lived panel-token hash; the page must
+//     present that token and Telegram initData for the owner (plus
+//     Telegram's HMAC signature when TELEGRAM_INITDATA_SECRET_HEX is
+//     configured). See lib/panel.js for the full auth design. No new
+//     port, no conflict with /app, /health, the API or /ws.
 //
 // Security rules (do not weaken them):
 //   - Chrome's DevTools port listens on 127.0.0.1 only, never publicly:
@@ -137,13 +146,14 @@ import crypto from "node:crypto";
 import WebSocket, { WebSocketServer } from "ws";
 import { createAuthLimiter, isTokenExpired } from "./lib/auth.js";
 import { verifyInitData } from "./lib/initdata.js";
+import { blankPanel, applyPanelPush, authorizePanel } from "./lib/panel.js";
 import { assertSafeNavigationUrl, isBlockedIp, resolveHost, pinnedLookupFor } from "./lib/ssrf.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.7.2";
+const RELAY_VERSION = "3.8.0";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -313,6 +323,12 @@ if (INITDATA_REQUIRED && !/^[0-9a-fA-F]{64}$/.test(INITDATA_SECRET)) {
     + " HMAC-SHA256(key=\"WebAppData\", msg=bot token).");
   process.exit(1);
 }
+
+// Mini-app dashboard state (stage 6): the last snapshot the skill
+// pushed, the registered owner id and the live panel-token hash.
+// Memory only — a relay restart clears it and the next skill push
+// (on /panel, or the watchman's periodic refresh) restores it.
+const panelState = blankPanel();
 
 // The browser must never be sent to the relay's own host (its own
 // services live there). Hostnames that fail the SSRF check below are
@@ -3818,6 +3834,36 @@ function serveStatic(req, res) {
   });
 }
 
+// The dashboard page is two static files with no data and no secrets
+// in them; everything personal arrives via POST /panel/data after
+// authorization. Whitelist only — no path joining from user input.
+const PANEL_FILES = { "/panel": "panel.html", "/panel/": "panel.html",
+                      "/panel/panel.js": "panel.js" };
+
+function isPanelStatic(req) {
+  if (req.method !== "GET") return false;
+  try {
+    return Object.hasOwn(PANEL_FILES, new URL(req.url, "http://localhost").pathname);
+  } catch { return false; }
+}
+
+function servePanelStatic(req, res) {
+  const url = new URL(req.url, "http://localhost");
+  const file = PANEL_FILES[url.pathname];
+  if (!file) { sendJson(res, 404, { error: "not_found" }); return; }
+  const full = path.join(PUBLIC_DIR, file);
+  fs.readFile(full, (err, data) => {
+    if (err) { sendJson(res, 404, { error: "not_found" }); return; }
+    const ext = path.extname(full);
+    res.writeHead(200, {
+      "Content-Type": MIME[ext] || "application/octet-stream",
+      "Content-Length": data.length,
+      "Cache-Control": "no-cache",
+    });
+    res.end(data);
+  });
+}
+
 const KEY_CODES = {
   Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46,
   ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39,
@@ -3851,6 +3897,42 @@ async function handleApi(req, res) {
     return;
   }
 
+  // POST /panel/data — the dashboard page reads the last snapshot.
+  // No Bearer secret here (the page must never hold it): authorization
+  // is the panel token + owner initData (+ Telegram's signature when
+  // configured), see lib/panel.js. Failures count toward the same
+  // lockout as API auth failures. The token/initData travel in the
+  // POST body, never the URL, and are never logged.
+  if (req.method === "POST" && url.pathname === "/panel/data") {
+    let panelBody = null;
+    try {
+      panelBody = await readBody(req);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+      return;
+    }
+    const verdict = authorizePanel(panelState, panelBody, {
+      initDataSecretHex: INITDATA_SECRET,
+      envOwnerId: INITDATA_OWNER_ID,
+    });
+    if (!verdict.ok) {
+      if (verdict.status === 401) {
+        authLimiter.recordFailure(`http:${ip}`);
+        log(`panel auth failed from ${ip}`);
+      }
+      sendJson(res, verdict.status, { error: verdict.error });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      snapshot: panelState.snapshot,
+      snapshot_at: new Date(panelState.snapshotAt).toISOString(),
+      relay_version: RELAY_VERSION,
+      server_time: new Date().toISOString(),
+    });
+    return;
+  }
+
   if (!requireAuth(req)) {
     // Failed auth is logged (method + path + IP only — never the token)
     // and counted: too many failures from one IP locks it out for a
@@ -3869,6 +3951,21 @@ async function handleApi(req, res) {
       sendJson(res, 400, { error: err.message });
       return;
     }
+  }
+
+  // POST /panel/snapshot — the skill pushes the dashboard snapshot
+  // (Bearer-authenticated above; the relay secret never reaches the
+  // panel page). Token fields are present only on a fresh /panel
+  // mint; a periodic refresh omits them and keeps the live token.
+  if (req.method === "POST" && url.pathname === "/panel/snapshot") {
+    const verdict = applyPanelPush(panelState, body);
+    if (!verdict.ok) {
+      sendJson(res, 400, { error: verdict.error });
+      return;
+    }
+    log("panel snapshot pushed");
+    sendJson(res, 200, { ok: true, panel: true, version: RELAY_VERSION });
+    return;
   }
 
   // POST /sessions — create a session (and a Chrome target).
@@ -4159,12 +4256,14 @@ function createHttpServer() {
     return https.createServer(opts, (req, res) => {
       setSecurityHeaders(req, res);
       if (req.url.startsWith("/app")) serveStatic(req, res);
+      else if (isPanelStatic(req)) servePanelStatic(req, res);
       else handleApi(req, res).catch(() => sendJson(res, 500, { error: "internal" }));
     });
   }
   return http.createServer((req, res) => {
     setSecurityHeaders(req, res);
     if (req.url.startsWith("/app")) serveStatic(req, res);
+    else if (isPanelStatic(req)) servePanelStatic(req, res);
     else handleApi(req, res).catch(() => sendJson(res, 500, { error: "internal" }));
   });
 }

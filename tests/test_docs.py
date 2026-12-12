@@ -147,11 +147,12 @@ class TestDocs(unittest.TestCase):
              "data", "browser", "checkupdate"])
         for doc in ("README.md", os.path.join("connectors", "telegram", "SKILL.md")):
             text = read(doc)
-            for cmd in cmds + ["openmebrowser", "closemebrowser"]:
+            for cmd in cmds + ["openmebrowser", "closemebrowser", "panel"]:
                 self.assertIn(f"/{cmd}", text, (doc, cmd))
         # /openmebrowser and /closemebrowser are conditional: they join
         # the menu only when the server browser is configured (relay_url
-        # set). A default install shows 16 commands, 18 with a server.
+        # set). A default install shows 16 commands, 18 with Notte, and
+        # 19 with a server relay (which also adds /panel, stage 6).
         # The section heading must say the same (it once said 15, which
         # matches neither count).
         self.assertIn("## Bot menu commands (16)",
@@ -163,6 +164,11 @@ class TestDocs(unittest.TestCase):
             [c["command"]
              for c in tg._effective_bot_commands(
                  {"config": {"relay_url": "https://browser.example.com"}})],
+            cmds + ["openmebrowser", "closemebrowser", "panel"])
+        self.assertEqual(
+            [c["command"]
+             for c in tg._effective_bot_commands(
+                 {"config": {"notte_configured": True}})],
             cmds + ["openmebrowser", "closemebrowser"])
 
     def test_phase_c_docs_cover_schedules_groups_md_callbacks_and_used(self):

@@ -30,6 +30,18 @@ Design goals
   rolls back automatically, so a failed update never disconnects the user.
   The owner can also tap /checkupdate in the private chat to wake the
   agent for an immediate check and report.
+- Mini-app dashboard (stage 6, item 17): only when a server relay is
+  configured, /panel in the owner's private chat natively (zero tokens)
+  mints a 2-hour panel token, pushes a minimized status snapshot plus
+  the token hash and the paired owner id to the relay over the
+  authenticated relay channel, and sends a WebApp button to
+  <relay>/panel. The relay authorizes the page with that token plus
+  Telegram initData bound to the owner (plus Telegram's HMAC
+  signature when the relay operator configured it); the bot token is
+  never visible to this CLI and never goes on the server. The
+  watchman refreshes the snapshot every few minutes (zero model
+  tokens); there is no live ticking. Server-less installs never see
+  /panel in the menu.
 - Revoke backup: before a chat is unpaired (or the bot is removed from a
   group) its restorable data — alarms, group settings, safe config — is
   written to a local backup first (never secrets). After the same owner
@@ -82,7 +94,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.7.2"
+VERSION = "3.8.0"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -765,7 +777,8 @@ def _blank_state():
             "update": _blank_update(),
             "server_browser": _blank_server_browser(),
             "notte_browser": _blank_notte_browser(),
-            "active_browser": _blank_active_browser()}
+            "active_browser": _blank_active_browser(),
+            "panel": _blank_panel()}
 
 
 def _blank_update():
@@ -877,6 +890,35 @@ def _clear_server_browser_session(operation_id=None, payload=None):
                              {"server_browser": _public_server_browser(
                                  _blank_server_browser())})
         save_state(st)
+
+
+def _blank_panel():
+    """Mini-app dashboard bookkeeping (stage 6). Only push timestamps
+    and the relay name — the panel token itself is never stored here
+    (the relay holds its hash; a fresh /panel mints a new one)."""
+    return {"last_push_at": None, "last_attempt_at": None,
+            "relay_name": None}
+
+
+def _normalize_panel(raw, issues):
+    out_panel = _blank_panel()
+    if raw is None:
+        return out_panel
+    if not isinstance(raw, dict):
+        issues.append("panel")
+        return out_panel
+    for key in ("last_push_at", "last_attempt_at"):
+        val = raw.get(key)
+        if val is None or _is_num(val):
+            out_panel[key] = float(val) if val is not None else None
+        else:
+            issues.append(f"panel.{key}")
+    name = raw.get("relay_name")
+    if name is None or (isinstance(name, str) and name.strip()):
+        out_panel["relay_name"] = name.strip() if isinstance(name, str) else None
+    else:
+        issues.append("panel.relay_name")
+    return out_panel
 
 
 def _blank_usage():
@@ -2064,6 +2106,7 @@ def _normalize_state(raw, issues=None):
     st["pair_pending"] = _normalize_pair_pending(
         st.get("pair_pending"), issues)
     st["update"] = _normalize_update(st.get("update"), issues)
+    st["panel"] = _normalize_panel(st.get("panel"), issues)
     # Bootstrap is only for a never-paired installation. Once any trust
     # state has existed, revoking the last owner must not silently reopen
     # sensitive operations to an agent-only approval path.
@@ -7232,6 +7275,14 @@ OPENMEBROWSER_COMMAND = {"command": "openmebrowser",
                      "description": "Open the live browser WebApp (private, no wake)"}
 CLOSEMEBROWSER_COMMAND = {"command": "closemebrowser",
                       "description": "Close the live browser (private, no wake)"}
+# /panel (mini-app dashboard, stage 6) is stricter than the browser
+# commands: it needs the owner's own relay (the dashboard lives on
+# <relay>/panel), so Notte alone does not earn it. A server-less
+# install never sees it in the menu and is never offered it.
+PANEL_COMMAND = {"command": "panel",
+                 "description": "Open the status dashboard (private, no wake)"}
+PANEL_COMMAND_FA = {"command": "panel",
+                    "description": "پنل وضعیت میوز"}
 # WebApp tokens live 2 hours on the relay. Refresh one older than
 # this before handing the owner a button, so every button carries at
 # least an hour of token life (row 34: at the old 110-minute line a
@@ -7244,16 +7295,20 @@ TOKEN_FRESH_SECONDS = TOKEN_TTL_SECONDS - TOKEN_MIN_REMAINING_SECONDS
 def _effective_bot_commands(st=None):
     """The bot menu: the base 16 commands plus /openmebrowser and
     /closemebrowser when a browser with a WebApp is configured — at
-    least one relay, or Notte. The menu stays global (this bot has one
-    owner): a per-chat scope would need a second sync path and could
-    leave a stale chat-scoped menu behind if the relay is later
-    disconnected, so the conditional global menu is the safer shape."""
+    least one relay, or Notte — plus /panel only when a relay is
+    configured (19 then; Notte alone stays 18). The menu stays global
+    (this bot has one owner): a per-chat scope would need a second
+    sync path and could leave a stale chat-scoped menu behind if the
+    relay is later disconnected, so the conditional global menu is
+    the safer shape."""
     cmds = list(BOT_COMMANDS)
     if st is None:
         st = load_state()
     if _relays(st) or cfg(st, "notte_configured"):
         cmds.append(dict(OPENMEBROWSER_COMMAND))
         cmds.append(dict(CLOSEMEBROWSER_COMMAND))
+    if _relays(st):
+        cmds.append(dict(PANEL_COMMAND))
     return cmds
 
 
@@ -7264,6 +7319,8 @@ def _effective_bot_commands_fa(st=None):
     if _relays(st) or cfg(st, "notte_configured"):
         cmds.append(dict(OPENMEBROWSER_COMMAND_FA))
         cmds.append(dict(CLOSEMEBROWSER_COMMAND_FA))
+    if _relays(st):
+        cmds.append(dict(PANEL_COMMAND_FA))
     return cmds
 
 
@@ -7313,10 +7370,10 @@ NOTE_MAX_QUOTE_CHARS = 200
 USAGE_WEEKLY_THRESHOLDS = (20, 40, 60, 80, 95, 100)
 USAGE_TOKEN_THRESHOLDS = (95, 100)
 _OWNER_CMD_RE = re.compile(
-    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms|data|browser|checkupdate|openmebrowser|closemebrowser)(?:@(\w+))?(?:\s+(confirm))?$")
+    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms|data|browser|checkupdate|openmebrowser|closemebrowser|panel)(?:@(\w+))?(?:\s+(confirm))?$")
 _MUSE_RE = re.compile(r"(?i)(?:^|(?<!\w))/muse(?:@(\w+))?(?!\w)")
-_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms", "data", "browser", "checkupdate", "openmebrowser", "closemebrowser")
-_NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear", "openmebrowser", "closemebrowser")
+_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms", "data", "browser", "checkupdate", "openmebrowser", "closemebrowser", "panel")
+_NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear", "openmebrowser", "closemebrowser", "panel")
 HELP_TEXT = (
     "Owner commands:\n"
     "/start - welcome and quick help\n"
@@ -7336,7 +7393,8 @@ HELP_TEXT = (
     "/browser - open the browser with screenshots (private chat only, wakes Muse)\n"
     "/checkupdate - check for a new skill version now (private chat only, wakes Muse)\n"
     "/openmebrowser - open the live browser WebApp directly (private chat only, no Muse wake; only when a server browser or Notte is connected)\n"
-    "/closemebrowser - close the live browser directly (private chat only, no Muse wake; only when a server browser or Notte is connected)"
+    "/closemebrowser - close the live browser directly (private chat only, no Muse wake; only when a server browser or Notte is connected)\n"
+    "/panel - open the status dashboard mini-app (private chat only, no Muse wake; only when a server browser relay is connected)"
 )
 UNSUPPORTED_TEXT = ("That kind of message is not supported. "
                     "Send text, a photo, a file, a location or a contact.")
@@ -9189,6 +9247,267 @@ def _native_closemebrowser(m):
         return
     _say(cid, "مرورگر سرور بسته شد ✅")
 
+# ---------------------------------------------------------------------------
+# Mini-app dashboard (capability stage 6, item 17)
+# ---------------------------------------------------------------------------
+# The dashboard lives on the owner's own relay at <relay>/panel (same
+# subdomain/port as the browser WebApp, separate path). It exists
+# ONLY for relay users: no relay, no /panel in the menu, nothing
+# offered. Auth design (see server-relay/lib/panel.js): this CLI
+# never sees the bot token, so it cannot derive Telegram's initData
+# HMAC key; instead /panel mints a random 2-hour panel token and
+# registers its SHA-256 hash + the paired owner id with the relay
+# over the authenticated relay channel. The page must present the
+# token AND initData for that owner (plus Telegram's signature when
+# the relay operator configured TELEGRAM_INITDATA_SECRET_HEX).
+PANEL_TOKEN_TTL_SECONDS = 2 * 60 * 60
+PANEL_PUSH_INTERVAL_SECONDS = 300
+PANEL_ALARMS_SHOWN = 10
+
+
+def _panel_tz(st):
+    tz_name = cfg(st, "timezone")
+    if tz_name and ZoneInfo is not None:
+        try:
+            return ZoneInfo(tz_name), tz_name
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            pass
+    return timezone.utc, tz_name
+
+
+def _panel_snapshot(st, now=None):
+    """The minimized at-a-glance status pushed to the relay.
+
+    Data minimization is enforced here, before anything leaves this
+    machine: no chat contents, no memory text, no tokens or secrets,
+    no relay URL/secret, no browser page URL/title, no chat ids.
+    Alarm labels are the owner's own reminder texts, truncated."""
+    now = time.time() if now is None else now
+    tz, tz_name = _panel_tz(st)
+    local = datetime.fromtimestamp(now, tz=tz)
+    jy, jm, jd = jalali_of_date(local)
+    status = gather_status()
+    watch = status["watchman"]
+    chats = st.get("allowed_chats") or []
+    usage = st.get("usage") or _blank_usage()
+    upd = st.get("update") or _blank_update()
+    latest = upd.get("latest_version")
+    scheds = sorted(st.get("schedules") or [],
+                    key=lambda sc: sc.get("next_run") or 0)
+    alarms = []
+    for sc in scheds[:PANEL_ALARMS_SHOWN]:
+        try:
+            disp = _schedule_display(sc, tz)
+        except Exception:
+            disp = {"display_fa": "", "repeat_fa": ""}
+        text, _trunc = clean(sc.get("text") or "", 120)
+        alarms.append({
+            "text": text,
+            "display_fa": disp.get("display_fa") or "",
+            "repeat_fa": disp.get("repeat_fa") or "",
+            "telegram_delivery": sc.get("telegram_delivery") is True,
+        })
+    sb = st.get("server_browser") or _blank_server_browser()
+    nb = st.get("notte_browser") or _blank_notte_browser()
+    active = st.get("active_browser") or _blank_active_browser()
+    return {
+        "generated_at": iso(now),
+        "today_fa": (f"{JALALI_WEEKDAYS_FA[local.weekday()]} "
+                     f"{format_jalali(jy, jm, jd)}"),
+        "timezone": tz_name,
+        "skill_version": VERSION,
+        "bot_username": st.get("bot_username"),
+        "watchman": {
+            "running": bool(watch.get("running")),
+            "heartbeat_age_s": watch.get("heartbeat_age_s"),
+            "consecutive_errors": watch.get("consecutive_errors") or 0,
+            "pending_unacked": status.get("pending_unacked") or 0,
+        },
+        "paired": {
+            "total": len(chats),
+            "private": len([c for c in chats if c > 0]),
+            "groups": len([c for c in chats if c < 0]),
+        },
+        "session": {
+            "handled": (status.get("session") or {}).get("handled") or 0,
+            "rotate_after": (status.get("session") or {}).get("rotate_after"),
+        },
+        "usage": {
+            "weekly_pct": usage.get("weekly_pct"),
+            "weekly_reset": usage.get("weekly_reset"),
+            "token_pct": usage.get("token_pct"),
+            "tokens_left": usage.get("tokens_left"),
+        },
+        "alarms": alarms,
+        "alarms_total": len(scheds),
+        "browser": {
+            "active_kind": active.get("kind"),
+            "server_open": bool(sb.get("session_id")),
+            "server_relay": sb.get("relay_name"),
+            "control": sb.get("control"),
+            "notte_open": bool(nb.get("session_id")),
+            "notte_country": nb.get("country"),
+        },
+        "update": {
+            "latest_version": latest,
+            "available": bool(latest and version_newer(latest, VERSION)),
+            "pending": bool(upd.get("pending")),
+            "last_check": iso(upd["last_check"]) if upd.get("last_check") else None,
+        },
+    }
+
+
+def _panel_push(st, relay_name=None, mint_token=False, timeout=10.0):
+    """Push one snapshot to a relay (default: the first). With
+    mint_token, also register a fresh panel token and return its
+    one-time panel URL — the token itself is returned ONLY to the
+    native /panel handler, which puts it in the owner's WebApp
+    button; it is never printed by a CLI command or logged."""
+    relay_cfg = _resolve_relay(st, relay_name)
+    owner_chat, _owners = _owner_private_chat(st)
+    if owner_chat is None:
+        raise CliError("no paired owner private chat", 4,
+                       hint="Pair the owner's private chat first.")
+    body = {"owner_id": owner_chat, "snapshot": _panel_snapshot(st)}
+    token = None
+    if mint_token:
+        token = secrets.token_urlsafe(32)
+        body["panel_token_hash"] = hashlib.sha256(
+            token.encode("utf-8")).hexdigest()
+        body["panel_token_expires_at"] = int(
+            (time.time() + PANEL_TOKEN_TTL_SECONDS) * 1000)
+    _status, resp = _relay_request(
+        st, "POST", "/panel/snapshot", data=body,
+        relay=relay_cfg["name"], timeout=timeout)
+    if not (isinstance(resp, dict) and resp.get("panel") is True):
+        # An older relay answers 404 (raised above) or something
+        # unexpected; never hand out a button that cannot work.
+        raise CliError("relay did not confirm the panel push", 5,
+                       hint="Update the relay on your server, then "
+                            "try /panel again.")
+    now = time.time()
+    with state_lock():
+        st2 = load_state()
+        panel = dict(st2.get("panel") or _blank_panel())
+        panel["last_push_at"] = now
+        panel["last_attempt_at"] = now
+        panel["relay_name"] = relay_cfg["name"]
+        st2["panel"] = panel
+        save_state(st2)
+    result = {"relay_name": relay_cfg["name"],
+              "relay_url": _strip_url_userinfo(relay_cfg["relay_url"]),
+              "relay_version": resp.get("version")}
+    if token:
+        result["panel_url"] = (
+            f"{relay_cfg['relay_url'].rstrip('/')}/panel/?t={token}")
+    return result
+
+
+def _native_panel(m):
+    """Native /panel: mint a panel token, push a fresh snapshot and
+    send the dashboard WebApp button — no Muse wake, zero tokens.
+    Owner private chat only (the private-only gate already dropped
+    group taps; cmd_name is only matched for the owner)."""
+    cid = m["chat_id"]
+    st = load_state()
+    if not _relays(st):
+        # Typed by hand on a server-less install (it is never in the
+        # menu there): one factual line, no offer, no wake.
+        _say(cid, "پنل فقط وقتی مرورگر سرور وصل باشه کار می‌کنه؛ "
+                  "الان سروری وصل نیست.")
+        log_event("panel_no_relay")
+        return
+    try:
+        pushed = _panel_push(st, mint_token=True)
+    except CliError as exc:
+        log_event("panel_push_failed", error_code=exc.extra.get("error_code"))
+        if "HTTP 404" in str(exc):
+            _say(cid, "📊 پنل هنوز روی سرورت فعال نشده — رلهٔ سرور "
+                      "باید به نسخهٔ جدید آپدیت بشه. دستور آپدیت "
+                      "سرور رو اجرا کن، بعد دوباره /panel رو بزن.")
+        else:
+            _say(cid, "نتونستم پنل رو آماده کنم — سرور در دسترس نیست "
+                      "یا جواب نداد. کمی بعد دوباره /panel رو بزن.")
+        return
+    panel_url = pushed["panel_url"]
+    try:
+        markup = _buttons([f"📊 پنل وضعیت|web_app:{panel_url}"])
+    except CliError:
+        _say(cid, "📊 پنل وضعیت آماده‌ست — برای ورود این لینک رو بزن:\n"
+             + panel_url)
+        log_event("panel_sent", relay=pushed["relay_name"])
+        return
+    _say(cid, "📊 پنل وضعیت میوز\n\n"
+              "• وضعیت اتصال، مصرف، آلارم‌ها و مرورگر رو یکجا نشون می‌ده\n"
+              "• لینکش ۲ ساعت اعتبار داره؛ بعدش دوباره /panel رو بزن\n\n"
+              "برای ورود بزن روش 👇", reply_markup=markup)
+    log_event("panel_sent", relay=pushed["relay_name"])
+
+
+def _maybe_panel_push(now=None):
+    """Watchman-side snapshot refresh: zero model tokens, never wakes
+    the agent, never raises into the watch loop. Only when a relay
+    is configured and an owner private chat exists; at most one
+    attempt per PANEL_PUSH_INTERVAL_SECONDS, success or failure, so
+    a down/old relay is never hammered."""
+    try:
+        now = time.time() if now is None else now
+        st = load_state()
+        if not _relays(st):
+            return False
+        owner_chat, _owners = _owner_private_chat(st)
+        if owner_chat is None:
+            return False
+        panel = st.get("panel") or _blank_panel()
+        last_attempt = panel.get("last_attempt_at")
+        if last_attempt is not None \
+                and now - float(last_attempt) < PANEL_PUSH_INTERVAL_SECONDS:
+            return False
+        with state_lock():
+            st2 = load_state()
+            panel2 = dict(st2.get("panel") or _blank_panel())
+            panel2["last_attempt_at"] = now
+            st2["panel"] = panel2
+            save_state(st2)
+        _panel_push(load_state(), timeout=5.0)
+        return True
+    except Exception as exc:  # the watchman must never die for the panel
+        log_event("panel_push_failed", error=type(exc).__name__)
+        return False
+
+
+def cmd_panel(a):
+    """`panel status|push` for the agent: status never prints a token
+    (none is stored); push refreshes the snapshot without minting —
+    minting happens only in the native /panel handler, so a panel
+    token never lands in agent output or chat history."""
+    st = load_state()
+    relays = _relays(st)
+    if a.action == "status":
+        panel = st.get("panel") or _blank_panel()
+        owner_chat, _owners = _owner_private_chat(st)
+        out({"ok": True,
+             "configured": bool(relays),
+             "relays": _public_relays(st),
+             "owner_paired": owner_chat is not None,
+             "last_push_at": iso(panel["last_push_at"])
+             if panel.get("last_push_at") else None,
+             "relay_name": panel.get("relay_name")})
+        return
+    if a.action == "push":
+        if not relays:
+            raise CliError(
+                "no relay configured; the panel needs a server relay", 2,
+                hint="The dashboard is only for server-browser users. "
+                     "Do not offer it to server-less installs.")
+        pushed = _panel_push(st, relay_name=a.relay)
+        out({"ok": True, "pushed": True,
+             "relay_name": pushed["relay_name"],
+             "relay_version": pushed["relay_version"]})
+        return
+    raise CliError("panel: panel status|push", 2)
+
+
 
 def _effects(fresh, natives, dropped, paired, ack_mode):
     """Side effects that need no model. Returns True when /stop was received."""
@@ -9505,6 +9824,8 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             _native_openmebrowser(m)
         elif kind == "closemebrowser":
             _native_closemebrowser(m)
+        elif kind == "panel":
+            _native_panel(m)
         else:
             pending = _waiting_count(load_state())
             text = "Watchman stopped. Ask Muse to turn Telegram mode on again."
@@ -10086,6 +10407,7 @@ def cmd_watch(a):
                     return
                 _run_due_polls()
                 _maybe_daily_update_check()
+                _maybe_panel_push()
                 if _deliver_poll_wakes():
                     _touch(spath("watchman.heartbeat"))
                     return
@@ -14202,6 +14524,11 @@ def build_parser():
                     help="relay name (for active-browser set)")
     sp.add_argument("--notte-mode", choices=["live", "shot"], default=None,
                     help="live or shot (for active-browser set --kind notte)")
+    sp = add("panel", cmd_panel,
+             "mini-app dashboard snapshot (server relay only)")
+    sp.add_argument("action", choices=["status", "push"])
+    sp.add_argument("--relay", default=None,
+                    help="relay name (for panel push)")
     sp = add("config", cmd_config, "show or change settings")
     approval(sp); operation(sp)
     sp.add_argument("action", choices=["show", "set"])

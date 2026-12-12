@@ -17,6 +17,15 @@ outside world:
 - **Serves the WebApp page itself** (`public/` at `/app/`) and terminates
   TLS itself in direct-TLS mode — no nginx needed; a reverse proxy in
   front is optional.
+- **Mini-app dashboard** (`public/panel.html` + `panel.js` at `/panel`,
+  same origin/port, separate path): the skill pushes a minimized
+  status snapshot (`POST /panel/snapshot`, Bearer secret) and
+  registers the paired owner id + a 2-hour panel-token hash; the page
+  reads it back (`POST /panel/data`) only with that token plus
+  Telegram `initData` for the owner (plus Telegram's HMAC signature
+  when `TELEGRAM_INITDATA_SECRET_HEX` is configured). See
+  `lib/panel.js` for the auth design. Snapshot + refresh button,
+  zero model tokens, no live ticking.
 
 ## Run
 
@@ -70,7 +79,7 @@ Full install steps for Ubuntu 24 over Termius SSH are in
 `../docs/server-browser-setup.md`.
 
 `GET /health` is unauthenticated liveness only and returns
-`{"ok":true,"version":"3.7.2","chrome":...}` — no secret, no session
+`{"ok":true,"version":"3.8.0","chrome":...}` — no secret, no session
 count. The skill's `doctor` reads it (without sending the relay secret)
 to show which relay build is actually running; an older relay without
 `version`, or an unreachable relay, is reported honestly. Bump
@@ -139,6 +148,13 @@ sessions, but Chrome is left running and the relay re-attaches to it.
   `TELEGRAM_OWNER_ID`): the WebApp must also prove with Telegram's
   signature that the owner's account opened it. The relay holds only
   the HMAC-SHA256("WebAppData", bot token) value — never the token itself.
+- Dashboard (`/panel`): the static page holds no data or secrets.
+  `POST /panel/snapshot` needs the Bearer secret; `POST /panel/data`
+  needs the short-lived panel token (only its SHA-256 hash is kept,
+  in memory) plus `initData` bound to the registered owner id, and
+  Telegram's signature too when the initData secret is configured
+  (1-hour replay window). Failed panel auth counts toward the IP
+  lockout; tokens/initData travel in POST bodies and are never logged.
 - SSRF guard: the browser is never sent to loopback, private
   (RFC1918), CGNAT, link-local (incl. `169.254.169.254`), multicast,
   reserved or the relay's own host; hostnames are resolved and every

@@ -272,7 +272,7 @@ class TestVersionCompare(Stage5):
                              (cand, cur))
 
 
-def fake_release(version="3.8.0", notes="تغییرات تازه\n- چیز خوب"):
+def fake_release(version="3.9.0", notes="تغییرات تازه\n- چیز خوب"):
     return {"version": version, "tag": f"v{version}", "notes": notes,
             "zipball_url": "https://api.github.com/repos/x/y/zipball/v"
                            + version,
@@ -286,7 +286,7 @@ class UpdateBase(Stage5):
         self.fake.sent.clear()
         self.fake.calls.clear()
 
-    def check(self, version="3.8.0", notes="تغییرات تازه", **kw):
+    def check(self, version="3.9.0", notes="تغییرات تازه", **kw):
         with mock.patch.object(tg, "_fetch_latest_release",
                                return_value=fake_release(version, notes)):
             return tg._update_check(notify=True, force=True, **kw)
@@ -330,7 +330,7 @@ class TestUpdateNotify(UpdateBase):
         self.assertTrue(sent.get("rich"))
         self.assertTrue(sent["rich_message"]["is_rtl"])
         self.assertIn("# 🆕 نسخه جدید اسکیل تلگرام اومد", sent["text"])
-        self.assertIn("نسخه جدید: `3.8.0`", sent["text"])
+        self.assertIn("نسخه جدید: `3.9.0`", sent["text"])
         self.assertIn("## 📋 تغییرات", sent["text"])
         self.assertIn("- ویژگی تازه آمد", sent["text"])
         self.assertLess(len(sent["text"]), 1200)  # notes truncated
@@ -341,13 +341,13 @@ class TestUpdateNotify(UpdateBase):
             self.assertLessEqual(len(data.encode()), 64)
 
     def test_no_notify_when_up_to_date_or_dev_ahead(self):
-        for version in ("3.6.1", "3.7.2"):
+        for version in ("3.6.1", "3.8.0"):
             self.fake.sent.clear()
             report = self.check(version=version)
             self.assertFalse(report["update_available"], version)
             self.assertFalse(report["notified"], version)
             self.assertEqual(self.fake.sent, [], version)
-        report = self.check(version="3.7.3")
+        report = self.check(version="3.9.1")
         self.assertTrue(report["update_available"])  # newer release
 
     def test_daily_gate_skips_second_check(self):
@@ -365,7 +365,7 @@ class TestUpdateNotify(UpdateBase):
         self.assertEqual(self.fake.sent, [])
 
     def test_notes_bullets_deduped_capped_no_wall(self):
-        notes = ("# v3.8.0\n\n- پیام‌ها مرتب شدند\n"
+        notes = ("# v3.9.0\n\n- پیام‌ها مرتب شدند\n"
                  "- پیام‌ها مرتب شدند\n"
                  "## تغییرات\n"
                  "- نسخه‌ها درست نمایش داده می‌شوند\n"
@@ -384,10 +384,10 @@ class TestUpdateNotify(UpdateBase):
 
     def test_classic_notify_bidi_safe_versions(self):
         text = tg._update_notify_text(
-            "3.8.0", "- چیز خوب",
+            "3.9.0", "- چیز خوب",
             [{"name": "سرور خودت", "version": "3.7.0-dev",
               "update_available": True}])
-        self.assertIn(tg._ltr("3.8.0"), text)
+        self.assertIn(tg._ltr("3.9.0"), text)
         self.assertIn(tg._ltr(tg.VERSION), text)
         self.assertIn(tg._ltr("3.7.0-dev"), text)
         self.assertIn("📋 تغییرات:", text)
@@ -408,14 +408,14 @@ class TestUpdateNotify(UpdateBase):
                                         "بعدا یادآوری کن ⏰"})
 
     def test_newer_release_supersedes_pending_old_buttons_dead(self):
-        self.check(version="3.8.0")
+        self.check(version="3.9.0")
         _sent, old_buttons = self.notify_buttons()
         old_id = tg.load_state()["update"]["pending"]["id"]
-        report = self.check(version="3.9.0")
+        report = self.check(version="3.10.0")
         self.assertTrue(report["notified"])
-        self.assertEqual(report["superseded_version"], "3.8.0")
+        self.assertEqual(report["superseded_version"], "3.9.0")
         pend = tg.load_state()["update"]["pending"]
-        self.assertEqual(pend["version"], "3.9.0")
+        self.assertEqual(pend["version"], "3.10.0")
         self.assertNotEqual(pend["id"], old_id)
         # Old message edited to a superseded note without buttons.
         edits = [b for m, b, _ in self.fake.calls
@@ -428,21 +428,21 @@ class TestUpdateNotify(UpdateBase):
         self.tap_button(old_buttons["بله نصب کن ✅"])
         pend = tg.load_state()["update"]["pending"]
         self.assertEqual((pend["version"], pend["stage"]),
-                         ("3.9.0", "notified"))
+                         ("3.10.0", "notified"))
 
     def test_approved_install_never_superseded(self):
-        self.check(version="3.8.0")
+        self.check(version="3.9.0")
         _sent, buttons = self.notify_buttons()
         self.tap_button(buttons["بله نصب کن ✅"])
         _sent, buttons2 = self.notify_buttons()
         self.tap_button(buttons2["بله نصب کن ✅"])
         self.assertEqual(
             tg.load_state()["update"]["pending"]["stage"], "approved")
-        report = self.check(version="3.9.0")
+        report = self.check(version="3.10.0")
         self.assertFalse(report["notified"])
         pend = tg.load_state()["update"]["pending"]
         self.assertEqual((pend["version"], pend["stage"]),
-                         ("3.8.0", "approved"))
+                         ("3.9.0", "approved"))
 
     def test_declined_version_suppressed(self):
         self.check()
@@ -454,7 +454,7 @@ class TestUpdateNotify(UpdateBase):
         report = self.check()
         self.assertFalse(report["notified"])
         # A newer version still notifies.
-        report = self.check(version="3.9.0")
+        report = self.check(version="3.10.0")
         self.assertTrue(report["notified"])
 
     def test_snooze_renotifies_after_interval(self):
@@ -498,7 +498,7 @@ class TestUpdateNotify(UpdateBase):
         self.tap_button(buttons2["خیر نصب نکن ❌"])
         st = tg.load_state()
         self.assertIsNone(st["update"]["pending"])
-        self.assertEqual(st["update"]["suppressed_version"], "3.8.0")
+        self.assertEqual(st["update"]["suppressed_version"], "3.9.0")
 
     def test_non_owner_tap_ignored(self):
         self.check()
@@ -546,7 +546,7 @@ class TestUpdateNotify(UpdateBase):
         self.assertIn("مرورگر سرور", sent["text"])
 
 
-def make_archive(version="3.8.0", extra_files=None, skill_md=None,
+def make_archive(version="3.9.0", extra_files=None, skill_md=None,
                  telegram_py=None):
     buf = io.BytesIO()
     root = f"muse-telegram-skill-{version}/connectors/telegram"
@@ -598,7 +598,7 @@ class InstallBase(UpdateBase):
         self.github_get = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def approve(self, version="3.8.0"):
+    def approve(self, version="3.9.0"):
         self.check(version=version)
         _sent, buttons = self.notify_buttons()
         self.tap_button(buttons["بله نصب کن ✅"])
@@ -627,9 +627,9 @@ class TestUpdateInstall(InstallBase):
             "--operation-id", f"update:{pend['id']}")
         self.assertEqual(code, 0, (res, err))
         self.assertTrue(res["installed"])
-        self.assertIn('VERSION = "3.8.0"', self.skill_file("bin/telegram.py"))
+        self.assertIn('VERSION = "3.9.0"', self.skill_file("bin/telegram.py"))
         self.assertTrue(any("با موفقیت نصب شد" in t
-                            and tg._ltr("3.8.0") in t
+                            and tg._ltr("3.9.0") in t
                             for t in self.sent_texts(OWNER)))
         # State preserved: owner still paired, pending cleared.
         st = tg.load_state()
@@ -691,7 +691,7 @@ class TestUpdateInstall(InstallBase):
     def test_rollback_on_syntax_error(self):
         pend = self.approve()
         self.github_get.return_value = make_archive(
-            telegram_py='VERSION = "3.8.0"\ndef broken(:\n')
+            telegram_py='VERSION = "3.9.0"\ndef broken(:\n')
         self.assert_rolled_back(pend)
 
     def test_rollback_on_verify_failure_restores_state(self):
