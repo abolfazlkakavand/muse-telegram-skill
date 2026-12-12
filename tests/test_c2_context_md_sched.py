@@ -87,14 +87,14 @@ class TestMarkdownToHtml(W):                               # Feature 4
         self.assertTrue(all(tg.ulen(p["text"]) <= tg.TEXT_LIMIT for p in sent_parts))
         self.assertTrue(any("<pre><code" in p["text"] for p in sent_parts))
 
-        # Parse error fallback sends original raw Markdown without parse_mode
+        # Parse error fallback sends clean plain text, never raw markers
         self.fake.fail["sendMessage"] = [(400, {
             "ok": False, "error_code": 400, "description": "can't parse entities"})]
         code2, res2, _ = self.run_cli(
             "send", "--chat-id", "111", "--text", "**hi**", "--format", "md", "--confirm")
         self.assertEqual((code2, res2["parse_fallback"]), (0, True))
         self.assertNotIn("parse_mode", self.fake.sent[-1])
-        self.assertEqual(self.fake.sent[-1]["text"], "**hi**")
+        self.assertEqual(self.fake.sent[-1]["text"], "hi")
 
 
 class TestSchedules(W):                                    # Feature 2

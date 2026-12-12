@@ -6,7 +6,7 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 
 - Replies in a few seconds, with a typing indicator that stays active while Muse is working on your message (up to 2 minutes).
 - Near-zero cost while idle. A background watchman waits on Telegram for free; Muse only wakes when messages arrive (batched within a few seconds, delivered at least once).
-- Text (including standard Markdown converted to Telegram HTML via `--format md`), photos, documents, video, audio, voice (ogg/opus), animations/GIF, stickers, locations and 2–10-item albums both ways, reply/forward/album context, URL and interactive callback buttons, edit, delete, reactions.
+- Text with message effects via `--format md` (bold, italic, underline, strikethrough, spoiler, quote/expandable quote, links, and tap-to-copy inline code / code blocks for commands and ids; strong Markdown is auto-rendered even without the flag, and a formatting rejection falls back to clean plain text, never raw markers), photos, documents, video, audio, voice (ogg/opus), animations/GIF, stickers, locations and 2–10-item albums both ways, reply/forward/album context, URL and interactive callback buttons, edit, delete, reactions.
 - Tidy formatting everywhere: any message that needs structure is sent organized (title, sections, bullets) or as a Rich Message for reports/lists/comparisons/update info (`sendRichMessage`, right-to-left for Persian, automatic fallback to the tidy classic format) — never a wall of text; short plain answers stay plain. visual work reports (key browser screenshots as one album, owner private chat only), and contextual option buttons when there is a real choice — not on every message.
 - Live status for longer work in your private chat: one message shows what Muse is doing in English (`⏳ Muse is searching the web…`), edited as steps change, with an elapsed timer and a «لغو کردن ✕» cancel button only you can use. The text is written by Muse itself (the Muse app's header log is not accessible, so nothing is faked and there is no fake percentage); edits are throttled, the timer refreshes at most every 10 seconds, the status is deleted after the answer, and «لغو شد» is shown only after the work has really stopped.
 - Smart polls: Muse can send a poll (anonymous by default — totals only; non-anonymous, multiple-answer and quiz polls supported) and the watchman collects votes locally at zero token cost, waking Muse once when the poll closes or at a deadline you set, with the final results for analysis. Vote changes and retractions are handled.
@@ -201,7 +201,7 @@ sudo ufw allow 2053/tcp
 sudo ufw allow 80/tcp   # only for certbot renewals
 ```
 
-If your server is on a cloud panel (for example AWS Lightsail), open the same port in its firewall too. Check the relay answers: `curl -sk https://127.0.0.1:2053/health` should show `{"ok":true,"version":"3.7.1","chrome":true,...}` (the relay version; `doctor` shows the skill version and each configured relay version, and honestly reports an unreachable or too-old relay).
+If your server is on a cloud panel (for example AWS Lightsail), open the same port in its firewall too. Check the relay answers: `curl -sk https://127.0.0.1:2053/health` should show `{"ok":true,"version":"3.7.2","chrome":true,...}` (the relay version; `doctor` shows the skill version and each configured relay version, and honestly reports an unreachable or too-old relay).
 
 ### 9. Connect the skill
 
@@ -209,7 +209,7 @@ In the Muse chat (private, never in a group):
 
 1. `config set relay_url https://browser.example.com:2053`
 2. `server-browser set-secret` — paste the secret from step 6 on stdin (the command never prints it back).
-3. `server-browser call --method GET --path /health` — check: `{"ok":true,"version":"3.7.1","chrome":true,...}`
+3. `server-browser call --method GET --path /health` — check: `{"ok":true,"version":"3.7.2","chrome":true,...}`
 
 Then say «مرورگر زنده رو باز کن» to the bot and test it live: Muse drives it, you take over by tapping in the WebApp, you close the WebApp and tap the button again to reconnect to the same browser, and you type a password in the WebApp — it goes straight to the browser, never through chat. Afterwards `/openmebrowser` reopens the same live browser with one tap and no Muse wake; `/closemebrowser` closes it the same way.
 

@@ -82,7 +82,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.7.1"
+VERSION = "3.7.2"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -4073,15 +4073,25 @@ def split_text(text, limit=TEXT_LIMIT):
     return chunks
 
 
-_PARSE = {"plain": None, "html": "HTML", "markdownv2": "MarkdownV2", "md": "HTML"}
+_PARSE = {"plain": None, "literal": None, "html": "HTML",
+          "markdownv2": "MarkdownV2", "md": "HTML"}
 
 _MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(([^)\s]+)\)")
 _MD_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 
 
 def _md_inline_to_html(text):
-    """Convert inline Markdown to Telegram-safe HTML (escapes raw HTML first)."""
+    """Convert inline Markdown to Telegram-safe HTML (escapes raw HTML first).
+
+    Supported effects (classic send/edit/group-reply/caption path):
+    **bold**, *italic* / _italic_, ***bold-italic***, ++underline++,
+    ~~strikethrough~~, ||spoiler|| (hidden until tapped),
+    `inline code` (tap-to-copy in Telegram), [label](https://url).
+    Block level (md_to_html): # heading -> bold, ```lang fenced code
+    block (tap-to-copy), > quote, >! expandable quote, - bullet.
+    """
     placeholders = []
+    rtl_line = bool(re.search(r"[\u0590-\u08FF]", text))
 
     def stash(html_frag):
         idx = len(placeholders)
@@ -4089,7 +4099,11 @@ def _md_inline_to_html(text):
         return f"\x00MD{idx}\x00"
 
     def repl_code(m):
-        return stash(f"<code>{html.escape(m.group(1), quote=False)}</code>")
+        # Inline code is Telegram's tap-to-copy entity. Inside Persian
+        # text, wrap the entity in bidi isolates (OUTSIDE the code, so a
+        # tap still copies exactly the snippet) to keep LTR order sane.
+        frag = f"<code>{html.escape(m.group(1), quote=False)}</code>"
+        return stash(_ltr(frag) if rtl_line else frag)
 
     s = _MD_INLINE_CODE_RE.sub(repl_code, text)
 
@@ -4106,14 +4120,81 @@ def _md_inline_to_html(text):
 
     s = _MD_LINK_RE.sub(repl_link, s)
     s = html.escape(s, quote=False)
+    # Bold-italic FIRST: converting ** then * used to emit invalid
+    # nesting (<b><i>x</b></i>), Telegram rejected the entities, and
+    # the fallback leaked the raw markers into the chat.
+    s = re.sub(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*",
+               r"<b><i>\1</i></b>", s)
+    s = re.sub(r"(?<!\w)___(?=\S)(.+?)(?<=\S)___(?!\w)",
+               r"<b><i>\1</i></b>", s)
     s = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", s)
     s = re.sub(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)", r"<b>\1</b>", s)
+    s = re.sub(r"\+\+(?=\S)(.+?)(?<=\S)\+\+", r"<u>\1</u>", s)
     s = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", r"<s>\1</s>", s)
-    s = re.sub(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<i>\1</i>", s)
-    s = re.sub(r"(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)", r"<i>\1</i>", s)
+    s = re.sub(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)",
+               r"<i>\1</i>", s)
+    s = re.sub(r"(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)",
+               r"<i>\1</i>", s)
+    # Spoiler last so emphasis inside it is already converted.
+    s = re.sub(r"\|\|(?=\S)(.+?)(?<=\S)\|\|",
+               r"<tg-spoiler>\1</tg-spoiler>", s)
+    # Unmatched strong markers are formatting intent, not content:
+    # drop them instead of leaking raw ** / ~~ / || / ++ to the chat.
+    # (A literal marker belongs in `code`; single * stays, e.g. 2 * 3.)
+    for marker in ("**", "~~", "||", "++"):
+        s = s.replace(marker, "")
     for idx, frag in enumerate(placeholders):
         s = s.replace(f"\x00MD{idx}\x00", frag)
     return s
+
+
+def md_to_plain(text):
+    """Strip Markdown markers, keeping the words (parse-fallback path).
+
+    When Telegram rejects the formatted form, the retry must read as a
+    clean plain message — never raw **bold** / ``` fences in the chat.
+    Code content is kept verbatim (it is the copyable part)."""
+    out = []
+    in_fence = False
+    for ln in (text or "").splitlines():
+        if re.match(r"^\s*```[A-Za-z0-9_+-]*\s*$", ln):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            out.append(ln)
+            continue
+        ln = re.sub(r"^\s*#{1,6}\s+", "", ln)
+        ln = re.sub(r"^\s*>!?\s?", "", ln)
+        ln = _MD_LINK_RE.sub(lambda m: f"{m.group(1)} ({m.group(2)})", ln)
+        ln = _MD_INLINE_CODE_RE.sub(lambda m: m.group(1), ln)
+        for marker in ("***", "**", "__", "~~", "||", "++"):
+            ln = ln.replace(marker, "")
+        ln = re.sub(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)",
+                    r"\1", ln)
+        out.append(ln)
+    return "\n".join(out).strip("\n")
+
+
+_MD_SIGNAL_RE = re.compile(
+    r"```|\*\*\S[^\n]*?\S\*\*|\|\|\S[^\n]*?\S\|\|"
+    r"|~~\S[^\n]*?\S~~|\+\+\S[^\n]*?\S\+\+"
+    r"|`[^`\n]+`|\[[^\[\]\n]+\]\(https?://[^)\s]+\)"
+    r"|^\s*>!?\s+\S|^\s*#{1,6}\s+\S", re.M)
+
+
+def _looks_like_md(text):
+    """Strong Markdown signals only. A plain-format send carrying these
+    is an agent reply that forgot --format md (the raw-** leak); the
+    caller upgrades it to md. `--format literal` is the escape hatch
+    for text that must show its markers exactly (untrusted quotes)."""
+    return bool(_MD_SIGNAL_RE.search(text or ""))
+
+
+def _effective_format(fmt, text):
+    """Resolve plain+markdown-signals -> md. Returns (format, auto)."""
+    if fmt == "plain" and _looks_like_md(text):
+        return "md", True
+    return fmt, False
 
 
 def md_to_html(text):
@@ -4136,22 +4217,43 @@ def md_to_html(text):
                 code_lines.append(lines[i])
                 i += 1
             body = html.escape("\n".join(code_lines), quote=False)
-            if not closed:
-                raw_block = "```" + lang + ("\n" + "\n".join(code_lines) if code_lines else "")
-                out_parts.append(html.escape(raw_block, quote=False))
-            elif lang:
+            # A code block is tap-to-copy even when the closing fence
+            # was forgotten; never leak the raw ``` marker.
+            if lang:
                 out_parts.append(
                     f'<pre><code class="language-{html.escape(lang, quote=True)}">'
-                    f"{body}</code></pre>"
-                )
+                    f"{body}</code></pre>")
             else:
                 out_parts.append(f"<pre>{body}</pre>")
+            continue
+        m_quote = re.match(r"^\s*>(!)?\s?(.*)$", lines[i])
+        if m_quote:
+            expandable = bool(m_quote.group(1))
+            q_lines = []
+            while i < len(lines):
+                mq = re.match(r"^\s*>(!)?\s?(.*)$", lines[i])
+                if not mq or bool(mq.group(1)) != expandable:
+                    break
+                q_lines.append(_md_inline_to_html(mq.group(2)))
+                i += 1
+            attr = " expandable" if expandable else ""
+            out_parts.append(
+                f"<blockquote{attr}>" + "\n".join(q_lines)
+                + "</blockquote>")
             continue
         m_head = re.match(r"^\s*#{1,6}\s+(.+?)\s*$", lines[i])
         if m_head:
             out_parts.append(f"<b>{_md_inline_to_html(m_head.group(1))}</b>")
-        else:
-            out_parts.append(_md_inline_to_html(lines[i]))
+            i += 1
+            continue
+        m_bullet = re.match(r"^(\s*)[-*]\s+(.+)$", lines[i])
+        if m_bullet:
+            indent = "  " if len(m_bullet.group(1)) >= 2 else ""
+            out_parts.append(
+                f"{indent}\u2022 {_md_inline_to_html(m_bullet.group(2))}")
+            i += 1
+            continue
+        out_parts.append(_md_inline_to_html(lines[i]))
         i += 1
     return "\n".join(out_parts)
 
@@ -4417,6 +4519,7 @@ def cmd_send(a):
                        hint="Shorten the message or send it as a document instead.")
     if not text.strip():
         raise CliError("message is empty", 2)
+    a.format, format_auto = _effective_format(a.format, text)
     mode = _PARSE[a.format]
     if mode and a.format != "md" and ulen(text) > TEXT_LIMIT:
         raise CliError("formatted messages must be under 4000 characters", 2,
@@ -4468,6 +4571,7 @@ def cmd_send(a):
              "message_ids": done["result"].get("message_ids", []),
              "parts": done["result"].get("parts", len(parts)),
              "parse_fallback": done["result"].get("parse_fallback", False),
+             "format_auto": format_auto,
              "ack": ack, "duplicate": True})
         return
     require_confirm(a, {"action": "send", "chat_id": cid, "parts": len(parts),
@@ -4515,7 +4619,7 @@ def cmd_send(a):
                 if mode and "parse entities" in str(exc).lower():
                     payload.pop("parse_mode")
                     if a.format == "md":
-                        payload["text"] = parts[i]
+                        payload["text"] = md_to_plain(parts[i])
                     res = api("sendMessage", payload, retry=False)
                     fallback = True
                 else:
@@ -4543,7 +4647,8 @@ def cmd_send(a):
         "next_part": len(parts) + 1, "parse_fallback": fallback})
     ack = _run_ack(plan)
     out({"ok": True, "chat_id": cid, "message_ids": ids, "parts": len(parts),
-         "parse_fallback": fallback, "ack": ack})
+         "parse_fallback": fallback, "format_auto": format_auto,
+         "ack": ack})
 
 
 def _caption_arg(a, allow=True):
@@ -4572,10 +4677,16 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
     if bool(a.file) == bool(a.url):
         raise CliError("give exactly one of --file or --url", 2)
     caption = _caption_arg(a, allow_caption)
+    caption_formatted = bool(caption) and _looks_like_md(caption)
+    if caption_formatted and ulen(md_to_html(caption)) > CAPTION_LIMIT:
+        caption, caption_formatted = md_to_plain(caption), False
     plan = _ack_plan(a)
     markup = _buttons(getattr(a, "button", None),
                       getattr(a, "button_row", None))
-    fields = {"chat_id": cid, "caption": caption}
+    fields = {"chat_id": cid,
+              "caption": md_to_html(caption) if caption_formatted else caption}
+    if caption_formatted:
+        fields["parse_mode"] = "HTML"
     for k, v in (extra_fields or {}).items():
         if v is not None:
             fields[k] = v
@@ -4625,19 +4736,29 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
         return
     require_confirm(a, preview)
     _ledger_begin(operation_id, method, op_payload)
-    try:
+    def _media_call():
         if a.url:
             fields[field] = a.url
-            res = api(method, {k: v for k, v in fields.items() if v is not None},
-                      retry=False)
-        else:
-            ctype = mimetypes.guess_type(real)[0] or "application/octet-stream"
-            form = {k: (json.dumps(v) if isinstance(v, dict)
-                        else ("true" if v is True else v))
-                    for k, v in fields.items() if v is not None}
-            res = api(method, form, timeout=120,
-                      multipart=(field, os.path.basename(real), content, ctype),
-                      retry=False)
+            return api(method,
+                       {k: v for k, v in fields.items() if v is not None},
+                       retry=False)
+        ctype = mimetypes.guess_type(real)[0] or "application/octet-stream"
+        form = {k: (json.dumps(v) if isinstance(v, dict)
+                    else ("true" if v is True else v))
+                for k, v in fields.items() if v is not None}
+        return api(method, form, timeout=120,
+                   multipart=(field, os.path.basename(real), content, ctype),
+                   retry=False)
+    try:
+        try:
+            res = _media_call()
+        except CliError as exc:
+            if caption_formatted and "parse entities" in str(exc).lower():
+                fields.pop("parse_mode", None)
+                fields["caption"] = md_to_plain(caption)
+                res = _media_call()
+            else:
+                raise
     except CliError as exc:
         if exc.extra.get("error_code") is not None:
             _ledger_forget(operation_id)
@@ -5005,7 +5126,7 @@ def cmd_send_rich(a):
                 except CliError as exc2:
                     if "parse entities" in str(exc2).lower():
                         p2.pop("parse_mode")
-                        p2["text"] = part
+                        p2["text"] = md_to_plain(part)
                         r2 = api("sendMessage", p2, retry=False)
                     else:
                         if ids:
@@ -5032,6 +5153,8 @@ def cmd_edit(a):
     cid = require_allowed(a.chat_id)
     rich = bool(getattr(a, "rich", False))
     text, _ = clean(a.text, 10 ** 6 if rich else 10 ** 5)
+    if not rich:
+        a.format, _fmt_auto = _effective_format(a.format, text)
     rich_fmt = "html" if a.format == "html" else "markdown"
     send_text = md_to_html(text) if a.format == "md" else text
     if not text.strip():
@@ -5087,7 +5210,7 @@ def cmd_edit(a):
             elif mode and "parse entities" in str(exc).lower():
                 payload.pop("parse_mode")
                 if a.format == "md":
-                    payload["text"] = text
+                    payload["text"] = md_to_plain(text)
                 api("editMessageText", payload, retry=False)
                 fallback = True
             else:
@@ -6660,6 +6783,7 @@ def cmd_group_reply(a):
         raise CliError("--text is required for private/public group replies", 2)
     if len(text) > 100000:
         raise CliError("text too large (100000 chars max)", 2)
+    a.format, _fmt_auto = _effective_format(a.format, text)
     if a.format == "md":
         parts = [md_to_html(part) for part in split_markdown(text)]
     elif a.format == "html":
@@ -12630,7 +12754,12 @@ def cmd_pair_link(a):
          "expires_in_seconds": PAIR_TTL,
          "instruction": "Show this link only to the owner, in this Muse "
                         "app conversation — never send it to a Telegram "
-                        "chat or anyone else. The owner taps it, presses "
+                        "chat or anyone else. In the same message, tell "
+                        "the owner plainly: this link is valid for 10 "
+                        "minutes and is one-time use; if they tap it "
+                        "after it expires (or it was already used), it "
+                        "will not work and a new link must be issued. "
+                        "The owner taps it, presses "
                         "Start in Telegram, then run `pair-wait`. The tap "
                         "alone does not pair: pair-wait (or the wake) "
                         "shows the tapping account, and you must ask the "
@@ -13892,7 +14021,7 @@ def build_parser():
                     help="private never posts to the group (default); "
                          "ask sends the private/public question first")
     sp.add_argument("--text", default=None)
-    sp.add_argument("--format", choices=["plain", "md", "html"],
+    sp.add_argument("--format", choices=["plain", "literal", "md", "html"],
                     default="plain")
     sp.add_argument("--choice-id", default=None,
                     help="answered ask choice this reply belongs to")
