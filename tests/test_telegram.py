@@ -33,6 +33,10 @@ class FakeTG:
         self.fail = {}          # method -> list of (http_code, body dict)
         self.files = {}         # file_path -> bytes
         self.webhook_url = ""
+        self.chat_members = {}  # (chat_id, user_id) -> status or dict
+        self.polls = {}         # (chat_id, message_id) -> poll dict
+        self._poll_seq = 0
+        self._ephemeral_seq = 0
 
     def open(self, req, timeout):
         url = req.full_url
@@ -69,7 +73,47 @@ class FakeTG:
 
     def m_sendMessage(self, b):
         self.sent.append(b)
+        if b.get("ephemeral_message_parameters"):
+            self._ephemeral_seq += 1
+            receiver = (b["ephemeral_message_parameters"]
+                        .get("receiver_user_id"))
+            return {"message_id": 0,
+                    "ephemeral_message_id": 9000 + self._ephemeral_seq,
+                    "receiver_user": {"id": receiver}}
         return {"message_id": 100 + len(self.sent)}
+
+    def m_sendPoll(self, b):
+        self._poll_seq += 1
+        poll_id = f"poll-{self._poll_seq}"
+        options = [{"persistent_id": f"p{i}", "text": o["text"],
+                    "voter_count": 0}
+                   for i, o in enumerate(b.get("options") or [])]
+        poll = {"id": poll_id, "question": b.get("question"),
+                "options": options, "total_voter_count": 0,
+                "is_closed": False,
+                "is_anonymous": b.get("is_anonymous", True),
+                "type": b.get("type", "regular"),
+                "allows_multiple_answers":
+                    bool(b.get("allows_multiple_answers")),
+                "allows_revoting": b.get("allows_revoting", True)}
+        if b.get("open_period"):
+            poll["open_period"] = b["open_period"]
+        if b.get("close_date"):
+            poll["close_date"] = b["close_date"]
+        message_id = 300 + self._poll_seq
+        self.polls[(b.get("chat_id"), message_id)] = poll
+        return {"message_id": message_id, "poll": poll}
+
+    def m_stopPoll(self, b):
+        poll = self.polls.get((b.get("chat_id"), b.get("message_id")))
+        if poll is None:
+            poll = {"id": "poll-unknown", "question": "?",
+                    "options": [], "total_voter_count": 0,
+                    "is_anonymous": True, "type": "regular",
+                    "allows_multiple_answers": False}
+        poll = dict(poll, is_closed=True)
+        self.polls[(b.get("chat_id"), b.get("message_id"))] = poll
+        return poll
 
     def m_sendChatAction(self, b):
         return True
@@ -119,7 +163,12 @@ class FakeTG:
         return True
 
     def m_getChatMember(self, b):
-        return {"status": "member"}
+        configured = self.chat_members.get((b.get("chat_id"),
+                                            b.get("user_id")))
+        if isinstance(configured, dict):
+            return configured
+        return {"status": configured or "member",
+                "user": {"id": b.get("user_id"), "is_bot": False}}
 
 
 def msg(uid, chat, text, sender=None, **extra):
