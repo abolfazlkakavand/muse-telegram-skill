@@ -58,9 +58,18 @@ is rejected instead of being passed to Notte.
   `/openmebrowser` opens Notte's own viewer link as a WebApp button —
   a live watch-only view; the driving still happens in chat.
 
-Only ONE Notte session at a time. Close it when you are done
-(`/browser close`, or `/closemebrowser`): the bot stops the Notte
-session. Never leave it open by mistake — sessions cost credits.
+Only ONE Notte session at a time. It starts at the same 1280x900
+viewport as the own-server browser (`viewport_width` /
+`viewport_height` in the start request; Notte's own default is
+1365x681), so both browsers have the same size and touch lands
+where the finger points. Close it when you are done
+(`/browser close`, or `/closemebrowser`): Muse stops the Notte
+session through the Notte API, verifies it is closed, and only then
+reports «بسته شد». Never leave it open by mistake — sessions cost
+credits. Note: an IP-reputation score (for example on ipfighter)
+mostly reflects the exit IP Notte gave the session — a blacklist
+listing or a DNS-country mismatch is the proxy pool's, not
+something the skill can fix; a fresh session is the only lever.
 
 ## 4. Costs and limits
 

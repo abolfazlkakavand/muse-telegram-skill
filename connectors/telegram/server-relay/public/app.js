@@ -128,47 +128,79 @@
       ? "↩️ برگردان به میوز" : "✋ برگردان به کنترل دستی";
   }
 
-  // The displayed image's box inside the <img> element, in client
-  // (screen) coordinates, plus the viewport px per screen px per
-  // axis. The frame's own aspect is the truth about the viewport's
-  // aspect: a remote Chrome may report a different viewport than
-  // 1280x900 (observed 1365x681 on Notte, so the frame is 720x359,
-  // not 720x506), and a hardcoded 1280:900 content box then maps
-  // every tap off-target. Derive the content box from the frame's
-  // natural size instead. The output coordinate space stays
-  // 1280x900 (the relay clamps there) — only the aspect comes from
-  // the frame. The relay also forces every tab to 1280x900 now, so
-  // the natural size is normally 720x506 and this is exact; before
-  // the first frame loads the natural size is 0, so fall back to
-  // 1280x900.
+  // Row 80/82: the displayed image's box, computed from the VIEW
+  // (the container), never from the frame/clip itself. The old code
+  // derived the box from the frame's own rect — but the frame fills
+  // the clip, so each layout measured the previous layout: a frame
+  // with a different aspect (Notte 1365x681 vs server 1280x900, a
+  // settled screenshot vs a motion frame) shrank the clip to fit
+  // inside itself, the next aspect shrank it again, and it could
+  // never grow back — the view jumped up, sat smaller than the
+  // screen with black below and the zoom slider displaced (owner
+  // screenshot 2026-12-12). Fitting the frame aspect into the view
+  // rect is idempotent: same view + same aspect = same box, always
+  // full size.
   //
-  // No transform is ever applied to the <img> (the pinch preview
-  // was removed in round 4 stage 2 — the live page zoom IS the
-  // feedback), so getBoundingClientRect always returns the true
-  // rect and the box is measured live every time, including
-  // mid-pinch.
+  // The box is anchored at the TOP of the view (owner order): the
+  // phone keyboard opens over the bottom, so a top-anchored frame
+  // stays visible while typing instead of being covered or pushed
+  // up. When the keyboard shrinks the view height (same width),
+  // the box keeps its full size — shrinking it to fit the reduced
+  // height made the whole browser jump smaller on every keyboard
+  // open. A width change (rotation) recomputes from scratch.
+  //
+  // Coordinates map through the tab's REAL viewport (reported by
+  // the relay in every state message, measured after the viewport
+  // override — row 80), not an assumed 1280x900: with Notte at
+  // 1365x681 the old mapping scaled y by 900/681 and taps landed
+  // far below the finger. Both browsers are forced to 1280x900
+  // now, so this is normally 1280x900; the measured value keeps
+  // touch exact even if an override is ever refused again.
+  var viewportW = 1280;
+  var viewportH = 900;
+  var layoutMemory = null; // {viewW, viewH, w, h, aspect} at full height
+
+  function frameAspect() {
+    if (frame.naturalWidth > 0 && frame.naturalHeight > 0) {
+      return frame.naturalWidth / frame.naturalHeight;
+    }
+    return viewportW / viewportH;
+  }
+
   function contentBox() {
-    var r = frame.getBoundingClientRect();
-    var vw = frame.naturalWidth || 1280;
-    var vh = frame.naturalHeight || 900;
-    // The frame is a uniform downscale of the viewport, displayed
-    // with object-fit: contain inside the element box.
-    var s = Math.min(r.width / vw, r.height / vh);
-    var w = vw * s;
-    var h = vh * s;
-    var ox = r.left + (r.width - w) / 2;
-    var oy = r.top + (r.height - h) / 2;
-    // Viewport px per screen px, per axis (equal when the frame aspect
-    // is 1280:900, as it is once the viewport override applies).
+    var v = (typeof view !== "undefined" && view)
+      ? view.getBoundingClientRect()
+      : frame.getBoundingClientRect();
+    var aspect = frameAspect();
+    var w = v.width;
+    var h = w / aspect;
+    if (h > v.height) { h = v.height; w = h * aspect; }
+    var keyboardShrink = layoutMemory
+      && Math.abs(v.width - layoutMemory.viewW) < 2
+      && v.height < layoutMemory.viewH - 40
+      && Math.abs(aspect - layoutMemory.aspect) / layoutMemory.aspect < 0.01
+      && layoutMemory.h > h;
+    if (keyboardShrink) {
+      w = layoutMemory.w;
+      h = layoutMemory.h;
+    } else if (!layoutMemory
+        || Math.abs(v.width - layoutMemory.viewW) >= 2
+        || v.height >= layoutMemory.viewH) {
+      layoutMemory = { viewW: v.width, viewH: v.height, w: w, h: h,
+        aspect: aspect };
+    }
     return {
-      ox: ox, oy: oy, w: w, h: h,
-      scaleX: 1280 / (vw * s),
-      scaleY: 900 / (vh * s),
+      ox: v.left + (v.width - w) / 2,
+      oy: v.top, // top-anchored: the keyboard covers the bottom
+      w: w, h: h,
+      scaleX: viewportW / w,
+      scaleY: viewportH / h,
     };
   }
 
   function viewPoint(ev) {
-    // Map a pointer position on the <img> to the 1280x900 browser viewport.
+    // Map a pointer position on the <img> to the browser viewport
+    // (the measured viewportW x viewportH — normally 1280x900).
     var b = contentBox();
     return {
       x: Math.round((ev.clientX - b.ox) * b.scaleX),
@@ -204,6 +236,19 @@
   }
   frame.addEventListener("load", layoutFrameClip);
   window.addEventListener("resize", layoutFrameClip);
+  window.addEventListener("orientationchange", layoutFrameClip);
+  // Row 82: the keyboard / Telegram viewport resize does not always
+  // fire window resize in the WebView — visualViewport and
+  // Telegram's own viewportChanged do. Layout is idempotent and
+  // top-anchored, so re-running it on any of them is safe and the
+  // frame never jumps or shrinks.
+  if (window.visualViewport
+      && window.visualViewport.addEventListener) {
+    window.visualViewport.addEventListener("resize", layoutFrameClip);
+  }
+  if (tg && tg.onEvent) {
+    try { tg.onEvent("viewportChanged", layoutFrameClip); } catch (e) { /* older client */ }
+  }
 
   // The zoom slider lives OUTSIDE the frame (row 61): it sat on
   // the frame's right edge, where the hand lands, overlapping the
@@ -451,6 +496,17 @@
           tabs = msg.tabs;
           renderTabs();
         }
+        // Row 80: the tab's measured viewport drives touch mapping.
+        if (typeof msg.viewportWidth === "number" && msg.viewportWidth > 0
+            && typeof msg.viewportHeight === "number"
+            && msg.viewportHeight > 0
+            && (msg.viewportWidth !== viewportW
+              || msg.viewportHeight !== viewportH)) {
+          viewportW = msg.viewportWidth;
+          viewportH = msg.viewportHeight;
+          layoutMemory = null;
+          layoutFrameClip();
+        }
         // Two-way zoom sync: a pinch (or the relay) changed the page
         // scale — move the slider to match. Not while the user is
         // dragging the slider, or the two would fight.
@@ -497,6 +553,7 @@
   }
 
   var view = document.getElementById("view");
+  layoutFrameClip(); // top-anchored box from the start (row 82)
 
   // Touch pointers become CDP touch events (a mouse drag does not
   // scroll a page on a phone, and pinch-zoom needs real touches);

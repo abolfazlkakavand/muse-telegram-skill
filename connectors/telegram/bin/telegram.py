@@ -94,7 +94,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.8.1"
+VERSION = "3.8.2"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -8820,6 +8820,39 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     "msg": m, "n": 0, "until": 0, "arrived_at": now}
                 new.append(m)
                 continue
+            if cmd_name == "closemebrowser" and native:
+                # Row 79: closing a NOTTE browser cannot be done
+                # natively — the watchman has no Notte API key, and
+                # the relay close does NOT stop the cloud session
+                # (Browser.close is refused by Notte too, live
+                # 2026-12-12). The old handler cleared the local
+                # record and claimed «بسته شد» while the paid session
+                # stayed open. Now the tap acks honestly and WAKES
+                # Muse (owner_command closemebrowser_notte), which
+                # stops the session through the Notte API, verifies
+                # it is closed, and only then clears the records and
+                # reports. Nothing is cleared here.
+                ab = st.get("active_browser") or _blank_active_browser()
+                nb = st.get("notte_browser") or _blank_notte_browser()
+                if ab.get("kind") == "notte" and nb.get("session_id"):
+                    sb = st.get("server_browser") or _blank_server_browser()
+                    m["owner_command"] = "closemebrowser_notte"
+                    m["notte_close"] = {
+                        "session_id": nb["session_id"],
+                        "mode": ab.get("notte_mode"),
+                        "relay_session_id": sb.get("session_id"),
+                        "relay_name": sb.get("relay_name"),
+                        "chat_id": m["chat_id"],
+                    }
+                    natives.append(("closemebrowser_notte_ack",
+                                    {"chat_id": m["chat_id"]}))
+                    log_event("closemebrowser_notte_wake",
+                              session_id=nb["session_id"])
+                    st["delivered"][str(m["update_id"])] = {
+                        "msg": m, "n": 0, "until": 0,
+                        "arrived_at": now}
+                    new.append(m)
+                    continue
             if cmd_name and native and cmd_name in _NATIVE_CMDS:
                 if cmd_name == "clear":
                     cid = m["chat_id"]
@@ -9184,17 +9217,22 @@ def _native_openmebrowser_server(cid, st, label="مرورگر سرور", emoji="
 
 def _native_closemebrowser(m):
     """Native /closemebrowser: one tap closes the live browser — no
-    wake, no tokens. The tap IS the order: no second confirmation (same
-    pattern as alarm delete). For an own-server or Notte-live session the
-    relay session is closed first, then the local session state is
-    cleared (the stored secret stays). A 404 from the relay means the
-    session is already gone (for example the relay restarted) — the local
-    state is cleared anyway. For a Notte screenshots session there is no
-    relay session to close: the native handler cannot run the Notte
-    helper (it needs the Notte API key and network, which belong to the
-    agent path), so it clears the local record and tells the owner the
-    Notte session itself closes on its own idle timeout, or at once if
-    they ask Muse. For the Muse browser there is no WebApp to close."""
+    second confirmation (same pattern as alarm delete).
+
+    Row 79: a NOTTE session is never closed here. The watchman has
+    no Notte API key and the relay close does not stop the cloud
+    session, so claiming «بسته شد» was a lie (owner screenshot
+    2026-12-12: the session stayed open and /checkupdate still
+    reported it on Google). The routing layer intercepts that case
+    and wakes Muse instead (owner_command closemebrowser_notte);
+    this handler only ever sees it defensively, and then it clears
+    nothing and claims nothing.
+
+    For the own-server browser the relay session is closed and then
+    VERIFIED gone (GET /sessions/<id> must answer 404) before the
+    record is cleared and «بسته شد» is said. A 404 on the close
+    itself means it was already gone — also verified. Anything else
+    keeps the record and says honestly that the close failed."""
     cid = m["chat_id"]
     st = load_state()
     active = st.get("active_browser") or _blank_active_browser()
@@ -9202,15 +9240,15 @@ def _native_closemebrowser(m):
     if kind == "muse":
         _say(cid, "مرورگر میوز رو با «مرورگر رو ببند» یا /browser close ببند.")
         return
-    if kind == "notte" and active.get("notte_mode") == "shot":
-        nb = st.get("notte_browser") or _blank_notte_browser()
-        if not nb.get("session_id"):
-            _say(cid, "مرورگر Notte باز نیست — چیزی برای بستن نیست.")
-            return
-        _clear_notte_browser_session()
-        log_event("closemebrowser_notte_cleared",
+    nb = st.get("notte_browser") or _blank_notte_browser()
+    if kind == "notte" and nb.get("session_id"):
+        # Defensive only (routing wakes Muse): never lie, never clear.
+        log_event("closemebrowser_notte_needs_muse",
                   session_id=nb.get("session_id"))
-        _say(cid, "مرورگر Notte بسته شد ✅ جلسهٔ Notte خودش بعد چند دقیقه بی‌کاری بسته می‌شه؛ اگه می‌خوای همین الان متوقف بشه به میوز بگو.")
+        _say(cid, "بستن مرورگر Notte با میوزه — بهش بگو «مرورگر Notte رو ببند» تا خودش متوقفش کنه و تأیید بده.")
+        return
+    if kind == "notte" and active.get("notte_mode") == "shot":
+        _say(cid, "مرورگر Notte باز نیست — چیزی برای بستن نیست.")
         return
     notte_live = kind == "notte" and active.get("notte_mode") == "live"
     label = "مرورگر Notte" if notte_live else "مرورگر سرور"
@@ -9233,20 +9271,26 @@ def _native_closemebrowser(m):
             _say(cid, "نتونستم مرورگر رو ببندم. دوباره امتحان کن یا از میوز بخواه.")
             return
         log_event("closemebrowser_already_closed", session_id=sid)
+    else:
+        # Verify the relay really dropped it before claiming closed.
+        try:
+            _relay_request(st, "GET", f"/sessions/{sid}",
+                           relay=sb.get("relay_name"), timeout=10.0)
+        except CliError as e:
+            if "HTTP 404" not in str(e):
+                log_event("closemebrowser_verify_failed", session_id=sid)
+                _say(cid, "درخواست بستن فرستاده شد ولی نتونستم تأیید کنم بسته شده. دوباره امتحان کن یا از میوز بخواه.")
+                return
+        else:
+            log_event("closemebrowser_still_open", session_id=sid)
+            _say(cid, "مرورگر هنوز بازه و بسته نشد. دوباره امتحان کن یا از میوز بخواه.")
+            return
     _clear_server_browser_session()
     if notte_live:
-        # Row 2: the Notte session record must not outlive the close —
-        # a stale record keeps notte-browser status "open" and trips
-        # the one-session guard on the next open.
         _clear_notte_browser_session()
     log_event("closemebrowser_closed", session_id=sid)
-    if notte_live:
-        # The relay session is closed, but the Notte session itself is
-        # not stopped here (the native handler cannot run the helper) —
-        # say so honestly, like the screenshots-mode close does.
-        _say(cid, "مرورگر Notte بسته شد ✅ جلسهٔ Notte خودش بعد چند دقیقه بی‌کاری بسته می‌شه؛ اگه می‌خوای همین الان متوقف بشه به میوز بگو.")
-        return
-    _say(cid, "مرورگر سرور بسته شد ✅")
+    _say(cid, f"{label} بسته شد ✅")
+
 
 # ---------------------------------------------------------------------------
 # Mini-app dashboard (capability stage 6, item 17)
@@ -9848,6 +9892,11 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             continue
         if kind == "checkupdate_ack":
             _say(m["chat_id"], "دارم بررسی می‌کنم… 🔍")
+            continue
+        if kind == "closemebrowser_notte_ack":
+            # Row 79: honest ack only — the close itself is Muse's
+            # job (Notte API stop + verification), reported after.
+            _say(m["chat_id"], "دارم مرورگر Notte رو می‌بندم… ⏳")
             continue
         if kind == "data_group_refused":
             _say(m["chat_id"],
@@ -11443,6 +11492,12 @@ def _public_server_browser(sb):
     # Row 6: the WebApp token opens the live browser — it is a
     # credential too and never belongs in command output.
     sb.pop("token", None)
+    # A stored url that is really the WebApp app_url carries the
+    # token in its query (?s=...&t=...) — strip the query so status
+    # output can never leak it (live 2026-12-12).
+    url = sb.get("url")
+    if isinstance(url, str) and "/app/?" in url:
+        sb["url"] = url.split("?", 1)[0]
     return sb
 
 
@@ -11768,6 +11823,19 @@ def _relay_request(st, method, path, data=None, timeout=15.0, relay=None):
 
 def cmd_server_browser(a):
     if a.action == "status":
+        # Row 83: the RELAY is the single source of truth for "open",
+        # never the local record alone. The record went stale when
+        # the relay session died on its own (relay restart, TTL,
+        # WebApp-menu close): /browser then claimed «مرورگر سرور
+        # الان بازه و زنده‌ست» from the record while
+        # /openmebrowser checked the relay, found 404 and said
+        # «باز نیست» (owner screenshots 2026-12-12 15:00). So a
+        # recorded session is verified against its own relay here:
+        # alive -> open/live/verified true and the record's
+        # url/title/control are refreshed from the relay; 404 ->
+        # the stale record is cleared and open is false; anything
+        # else (relay unreachable, no secret) -> open false with
+        # recorded true and live null — never claim live unverified.
         st = load_state()
         sb = st.get("server_browser") or _blank_server_browser()
         relays = _relays(st)
@@ -11783,8 +11851,54 @@ def cmd_server_browser(a):
             secret_set = bool(sb.get("secret"))
             relay_url = None
             relay_pub = None
+        recorded = bool(sb.get("session_id"))
+        live = None
+        stale_cleared = False
+        viewport = None
+        if recorded:
+            try:
+                _, resp = _relay_request(
+                    st, "GET", f"/sessions/{sb['session_id']}",
+                    relay=sb.get("relay_name"), timeout=10.0)
+            except CliError as e:
+                if "HTTP 404" in str(e):
+                    _clear_server_browser_session()
+                    stale_cleared = True
+                    live = False
+                    sb = load_state().get("server_browser") \
+                        or _blank_server_browser()
+                    log_event("server_browser_stale_cleared",
+                              session_id=None)
+                # else: unverified — live stays None, record kept.
+            else:
+                live = True
+                if isinstance(resp, dict):
+                    if resp.get("viewport_width"):
+                        viewport = {
+                            "width": resp.get("viewport_width"),
+                            "height": resp.get("viewport_height")}
+                    with state_lock():
+                        st2 = load_state()
+                        sb2 = dict(st2.get("server_browser")
+                                   or _blank_server_browser())
+                        if sb2.get("session_id") == sb.get("session_id"):
+                            for key in ("url", "title", "control"):
+                                if resp.get(key) is not None:
+                                    sb2[key] = resp[key]
+                            st2["server_browser"] = sb2
+                            save_state(st2)
+                            sb = sb2
         out({"ok": True, "server_browser": _public_server_browser(sb),
-             "open": bool(sb.get("session_id")),
+             "open": live is True,
+             "recorded": recorded and not stale_cleared,
+             "live": live,
+             "verified": live is not None,
+             "stale_cleared": stale_cleared,
+             "viewport": viewport,
+             "active_browser": st.get("active_browser")
+             or _blank_active_browser(),
+             "notte_open": bool(
+                 (st.get("notte_browser") or {}).get("session_id")),
              "relay_url": relay_url,
              "secret_set": secret_set,
              "relay": relay_pub,
@@ -12134,8 +12248,15 @@ def cmd_notte_browser(a):
     if a.action == "status":
         st = load_state()
         nb = st.get("notte_browser") or _blank_notte_browser()
+        # Row 83: a record is not proof the cloud session is alive
+        # (it may have hit its 15-minute cap or idle timeout). The
+        # skill has no Notte API key, so liveness is unverified
+        # here — the agent verifies with the Notte helper's status
+        # before ever claiming the Notte browser is open.
         out({"ok": True, "notte_browser": _public_notte_browser(nb),
-             "open": bool(nb.get("session_id"))})
+             "open": bool(nb.get("session_id")),
+             "recorded": bool(nb.get("session_id")),
+             "live": None, "verified": False})
         return
     if a.action == "resolve-country":
         if not a.name:

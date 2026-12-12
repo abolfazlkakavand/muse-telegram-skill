@@ -113,23 +113,91 @@ const BASE = `http://127.0.0.1:${PORT}`;
 // relay forces every remote tab to exactly 1280x900, before the
 // first navigation, and the frame is always 720x506.
 test("a remote tab is forced to the 1280x900 viewport before navigating", async () => {
-  const known = new Set(fake.targets.keys());
-  const created = await createRemoteSession(BASE, "https://example.com");
-  const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
-  assert.ok(tabId, "a remote target must exist");
-  const calls = targetCalls(tabId);
-  const metrics = calls.find((c) =>
-    c.method === "Emulation.setDeviceMetricsOverride");
-  assert.ok(metrics, "viewport override must be sent on a remote tab");
-  // Row 72: screenWidth/screenHeight ride along so screen.* is a
-  // normal 1366x1024 desktop (row 78 Xvfb size), not headless's 800x600.
-  assert.deepEqual(metrics.params,
-    { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
-      screenWidth: 1366, screenHeight: 1024 });
-  const firstNav = calls.findIndex((c) => c.method === "Page.navigate");
-  assert.ok(calls.findIndex((c) =>
-    c.method === "Emulation.setDeviceMetricsOverride") < firstNav,
-    "the override must come before the first navigation");
+  // Row 80: Notte's real opening geometry (live 2026-12-12).
+  fake.setGeometry({
+    innerWidth: 1365, innerHeight: 681,
+    outerWidth: 1381, outerHeight: 776,
+    screenWidth: 1920, screenHeight: 1080,
+    availWidth: 1920, availHeight: 1080, devicePixelRatio: 1,
+  });
+  try {
+    const known = new Set(fake.targets.keys());
+    const created = await createRemoteSession(BASE, "https://example.com");
+    const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+    assert.ok(tabId, "a remote target must exist");
+    const calls = targetCalls(tabId);
+    const metrics = calls.find((c) =>
+      c.method === "Emulation.setDeviceMetricsOverride");
+    assert.ok(metrics, "viewport override must be sent on a remote tab");
+    // Row 80 ROOT CAUSE: NO screenWidth/screenHeight on a remote
+    // tab — Notte rejects the whole override when they ride along
+    // ("custom display ... unsupported", live), which left the tab
+    // at 1365x681 and scaled every tap's y by 900/681.
+    assert.deepEqual(metrics.params,
+      { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    const firstNav = calls.findIndex((c) => c.method === "Page.navigate");
+    assert.ok(calls.findIndex((c) =>
+      c.method === "Emulation.setDeviceMetricsOverride") < firstNav,
+      "the override must come before the first navigation");
+    // Verified, not assumed: the session reports the measured
+    // 1280x900 viewport after the override.
+    assert.equal(created.viewport_width, 1280);
+    assert.equal(created.viewport_height, 900);
+    const sess = await getSession(BASE, created.session_id);
+    assert.equal(sess.viewport_width, 1280);
+    assert.equal(sess.viewport_height, 900);
+  } finally {
+    fake.resetProbeAndGeometry();
+  }
+});
+
+// Row 80: a Notte session started with viewport_width/height
+// 1280/900 already has the right viewport — no override is sent
+// at all (the geometry change is itself a tell).
+test("a remote tab already at 1280x900 gets no override", async () => {
+  fake.setGeometry({
+    innerWidth: 1280, innerHeight: 900,
+    outerWidth: 1296, outerHeight: 995,
+    screenWidth: 1920, screenHeight: 1080,
+    availWidth: 1920, availHeight: 1080, devicePixelRatio: 1,
+  });
+  try {
+    const known = new Set(fake.targets.keys());
+    const created = await createRemoteSession(BASE, "https://example.com");
+    const tabId = [...fake.targets.keys()].find((id) => !known.has(id));
+    const calls = targetCalls(tabId);
+    assert.ok(!calls.some((c) =>
+      c.method === "Emulation.setDeviceMetricsOverride"),
+      "no override when the viewport is already 1280x900");
+    assert.equal(created.viewport_width, 1280);
+    assert.equal(created.viewport_height, 900);
+  } finally {
+    fake.resetProbeAndGeometry();
+  }
+});
+
+// Row 80 fallback: if an override is ever refused again, the tab
+// keeps its MEASURED viewport and the session reports it, so the
+// WebApp + relay map touches through 1365x681 exactly instead of
+// silently scaling y by 900/681.
+test("a refused override leaves the measured viewport in charge", async () => {
+  fake.setGeometry({
+    innerWidth: 1365, innerHeight: 681,
+    outerWidth: 1381, outerHeight: 776,
+    screenWidth: 1920, screenHeight: 1080,
+    availWidth: 1920, availHeight: 1080, devicePixelRatio: 1,
+  });
+  fake.setMetricsOverrideReject(true);
+  try {
+    const created = await createRemoteSession(BASE, "https://example.com");
+    assert.equal(created.viewport_width, 1365);
+    assert.equal(created.viewport_height, 681);
+    const sess = await getSession(BASE, created.session_id);
+    assert.equal(sess.viewport_width, 1365);
+    assert.equal(sess.viewport_height, 681);
+  } finally {
+    fake.resetProbeAndGeometry();
+  }
 });
 
 // Row 47: Google's "unusual traffic" page lives at /sorry/ on a

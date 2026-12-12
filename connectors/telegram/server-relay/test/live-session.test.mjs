@@ -1158,7 +1158,8 @@ test("touch points are lifted up, mouse points are not", async () => {
     addr: makeEl(),
     "addr-form": makeEl(),
     tabs: makeEl(),
-    view: makeEl(),
+    view: makeEl({ getBoundingClientRect: () => (
+      { left: 0, top: 100, width: 1080, height: 760 }) }),
   };
   class FakeWS {
     static OPEN = 1; static CONNECTING = 0;
@@ -1240,7 +1241,8 @@ test("a lost pointer does not turn the next scroll into a pinch", async () => {
     addr: makeEl(),
     "addr-form": makeEl(),
     tabs: makeEl(),
-    view: makeEl(),
+    view: makeEl({ getBoundingClientRect: () => (
+      { left: 0, top: 100, width: 1080, height: 760 }) }),
   };
   class FakeWS {
     static OPEN = 1; static CONNECTING = 0;
@@ -1321,7 +1323,8 @@ test("the tab strip renders tabs and sends tab messages", async () => {
     "btn-back": makeEl(), "btn-reload": makeEl(),
     "btn-menu": makeEl(), menu: makeEl(),
     "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
-    addr: makeEl(), "addr-form": makeEl(), tabs: makeEl(), view: makeEl(),
+    addr: makeEl(), "addr-form": makeEl(), tabs: makeEl(), view: makeEl({ getBoundingClientRect: () => (
+      { left: 0, top: 100, width: 1080, height: 760 }) }),
   };
   class FakeWS {
     static OPEN = 1; static CONNECTING = 0;
@@ -1421,7 +1424,8 @@ test("the address bar selects all on focus and submits on Go", async () => {
     "btn-menu": makeEl(), menu: makeEl(),
     "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
     addr: makeEl({ select() { selected++; } }),
-    "addr-form": makeEl(), tabs: makeEl(), view: makeEl(),
+    "addr-form": makeEl(), tabs: makeEl(), view: makeEl({ getBoundingClientRect: () => (
+      { left: 0, top: 100, width: 1080, height: 760 }) }),
   };
   class FakeWS {
     static OPEN = 1; static CONNECTING = 0;
@@ -1490,7 +1494,8 @@ test("the control button toggles, back greys out, menu closes", async () => {
     "btn-back": makeEl(), "btn-reload": makeEl(),
     "btn-menu": makeEl(), menu: makeEl(),
     "menu-open": makeEl(), "menu-reconnect": makeEl(), "menu-close": makeEl(),
-    addr: makeEl(), "addr-form": makeEl(), tabs: makeEl(), view: makeEl(),
+    addr: makeEl(), "addr-form": makeEl(), tabs: makeEl(), view: makeEl({ getBoundingClientRect: () => (
+      { left: 0, top: 100, width: 1080, height: 760 }) }),
   };
   class FakeWS {
     static OPEN = 1; static CONNECTING = 0;

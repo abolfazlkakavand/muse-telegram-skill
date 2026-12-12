@@ -169,7 +169,11 @@ class TestServerBrowserCli(W):
         self.assertEqual(res["server_browser"]["control"], "muse")
         self.assertIsNotNone(res["server_browser"]["opened_at"])
         code, res, _ = self.run_cli("server-browser", "status")
-        self.assertEqual((code, res["open"]), (0, True))
+        # Row 83: no relay configured, so the record is unverified —
+        # recorded, but never claimed open/live.
+        self.assertEqual((code, res["open"], res["recorded"],
+                          res["live"], res["verified"]),
+                         (0, False, True, None, False))
         code, res, _ = self.run_cli("server-browser", "clear")
         self.assertEqual(code, 0)
         self.assertEqual(res["server_browser"]["session_id"], None)
@@ -210,6 +214,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
     seen = []
     seen_ua = []
     seen_conn = []
+    closed_sessions = set()  # ids closed via POST .../close (GET then 404s, like the real relay)
     fail_count = 0  # drop this many upcoming requests without answering
     truncate_once = 0  # truncate this many big-body responses mid-body
 
@@ -265,6 +270,15 @@ class _RelayHandler(BaseHTTPRequestHandler):
                  "app_url": (f"http://127.0.0.1:{self.server.server_address[1]}"
                              f"/app/?s={sid}&t=fresh-token-789")}).encode())
             return
+        if self.command == "POST" and self.path.endswith("/close"):
+            _RelayHandler.closed_sessions.add(self.path.split("/")[2])
+        if self.command == "GET" and self.path.startswith("/sessions/") \
+                and self.path.split("/")[2] in _RelayHandler.closed_sessions:
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "session not found"}')
+            return
         if "/sessions/gone/" in self.path:
             # A session the relay no longer knows (e.g. it restarted).
             self.send_response(404)
@@ -292,6 +306,7 @@ class TestRelayCall(W):
                                        daemon=True)
         self.thread.start()
         _RelayHandler.seen.clear()
+        _RelayHandler.closed_sessions.clear()
         _RelayHandler.seen_ua.clear()
         _RelayHandler.seen_conn.clear()
         _RelayHandler.fail_count = 0
@@ -472,6 +487,7 @@ class TestOpenmebrowserNative(W):
                                        daemon=True)
         self.thread.start()
         _RelayHandler.seen.clear()
+        _RelayHandler.closed_sessions.clear()
         _RelayHandler.seen_ua.clear()
         self.pair()
 
@@ -643,6 +659,7 @@ class TestClosemebrowserNative(W):
                                        daemon=True)
         self.thread.start()
         _RelayHandler.seen.clear()
+        _RelayHandler.closed_sessions.clear()
         _RelayHandler.seen_ua.clear()
         self.pair()
 
