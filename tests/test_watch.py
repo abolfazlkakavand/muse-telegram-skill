@@ -119,7 +119,8 @@ class TestWatch(W):
         _, res, _ = self.watch()
         self.assertEqual(res["event"], "idle")
         texts = [s["text"] for s in self.fake.sent]
-        self.assertTrue(any(t.startswith("Watchman:") for t in texts))
+        self.assertTrue(any(t.startswith("📊 وضعیت ربات")
+                                and "• Watchman:" in t for t in texts))
         self.assertTrue(any(t.startswith("Owner commands") for t in texts))
         self.assertEqual(tg.load_state()["offset"], 12)
 

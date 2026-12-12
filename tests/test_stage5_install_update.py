@@ -288,11 +288,23 @@ class UpdateBase(Stage5):
             return tg._update_check(notify=True, force=True, **kw)
 
     def notify_buttons(self):
-        sent = [s for s in self.fake.sent if s.get("reply_markup")]
-        self.assertTrue(sent, self.fake.sent)
-        rows = sent[-1]["reply_markup"]["inline_keyboard"]
-        return sent[-1], {b["text"]: b["callback_data"]
-                          for row in rows for b in row}
+        # The update notify is a rich message (buttons on the rich
+        # form); classic confirms are sendMessage. Accept both: the
+        # returned dict always carries a plain "text" view.
+        cands = []
+        for method, body, _raw in self.fake.calls:
+            if not body.get("reply_markup"):
+                continue
+            if method == "sendRichMessage":
+                cands.append(dict(
+                    body, text=body["rich_message"]["markdown"],
+                    rich=True))
+            elif method == "sendMessage":
+                cands.append(body)
+        self.assertTrue(cands, self.fake.calls)
+        rows = cands[-1]["reply_markup"]["inline_keyboard"]
+        return cands[-1], {b["text"]: b["callback_data"]
+                           for row in rows for b in row}
 
     def tap_button(self, data, sender=OWNER, chat=OWNER):
         self.fake.updates.append(cb_update(self.uid(), chat, data,
@@ -307,11 +319,16 @@ class TestUpdateNotify(UpdateBase):
         report = self.check(notes="ویژگی تازه آمد\n" + "x" * 2000)
         self.assertTrue(report["update_available"])
         self.assertTrue(report["notified"])
+        self.assertFalse(report["rich_fallback"])
         sent, buttons = self.notify_buttons()
         self.assertEqual(sent["chat_id"], OWNER)
-        self.assertIn("نسخه جدید اسکیل تلگرام اومد، نسخه 3.8.0",
-                      sent["text"])
-        self.assertIn("تغییرات:", sent["text"])
+        # Rich form: heading, version lines in code, changes section.
+        self.assertTrue(sent.get("rich"))
+        self.assertTrue(sent["rich_message"]["is_rtl"])
+        self.assertIn("# 🆕 نسخه جدید اسکیل تلگرام اومد", sent["text"])
+        self.assertIn("نسخه جدید: `3.8.0`", sent["text"])
+        self.assertIn("## 📋 تغییرات", sent["text"])
+        self.assertIn("- ویژگی تازه آمد", sent["text"])
         self.assertLess(len(sent["text"]), 1200)  # notes truncated
         self.assertEqual(set(buttons), {"بله نصب کن ✅", "خیر نصب نکن ❌",
                                         "بعدا یادآوری کن ⏰"})
@@ -320,13 +337,13 @@ class TestUpdateNotify(UpdateBase):
             self.assertLessEqual(len(data.encode()), 64)
 
     def test_no_notify_when_up_to_date_or_dev_ahead(self):
-        for version in ("3.6.1", "3.7.0"):
+        for version in ("3.6.1", "3.7.1"):
             self.fake.sent.clear()
             report = self.check(version=version)
             self.assertFalse(report["update_available"], version)
             self.assertFalse(report["notified"], version)
             self.assertEqual(self.fake.sent, [], version)
-        report = self.check(version="3.7.1")
+        report = self.check(version="3.7.2")
         self.assertTrue(report["update_available"])  # newer release
 
     def test_daily_gate_skips_second_check(self):
@@ -342,6 +359,86 @@ class TestUpdateNotify(UpdateBase):
         report = self.check()
         self.assertFalse(report["notified"])
         self.assertEqual(self.fake.sent, [])
+
+    def test_notes_bullets_deduped_capped_no_wall(self):
+        notes = ("# v3.8.0\n\n- پیام‌ها مرتب شدند\n"
+                 "- پیام‌ها مرتب شدند\n"
+                 "## تغییرات\n"
+                 "- نسخه‌ها درست نمایش داده می‌شوند\n"
+                 + "\n".join(f"- مورد {i} " + "x" * 300
+                              for i in range(10))
+                 + "\nFull Changelog: https://example.com/x")
+        bullets = tg._release_notes_bullets(notes)
+        self.assertEqual(bullets.count("پیام‌ها مرتب شدند"), 1)
+        self.assertLessEqual(len(bullets), 6)
+        self.assertTrue(all(len(b) <= 161 for b in bullets))
+        self.assertFalse(any("Full Changelog" in b for b in bullets))
+        report = self.check(notes=notes)
+        self.assertTrue(report["notified"])
+        sent, _buttons = self.notify_buttons()
+        self.assertEqual(sent["text"].count("پیام‌ها مرتب شدند"), 1)
+
+    def test_classic_notify_bidi_safe_versions(self):
+        text = tg._update_notify_text(
+            "3.8.0", "- چیز خوب",
+            [{"name": "سرور خودت", "version": "3.7.0-dev",
+              "update_available": True}])
+        self.assertIn(tg._ltr("3.8.0"), text)
+        self.assertIn(tg._ltr(tg.VERSION), text)
+        self.assertIn(tg._ltr("3.7.0-dev"), text)
+        self.assertIn("📋 تغییرات:", text)
+        self.assertIn("• چیز خوب", text)
+
+    def test_rich_definite_rejection_falls_back_classic_buttons(self):
+        self.fake.fail["sendRichMessage"] = [(400, {
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: rich unsupported"})]
+        report = self.check()
+        self.assertTrue(report["notified"])
+        self.assertTrue(report["rich_fallback"])
+        sent, buttons = self.notify_buttons()
+        self.assertFalse(sent.get("rich"))
+        self.assertIn("🆕 نسخه جدید اسکیل تلگرام اومد", sent["text"])
+        self.assertEqual(set(buttons), {"بله نصب کن ✅",
+                                        "خیر نصب نکن ❌",
+                                        "بعدا یادآوری کن ⏰"})
+
+    def test_newer_release_supersedes_pending_old_buttons_dead(self):
+        self.check(version="3.8.0")
+        _sent, old_buttons = self.notify_buttons()
+        old_id = tg.load_state()["update"]["pending"]["id"]
+        report = self.check(version="3.9.0")
+        self.assertTrue(report["notified"])
+        self.assertEqual(report["superseded_version"], "3.8.0")
+        pend = tg.load_state()["update"]["pending"]
+        self.assertEqual(pend["version"], "3.9.0")
+        self.assertNotEqual(pend["id"], old_id)
+        # Old message edited to a superseded note without buttons.
+        edits = [b for m, b, _ in self.fake.calls
+                 if m == "editMessageText"]
+        self.assertTrue(any("قدیمی شده" in (e.get("text") or "")
+                            and e.get("reply_markup")
+                            == {"inline_keyboard": []}
+                            for e in edits), edits)
+        # Tapping the OLD yes installs/approves nothing.
+        self.tap_button(old_buttons["بله نصب کن ✅"])
+        pend = tg.load_state()["update"]["pending"]
+        self.assertEqual((pend["version"], pend["stage"]),
+                         ("3.9.0", "notified"))
+
+    def test_approved_install_never_superseded(self):
+        self.check(version="3.8.0")
+        _sent, buttons = self.notify_buttons()
+        self.tap_button(buttons["بله نصب کن ✅"])
+        _sent, buttons2 = self.notify_buttons()
+        self.tap_button(buttons2["بله نصب کن ✅"])
+        self.assertEqual(
+            tg.load_state()["update"]["pending"]["stage"], "approved")
+        report = self.check(version="3.9.0")
+        self.assertFalse(report["notified"])
+        pend = tg.load_state()["update"]["pending"]
+        self.assertEqual((pend["version"], pend["stage"]),
+                         ("3.8.0", "approved"))
 
     def test_declined_version_suppressed(self):
         self.check()
@@ -527,7 +624,8 @@ class TestUpdateInstall(InstallBase):
         self.assertEqual(code, 0, (res, err))
         self.assertTrue(res["installed"])
         self.assertIn('VERSION = "3.8.0"', self.skill_file("bin/telegram.py"))
-        self.assertTrue(any("نسخه جدید 3.8.0 با موفقیت نصب شد" in t
+        self.assertTrue(any("با موفقیت نصب شد" in t
+                            and tg._ltr("3.8.0") in t
                             for t in self.sent_texts(OWNER)))
         # State preserved: owner still paired, pending cleared.
         st = tg.load_state()
