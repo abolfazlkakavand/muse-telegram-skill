@@ -228,7 +228,7 @@ In the Muse chat (private, never in a group):
    the first (default) relay.
 2. `server-browser set-secret` — paste the secret from step 6 on stdin
    (the command never prints it back).
-3. `server-browser call --method GET --path /health` — check: `{"ok":true,"version":"3.7.0-dev","chrome":true,...}` (`doctor` also shows the skill version and each relay version; a relay reports a new version only after you pull and restart it)
+3. `server-browser call --method GET --path /health` — check: `{"ok":true,"version":"3.7.0","chrome":true,...}` (`doctor` also shows the skill version and each relay version; a relay reports a new version only after you pull and restart it)
 
 Then say «مرورگر سرور رو باز کن» to the bot and test it live.
 

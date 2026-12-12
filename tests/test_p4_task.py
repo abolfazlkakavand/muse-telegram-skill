@@ -41,7 +41,7 @@ class TestTaskCommand(W):
     def test_bot_menu_includes_task(self):
         names = [c["command"] for c in tg.BOT_COMMANDS]
         self.assertIn("task", names)
-        self.assertEqual(len(names), 15)
+        self.assertEqual(len(names), 16)
         self.assertEqual(len(set(names)), len(names))
 
     def test_edit_clear_buttons_removes_keyboard(self):

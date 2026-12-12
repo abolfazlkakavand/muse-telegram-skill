@@ -366,7 +366,7 @@ class TestActiveBrowser(W):
             [c["command"] for c in tg.BOT_COMMANDS])
         self.assertEqual(
             len(tg._effective_bot_commands(
-                {"config": {"notte_configured": True}})), 17)
+                {"config": {"notte_configured": True}})), 18)
         self.assertIn(
             "openmebrowser",
             [c["command"] for c in tg._effective_bot_commands(

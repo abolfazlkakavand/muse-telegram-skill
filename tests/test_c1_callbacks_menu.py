@@ -175,7 +175,7 @@ class TestMemoryClearAndMenu(W):                           # Feature 5 & Group 5
         self.run_cli("doctor")
         set_calls = [b for m, b, _ in self.fake.calls if m == "setMyCommands"]
         self.assertEqual(len(set_calls), 6)  # 3 scopes x en/fa
-        self.assertEqual(len(set_calls[0]["commands"]), 15)
+        self.assertEqual(len(set_calls[0]["commands"]), 16)
         # Subsequent watch/pair calls do NOT re-call setMyCommands while hash matches
         self.pair()
         self.watch()
@@ -184,7 +184,7 @@ class TestMemoryClearAndMenu(W):                           # Feature 5 & Group 5
         self.assertEqual(len(set_calls2), 6)
         # Explicit setcommands forces a push
         code, res, _ = self.run_cli("setcommands")
-        self.assertEqual((code, res["count"]), (0, 15))
+        self.assertEqual((code, res["count"]), (0, 16))
         set_calls3 = [b for m, b, _ in self.fake.calls if m == "setMyCommands"]
         self.assertEqual(len(set_calls3), 12)
 

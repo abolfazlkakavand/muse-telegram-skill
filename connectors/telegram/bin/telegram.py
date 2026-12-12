@@ -28,6 +28,14 @@ Design goals
   tokens and notifies the owner natively. Installing needs two owner taps;
   the previous skill files and state are backed up first and any failure
   rolls back automatically, so a failed update never disconnects the user.
+  The owner can also tap /checkupdate in the private chat to wake the
+  agent for an immediate check and report.
+- Revoke backup: before a chat is unpaired (or the bot is removed from a
+  group) its restorable data — alarms, group settings, safe config — is
+  written to a local backup first (never secrets). After the same owner
+  re-pairs, the agent offers to restore it; restoring needs the owner's
+  explicit yes plus the owner-confirmation tap, and merges without
+  duplicating alarms.
 - Local files can only be sent from an allowed folder (default ~/workspace).
 - Standard library only. CI runs on Python 3.12 (the tested version).
 
@@ -74,7 +82,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.7.0-dev"
+VERSION = "3.7.0"
 API_HOST = "api.telegram.org"
 ALLOWED_HOSTS = (API_HOST,)
 CRED_NAMES = ("custom.telegram",)
@@ -149,6 +157,16 @@ UPDATE_SNOOZE_SECONDS = 24 * 3600   # «بعدا یادآوری کن» -> next d
 UPDATE_NOTES_MAX = 700              # release-notes summary cap (chars)
 UPDATE_ARCHIVE_MAX = 32 * 1024 * 1024
 UPDATE_BACKUPS_KEEP = 3
+# Revoke backup/restore: a local backup is written BEFORE revoke (or a
+# bot-removed group cleanup) deletes a chat's alarms/settings. Retention
+# is bounded: the newest few per chat and a hard total cap, oldest first
+# out. Backups never contain secrets (no bot token, no relay secrets, no
+# pairing codes/hashes, no pending messages). Restoring needs the same
+# owner re-paired plus an explicit yes and the owner-confirmation tap.
+REVOKE_BACKUP_DIR = "revoke-backups"
+REVOKE_BACKUP_KEEP_PER_CHAT = 3
+REVOKE_BACKUP_KEEP_TOTAL = 20
+_REVOKE_BACKUP_ID_RE = re.compile(r"[0-9]{8}T[0-9]{6}-[0-9a-f]{8}\Z")
 RELAY_UPDATE_COMMAND = ("cd ~/browser-relay && git pull && "
                         "cd connectors/telegram/server-relay && npm install && "
                         "sudo systemctl restart muse-browser-relay")
@@ -2257,13 +2275,26 @@ def _require_owner_approval(args, op, payload, description,
             if not st.get("ever_paired"):
                 save_state(st)
                 return {"bootstrap": True}
+            if op in ("pair", "pair-link", "pair-confirm"):
+                # Recovery re-pairing after the last owner was revoked:
+                # there is no owner chat left to tap in, so pairing
+                # itself must stay possible or disconnecting would be
+                # permanent. The code/link is shown only in the Muse
+                # app conversation (the trust root), a typed code must
+                # still be sent from the chat, and a link tap still
+                # needs the owner's explicit app confirmation
+                # (pair-confirm --confirm). Every OTHER sensitive
+                # operation stays closed until an owner exists again.
+                save_state(st)
+                return {"bootstrap": True, "recovery": True}
             save_state(st)
             raise CliError(
                 "no paired owner private chat for confirmation", 4,
                 hint="This installation was paired before, so bootstrap is "
-                     "closed. Pair the owner's private chat again through "
-                     "the install/recovery flow; sensitive operations fail "
-                     "closed without an owner tap.")
+                     "closed for sensitive operations. Pair the owner's "
+                     "private chat again first (pair / pair-link still "
+                     "work for recovery); other sensitive operations "
+                     "fail closed without an owner tap.")
         confs = st.setdefault("owner_confirmations", {})
         if approval_id:
             rec = confs.get(approval_id)
@@ -2796,6 +2827,208 @@ def _forget_chat_stage3(st, cid):
         if r.get("chat_id") != cid}
 
 
+# --------------------------------------------------------------------------
+# revoke backup / restore
+# --------------------------------------------------------------------------
+# Config keys that may ride in a revoke backup. relay_url/relays are
+# deliberately excluded: relay records carry relay secrets, and a relay
+# address is server setup, not chat data — restoring a chat must never
+# resurrect or overwrite relay configuration.
+_REVOKE_BACKUP_CONFIG_KEYS = (
+    "rotate_after", "ack", "batch_wait", "batch_wait_text",
+    "batch_wait_media", "lease_seconds", "max_errors",
+    "memory_max_chars", "timezone", "group_rate_per_sender",
+    "group_rate_per_group", "rotation_warning", "notte_configured")
+
+
+def _revoke_backup_dir():
+    return _ensure_private_dir(os.path.join(state_dir(), REVOKE_BACKUP_DIR))
+
+
+def _revoke_backup_payload(st, cid, reason):
+    """The restorable data of chat `cid`, secret-free by construction:
+    only this chat's schedules, its group settings (mode/allowlist/role
+    tasks) and the safe config subset are copied. Pending messages, seen
+    files, pairing secrets, owner confirmations, the ledger, browser
+    sessions and every secret stay out. memory.md is global, not
+    chat-scoped, so only a reference is recorded — restore never
+    touches it."""
+    key = str(cid)
+    owner_id = (st.get("owner_of") or {}).get(key)
+    if owner_id is None and cid > 0:
+        owner_id = cid
+    group = None
+    if cid < 0:
+        role = (st.get("group_role") or {}).get(key) or {}
+        group = {
+            "mode": (st.get("group_mode") or {}).get(key),
+            "allowlist": list((st.get("group_allowlist") or {}).get(key)
+                              or []),
+            "role": role.get("role"),
+            "control_tasks": list(role.get("control_tasks") or []),
+        }
+    config = {k: copy.deepcopy((st.get("config") or {})[k])
+              for k in _REVOKE_BACKUP_CONFIG_KEYS
+              if k in (st.get("config") or {})}
+    return {
+        "schema": 1,
+        "chat_id": cid,
+        "owner_id": owner_id,
+        "reason": reason,
+        "schedules": copy.deepcopy(
+            [sc for sc in (st.get("schedules") or [])
+             if sc.get("chat_id") == cid]),
+        "group": group,
+        "config": config,
+        "memory": {"file": "memory.md", "chat_scoped": False},
+    }
+
+
+def _revoke_backup_summary(rec):
+    scheds = rec.get("schedules") or []
+    return {"id": rec.get("id"), "chat_id": rec.get("chat_id"),
+            "owner_id": rec.get("owner_id"),
+            "created_at": rec.get("created_at"),
+            "reason": rec.get("reason"),
+            "schedules": len(scheds),
+            "has_group_settings": bool(rec.get("group")),
+            "config_keys": sorted((rec.get("config") or {}).keys()),
+            "restored_at": rec.get("restored_at")}
+
+
+def _list_revoke_backups():
+    """All readable revoke backups, newest first. Unreadable or foreign
+    files are skipped, never trusted."""
+    d = os.path.join(state_dir(), REVOKE_BACKUP_DIR)
+    out_recs = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out_recs
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        bid = name[:-5]
+        if not _REVOKE_BACKUP_ID_RE.fullmatch(bid):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if (isinstance(rec, dict) and rec.get("schema") == 1
+                and rec.get("id") == bid
+                and _is_int(rec.get("chat_id"))
+                and _is_num(rec.get("created_at"))):
+            out_recs.append(rec)
+    out_recs.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+    return out_recs
+
+
+def _prune_revoke_backups():
+    """Bounded retention: newest REVOKE_BACKUP_KEEP_PER_CHAT per chat,
+    at most REVOKE_BACKUP_KEEP_TOTAL overall; the rest are deleted."""
+    recs = _list_revoke_backups()          # newest first
+    per_chat = {}
+    keep = []
+    for rec in recs:
+        cid = rec["chat_id"]
+        per_chat[cid] = per_chat.get(cid, 0) + 1
+        if per_chat[cid] <= REVOKE_BACKUP_KEEP_PER_CHAT:
+            keep.append(rec)
+    keep = keep[:REVOKE_BACKUP_KEEP_TOTAL]
+    keep_ids = {r["id"] for r in keep}
+    d = os.path.join(state_dir(), REVOKE_BACKUP_DIR)
+    for rec in recs:
+        if rec["id"] not in keep_ids:
+            try:
+                os.unlink(os.path.join(d, rec["id"] + ".json"))
+            except OSError:
+                pass
+
+
+def _write_revoke_backup(st, cid, reason):
+    """Write the backup for chat `cid` BEFORE anything is deleted and
+    return its summary. Raises CliError when the write fails, so a
+    revoke can fail closed instead of deleting without a backup."""
+    now = time.time()
+    stamp = datetime.fromtimestamp(now, tz=timezone.utc).strftime(
+        "%Y%m%dT%H%M%S")
+    bid = f"{stamp}-{secrets.token_hex(4)}"
+    rec = _revoke_backup_payload(st, cid, reason)
+    rec["id"] = bid
+    rec["created_at"] = now
+    rec["restored_at"] = None
+    d = _revoke_backup_dir()
+    try:
+        fd, tmp = tempfile.mkstemp(dir=d, prefix="revoke.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, os.path.join(d, bid + ".json"))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError as exc:
+        raise CliError(
+            "could not write the revoke backup; nothing was deleted", 5,
+            hint=f"Writing under {d} failed ({scrub(exc)}). Fix the state "
+                 "directory and run revoke again.")
+    _prune_revoke_backups()
+    log_event("revoke_backup_written", chat_id=cid, backup_id=bid,
+              schedules=len(rec["schedules"]))
+    return _revoke_backup_summary(rec)
+
+
+def _revoke_backup_offer(st, cid, uid=None):
+    """The newest backup that may be offered after chat `cid` re-paired,
+    or None. The backup's recorded owner must be the user who just
+    paired (or, for a group, still its owner): a stranger who pairs the
+    same chat is never offered — and can never restore — somebody
+    else's alarms and settings."""
+    if cid is None or cid not in st["allowed_chats"]:
+        return None
+    for rec in _list_revoke_backups():     # newest first
+        if rec["chat_id"] != cid:
+            continue
+        owner_id = rec.get("owner_id")
+        if uid is not None:
+            if owner_id is not None and owner_id != uid:
+                return None
+        elif owner_id is not None:
+            current = (st.get("owner_of") or {}).get(str(cid))
+            if current is None and cid > 0:
+                current = cid
+            if current != owner_id:
+                return None
+        summary = _revoke_backup_summary(rec)
+        summary["offer"] = (
+            "A revoke backup exists for this chat. Ask the owner in "
+            "Persian: «پشتیبان قبلی هست، برگردانمش؟» Restore ONLY on an "
+            "explicit yes, with `revoke-restore --id "
+            f"{rec['id']} --confirm --operation-id "
+            f"revoke-restore:{rec['id']}` (the owner-confirmation tap "
+            "is also required). On no, keep the backup: it stays "
+            "available via `revoke-backups` and can be deleted with "
+            "`revoke-backup-delete`. Never restore without the yes.")
+        return summary
+    return None
+
+
+def _schedule_identity(sc):
+    """Dedupe identity of an alarm: what it is, not its id. One-time
+    alarms include their moment; recurring ones their pattern (their
+    next_run moves, so it cannot be part of the identity)."""
+    base = (sc.get("kind"), sc.get("mode"), sc.get("chat_id"),
+            (sc.get("text") or "").strip())
+    if sc.get("kind") == "once":
+        return base + (round(float(sc.get("next_run") or 0)),)
+    return base + (sc.get("time_hm"), sc.get("weekday"),
+                   sc.get("month_day"), sc.get("calendar"),
+                   sc.get("interval_days"), sc.get("anchor_date"))
+
+
 def _migrate_chat(st, old_cid, new_cid):
     if old_cid == new_cid:
         return False
@@ -3214,6 +3447,18 @@ def _check_recent_paired(st, expected_salt=None):
     return cid
 
 
+def _paired_out(cid, via=None, uid=None):
+    """pair-wait success output, with the revoke-backup restore offer
+    attached when a backup for this chat and owner exists."""
+    body = {"ok": True, "paired_chat_ids": [cid]}
+    if via:
+        body["via"] = via
+    offer = _revoke_backup_offer(load_state(), cid, uid)
+    if offer:
+        body["revoke_backup"] = offer
+    out(body)
+
+
 def _pair_wait_failed():
     with state_lock():
         st = load_state()
@@ -3261,7 +3506,7 @@ def _pair_wait_via_watchman(deadline):
         cid = _check_recent_paired(st0)
         if cid is not None:
             _consume_last_paired()
-            out({"ok": True, "paired_chat_ids": [cid], "via": "watchman"})
+            _paired_out(cid, via="watchman")
             return
         _pair_wait_failed()
     salt0 = st0["pair"]["salt"] if st0["pair"] else None
@@ -3276,7 +3521,7 @@ def _pair_wait_via_watchman(deadline):
             if salt0 else None
         if cid is not None:
             _consume_last_paired()
-            out({"ok": True, "paired_chat_ids": [cid], "via": "watchman"})
+            _paired_out(cid, via="watchman")
             return
         added = [c for c in st["allowed_chats"] if c not in st0["allowed_chats"]]
         added += [int(k) for k, v in st["owner_of"].items()
@@ -3285,7 +3530,11 @@ def _pair_wait_via_watchman(deadline):
                   and int(k) not in added]
         if added:
             _consume_last_paired()
-            out({"ok": True, "paired_chat_ids": added, "via": "watchman"})
+            body = {"ok": True, "paired_chat_ids": added, "via": "watchman"}
+            offer = _revoke_backup_offer(st, added[0])
+            if offer:
+                body["revoke_backup"] = offer
+            out(body)
             return
         if not st["pair"] and not st.get("pair_link"):
             break
@@ -3317,7 +3566,7 @@ def cmd_pair_wait(a):
             cid = _check_recent_paired(st0)
             if cid is not None:
                 _consume_last_paired()
-                out({"ok": True, "paired_chat_ids": [cid]})
+                _paired_out(cid)
                 return
         while time.monotonic() < deadline:
             with state_lock():
@@ -3334,7 +3583,11 @@ def cmd_pair_wait(a):
             _effects([], natives, [], paired, "none")
             if paired:
                 _consume_last_paired()
-                out({"ok": True, "paired_chat_ids": paired})
+                body = {"ok": True, "paired_chat_ids": paired}
+                offer = _revoke_backup_offer(load_state(), paired[0])
+                if offer:
+                    body["revoke_backup"] = offer
+                out(body)
                 return
             with state_lock():
                 pend = _live_pair_pending(load_state())
@@ -3448,11 +3701,17 @@ def cmd_revoke(a):
         return
     _require_owner_approval(
         a, "revoke", payload,
-        f"قطع اتصال چت {cid} از ربات. پیام‌های در انتظار، تنظیمات گروه و "
-        "آلارم‌های همین چت هم حذف می‌شوند.", allow_group=True)
+        f"قطع اتصال چت {cid} از ربات. قبل از حذف، از آلارم‌ها و تنظیمات "
+        "همین چت پشتیبان محلی گرفته می‌شود تا بعد از وصل‌شدن دوباره "
+        "بشود برگرداندشان؛ پیام‌های در انتظار حذف می‌شوند.",
+        allow_group=True)
     with state_lock():
         st = load_state()
         existed = cid in st["allowed_chats"]
+        # Backup BEFORE anything is deleted; a failed write aborts the
+        # revoke (CliError) with the chat still fully paired.
+        backup = (_write_revoke_backup(st, cid, "revoke")
+                  if existed else None)
         st["allowed_chats"] = [c for c in st["allowed_chats"] if c != cid]
         st["held_notified"] = [c for c in st.get("held_notified", []) if c != cid]
         gone = [k for k, d in st["delivered"].items()
@@ -3472,13 +3731,245 @@ def cmd_revoke(a):
         _ledger_in_state(st, operation_id, "revoke", payload, {
             "revoked": existed, "allowed_chats": list(st["allowed_chats"]),
             "discarded_pending": len(gone),
-            "owner_removed": removed is not None})
+            "owner_removed": removed is not None,
+            "revoke_backup": backup})
         save_state(st)
     body = {"ok": True, "revoked": existed, "allowed_chats": st["allowed_chats"],
-            "discarded_pending": len(gone), "owner_removed": removed is not None}
+            "discarded_pending": len(gone), "owner_removed": removed is not None,
+            "revoke_backup": backup}
     if note:
         body["note"] = note
     out(body)
+
+
+def _load_revoke_backup(backup_id):
+    if not isinstance(backup_id, str) or not _REVOKE_BACKUP_ID_RE.fullmatch(
+            backup_id):
+        raise CliError("invalid revoke backup id", 2)
+    for rec in _list_revoke_backups():
+        if rec["id"] == backup_id:
+            return rec
+    raise CliError("revoke backup not found (it may have been pruned "
+                   "by retention or deleted)", 4)
+
+
+def _check_restore_allowed(st, rec):
+    """Restore is allowed only for the same chat, re-paired by the same
+    owner the backup was taken from. Anything else fails closed."""
+    cid = rec["chat_id"]
+    if cid not in st["allowed_chats"]:
+        raise CliError(
+            "that chat is not paired again yet; pair it first, then "
+            "restore", 4)
+    owner_id = rec.get("owner_id")
+    if owner_id is not None:
+        current = (st.get("owner_of") or {}).get(str(cid))
+        if current is None and cid > 0:
+            current = cid
+        if current != owner_id or owner_id not in _owner_ids(st):
+            raise CliError(
+                "this backup belongs to a different owner; it can only "
+                "be restored after that owner re-pairs the chat", 4)
+
+
+def cmd_revoke_backups(a):
+    recs = _list_revoke_backups()
+    out({"ok": True, "count": len(recs),
+         "backups": [_revoke_backup_summary(r) for r in recs],
+         "retention": f"newest {REVOKE_BACKUP_KEEP_PER_CHAT} per chat, "
+                      f"at most {REVOKE_BACKUP_KEEP_TOTAL} total"})
+
+
+def cmd_revoke_restore(a):
+    """Restore a revoke backup after the owner explicitly said yes.
+
+    Merge rules (documented in SKILL.md): alarms already present (same
+    identity) are not duplicated; one-time alarms whose moment passed
+    while disconnected are skipped and reported by text/time, never
+    fired late and never silently dropped; recurring alarms get their
+    next future run recomputed; group settings apply only to that
+    group while it is paired; safe config keys are restored, relay
+    configuration and secrets are never touched; memory.md is global
+    and is left alone. The backup file stays (marked restored) so a
+    repeat restore is a harmless no-op merge."""
+    require_confirm(a, {"action": "revoke-restore", "id": a.id,
+                        "effect": "Restore the alarms/settings saved "
+                                  "before revoke. Run only after the "
+                                  "owner explicitly said yes to "
+                                  "«پشتیبان قبلی هست، برگردانمش؟»."})
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"id": a.id}
+    done = _ledger_completed(operation_id, "revoke-restore", payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True))
+        return
+    rec = _load_revoke_backup(a.id)
+    _check_restore_allowed(load_state(), rec)
+    n_sched = len(rec.get("schedules") or [])
+    _require_owner_approval(
+        a, "revoke-restore", payload,
+        f"برگرداندن پشتیبان چت {rec['chat_id']}: {n_sched} آلارم"
+        + (" و تنظیمات گروه" if rec.get("group") else "")
+        + " و تنظیمات ذخیره‌شده برگردانده می‌شوند. آلارم تکراری ساخته "
+          "نمی‌شود و آلارم یک‌باره‌ای که وقتش گذشته باشد رد و گزارش "
+          "می‌شود.", allow_group=True)
+    now = time.time()
+    with state_lock():
+        st = load_state()
+        _check_restore_allowed(st, rec)
+        cid = rec["chat_id"]
+        # Config first: a restored timezone is what recurring alarms
+        # need for their next-run recomputation.
+        restored_config = []
+        for k in _REVOKE_BACKUP_CONFIG_KEYS:
+            if k in (rec.get("config") or {}):
+                st.setdefault("config", {})[k] = copy.deepcopy(
+                    rec["config"][k])
+                restored_config.append(k)
+        st["config"] = _normalize_config(st.get("config"), [])
+        tz = None
+        try:
+            tz = _get_tz(st)
+        except CliError:
+            tz = None
+        existing_ids = {sc["id"] for sc in st["schedules"]}
+        existing_keys = {_schedule_identity(sc) for sc in st["schedules"]}
+        restored, duplicates, expired, skipped = [], [], [], []
+        for raw in rec.get("schedules") or []:
+            if not isinstance(raw, dict) or raw.get("chat_id") != cid:
+                skipped.append({"text": str((raw or {}).get("text") or "")[:100],
+                                "reason": "not this chat's alarm"})
+                continue
+            sc = copy.deepcopy(raw)
+            if _schedule_identity(sc) in existing_keys:
+                duplicates.append(sc.get("text"))
+                continue
+            if sc.get("kind") == "once":
+                if not _is_num(sc.get("next_run")) or sc["next_run"] <= now:
+                    expired.append({"text": sc.get("text"),
+                                    "was_at": iso(sc.get("next_run"))})
+                    continue
+            elif _is_num(sc.get("next_run")) and sc["next_run"] <= now:
+                # Recurring alarm whose next run passed while away:
+                # recompute the next future run; never fire it late.
+                nxt = None
+                if tz is not None:
+                    try:
+                        nxt = _advance_schedule(sc, tz, now)
+                    except (CliError, ValueError, KeyError):
+                        nxt = None
+                if nxt is None:
+                    skipped.append({"text": sc.get("text"),
+                                    "reason": "could not recompute the "
+                                              "next run (timezone?)"})
+                    continue
+                sc["next_run"] = nxt
+                sc["fired_at"] = None
+            if len(st["schedules"]) >= SCHEDULE_MAX:
+                skipped.append({"text": sc.get("text"),
+                                "reason": f"schedule limit "
+                                          f"({SCHEDULE_MAX}) reached"})
+                continue
+            if not isinstance(sc.get("id"), str) or not sc["id"] \
+                    or sc["id"] in existing_ids:
+                sc["id"] = uuid.uuid4().hex[:12]
+                while sc["id"] in existing_ids:
+                    sc["id"] = uuid.uuid4().hex[:12]
+            # Validate through the same normalization live state gets:
+            # a tampered backup cannot inject a malformed schedule.
+            probe = copy.deepcopy(st)
+            probe["schedules"] = list(st["schedules"]) + [sc]
+            issues = []
+            probe = _normalize_state(probe, issues)
+            kept = [x for x in probe["schedules"] if x["id"] == sc["id"]]
+            if not kept:
+                skipped.append({"text": sc.get("text"),
+                                "reason": "invalid alarm record"})
+                continue
+            st["schedules"].append(kept[0])
+            existing_ids.add(sc["id"])
+            existing_keys.add(_schedule_identity(kept[0]))
+            restored.append({"id": sc["id"], "text": sc.get("text"),
+                             "kind": sc.get("kind"),
+                             "next_run": iso(kept[0].get("next_run"))})
+        group_restored = False
+        group = rec.get("group")
+        if group and cid < 0 and cid in st["allowed_chats"]:
+            key = str(cid)
+            if group.get("mode") in GROUP_MODES:
+                st.setdefault("group_mode", {})[key] = group["mode"]
+            st.setdefault("group_allowlist", {})[key] = _int_list(
+                group.get("allowlist") or [])
+            role = group.get("role")
+            st.setdefault("group_role", {})[key] = {
+                "role": role if role in ("qa", "control") else None,
+                "control_tasks": [t for t in
+                                  (group.get("control_tasks") or [])
+                                  if isinstance(t, str)][:50],
+                "awaiting_tasks": False, "awaiting_since": None}
+            group_restored = True
+        result = {"backup_id": rec["id"], "chat_id": cid,
+                  "restored_schedules": restored,
+                  "duplicates_skipped": duplicates,
+                  "expired_skipped": expired,
+                  "skipped": skipped,
+                  "group_settings_restored": group_restored,
+                  "config_restored": restored_config,
+                  "memory_touched": False}
+        _ledger_in_state(st, operation_id, "revoke-restore", payload,
+                         result)
+        save_state(st)
+    # Mark the backup restored (kept for retention; a repeat restore
+    # merges as a no-op). Best effort: the restore itself already saved.
+    try:
+        rec2 = dict(rec, restored_at=now)
+        path = os.path.join(_revoke_backup_dir(), rec["id"] + ".json")
+        fd, tmp = tempfile.mkstemp(dir=_revoke_backup_dir(),
+                                   prefix="revoke.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(rec2, fh, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError:
+        pass
+    log_event("revoke_backup_restored", chat_id=cid, backup_id=rec["id"],
+              restored=len(restored), expired=len(expired))
+    out(dict(result, ok=True))
+
+
+def cmd_revoke_backup_delete(a):
+    require_confirm(a, {"action": "revoke-backup-delete", "id": a.id,
+                        "effect": "Delete this revoke backup for good."})
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    payload = {"id": a.id}
+    done = _ledger_completed(operation_id, "revoke-backup-delete", payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True))
+        return
+    rec = _load_revoke_backup(a.id)
+    _require_owner_approval(
+        a, "revoke-backup-delete", payload,
+        f"حذف همیشگی پشتیبان چت {rec['chat_id']} "
+        f"({len(rec.get('schedules') or [])} آلارم). بعد از حذف دیگر "
+        "نمی‌شود برگرداندش.", allow_group=True)
+    path = os.path.join(_revoke_backup_dir(), rec["id"] + ".json")
+    try:
+        os.unlink(path)
+    except OSError as exc:
+        raise CliError(f"could not delete the backup: {scrub(exc)}", 5)
+    result = {"deleted_backup_id": rec["id"], "chat_id": rec["chat_id"]}
+    with state_lock():
+        st = load_state()
+        _ledger_in_state(st, operation_id, "revoke-backup-delete",
+                         payload, result)
+        save_state(st)
+    log_event("revoke_backup_deleted", chat_id=rec["chat_id"],
+              backup_id=rec["id"])
+    out(dict(result, ok=True))
 
 
 def cmd_poll(a):
@@ -6571,6 +7062,7 @@ BOT_COMMANDS = [
     {"command": "alarms", "description": "Show alarms (private, wakes Muse)"},
     {"command": "data", "description": "Get your Muse data bundle (private)"},
     {"command": "browser", "description": "Open the browser with screenshots (private, wakes Muse)"},
+    {"command": "checkupdate", "description": "Check for a new version (private, wakes Muse)"},
 ]
 # /openmebrowser and /closemebrowser are NOT in the base menu: they
 # appear only when a browser with a WebApp exists — at least one relay
@@ -6593,6 +7085,7 @@ BOT_COMMANDS_FA = [
     {"command": "alarms", "description": "آلارم‌ها و یادآورها"},
     {"command": "data", "description": "دریافت اطلاعات من"},
     {"command": "browser", "description": "باز کردن مرورگر"},
+    {"command": "checkupdate", "description": "بررسی نسخهٔ جدید"},
 ]
 OPENMEBROWSER_COMMAND_FA = {"command": "openmebrowser",
                            "description": "باز کردن مرورگر سرور"}
@@ -6613,7 +7106,7 @@ TOKEN_FRESH_SECONDS = TOKEN_TTL_SECONDS - TOKEN_MIN_REMAINING_SECONDS
 
 
 def _effective_bot_commands(st=None):
-    """The bot menu: the base 15 commands plus /openmebrowser and
+    """The bot menu: the base 16 commands plus /openmebrowser and
     /closemebrowser when a browser with a WebApp is configured — at
     least one relay, or Notte. The menu stays global (this bot has one
     owner): a per-chat scope would need a second sync path and could
@@ -6684,9 +7177,9 @@ NOTE_MAX_QUOTE_CHARS = 200
 USAGE_WEEKLY_THRESHOLDS = (20, 40, 60, 80, 95, 100)
 USAGE_TOKEN_THRESHOLDS = (95, 100)
 _OWNER_CMD_RE = re.compile(
-    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms|data|browser|openmebrowser|closemebrowser)(?:@(\w+))?(?:\s+(confirm))?$")
+    r"^/(start|status|stop|help|new|chats|events|memory|clear|used|task|alarms|data|browser|checkupdate|openmebrowser|closemebrowser)(?:@(\w+))?(?:\s+(confirm))?$")
 _MUSE_RE = re.compile(r"(?i)(?:^|(?<!\w))/muse(?:@(\w+))?(?!\w)")
-_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms", "data", "browser", "openmebrowser", "closemebrowser")
+_PRIVATE_ONLY_CMDS = ("memory", "chats", "events", "used", "new", "task", "alarms", "data", "browser", "checkupdate", "openmebrowser", "closemebrowser")
 _NATIVE_CMDS = ("start", "status", "stop", "help", "chats", "events", "memory", "clear", "openmebrowser", "closemebrowser")
 HELP_TEXT = (
     "Owner commands:\n"
@@ -6705,6 +7198,7 @@ HELP_TEXT = (
     "/alarms - show alarms (private chat only, wakes Muse)\n"
     "/data - get your Muse data bundle (private chat only; asks first, wakes Muse on yes)\n"
     "/browser - open the browser with screenshots (private chat only, wakes Muse)\n"
+    "/checkupdate - check for a new skill version now (private chat only, wakes Muse)\n"
     "/openmebrowser - open the live browser WebApp directly (private chat only, no Muse wake; only when a server browser or Notte is connected)\n"
     "/closemebrowser - close the live browser directly (private chat only, no Muse wake; only when a server browser or Notte is connected)"
 )
@@ -7406,6 +7900,16 @@ def _handle_member_event(st, mcm, natives, member_logs):
                 "actor_id": actor_id}))
     elif new_st in ("left", "kicked") and old_st not in ("left", "kicked"):
         existed = cid in st["allowed_chats"]
+        backup = None
+        if existed:
+            # Same backup as revoke, before the cleanup below. The bot
+            # is already out of the group, so a failed backup write
+            # cannot undo the removal — it is logged and the owner
+            # notice says honestly whether a backup was saved.
+            try:
+                backup = _write_revoke_backup(st, cid, "group_removed")
+            except CliError:
+                log_event("revoke_backup_failed", chat_id=cid)
         st["allowed_chats"] = [c for c in st["allowed_chats"] if c != cid]
         st["owner_of"].pop(str(cid), None)
         st["held_notified"] = [c for c in st.get("held_notified", []) if c != cid]
@@ -7421,7 +7925,8 @@ def _handle_member_event(st, mcm, natives, member_logs):
                             if i.get("chat_id") != cid}
         if existed:
             member_logs.append(("group_removed", {"chat_id": cid}))
-            natives.append(("group_removed", {"chat_id": cid, "title": title}))
+            natives.append(("group_removed", {
+                "chat_id": cid, "title": title, "backup": backup}))
 
 
 def _handle_internal_callback(st, m, natives):
@@ -8100,6 +8605,25 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     "msg": m, "n": 0, "until": 0, "arrived_at": now}
                 new.append(m)
                 continue
+            if cmd_name == "checkupdate":
+                # Owner private chat only (the private-only gate above
+                # already dropped group taps). The watchman acks
+                # natively with zero tokens («دارم بررسی می‌کنم…») and
+                # the tap wakes the agent, which runs the check and
+                # reports — see SKILL.md. A non-owner tap never gets
+                # here: cmd_name is only matched for the owner.
+                if not m["from_owner"] or m["chat_type"] != "private":
+                    private_only_ignored += 1
+                    continue
+                m["owner_command"] = "checkupdate"
+                m["check_update"] = {"chat_id": m["chat_id"]}
+                if native:
+                    natives.append(("checkupdate_ack",
+                                    {"chat_id": m["chat_id"]}))
+                st["delivered"][str(m["update_id"])] = {
+                    "msg": m, "n": 0, "until": 0, "arrived_at": now}
+                new.append(m)
+                continue
             if cmd_name and native and cmd_name in _NATIVE_CMDS:
                 if cmd_name == "clear":
                     cid = m["chat_id"]
@@ -8661,6 +9185,12 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
             continue
         if kind == "group_removed":
             notice = f"I was removed from group {m['title']} ({m['chat_id']}); its settings were cleared."
+            if m.get("backup"):
+                notice += (" از آلارم‌ها و تنظیمات گروه قبل از پاک‌شدن "
+                           "پشتیبان گرفتم؛ وقتی دوباره وصلش کنی، "
+                           "می‌پرسم برگردانمشان یا نه.")
+            else:
+                notice += " (پشتیبان گرفتن از تنظیماتش ممکن نشد.)"
             for oc in _owner_notify_chats(load_state()):
                 _say(oc, notice)
             continue
@@ -8733,6 +9263,9 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
         if kind == "data_yes":
             _clear_keyboard(m["chat_id"], m.get("message_id"))
             _say(m["chat_id"], "✅ باشه، دارم اطلاعاتت رو آماده می‌کنم…")
+            continue
+        if kind == "checkupdate_ack":
+            _say(m["chat_id"], "دارم بررسی می‌کنم… 🔍")
             continue
         if kind == "data_group_refused":
             _say(m["chat_id"],
@@ -12162,6 +12695,10 @@ def cmd_pair_confirm(a):
             del st["delivered"][k]
         result = {"paired_chat_ids": [pend["chat_id"]],
                   "user_id": pend["user_id"]}
+        offer = _revoke_backup_offer(st, pend["chat_id"],
+                                     pend["user_id"])
+        if offer:
+            result["revoke_backup"] = offer
         _ledger_in_state(st, operation_id, "pair-confirm", payload, result)
         save_state(st)
     log_event("pair_link_confirmed", user_id=pend["user_id"],
@@ -12369,12 +12906,20 @@ def _update_notify_text(version, notes, relay_infos):
     return "\n".join(lines)
 
 
-def _update_check(now=None, notify=True, force=False, dry_run=False):
+def _update_check(now=None, notify=True, force=False, dry_run=False,
+                  explicit=False):
     """One update check. Returns a report dict; sends the native notify
     only when `notify` and a newer, unsuppressed, unsnoozed version
     exists and the owner private chat is paired. Zero model tokens: this
     runs inside the watchman or from the CLI, never wakes the agent
-    except through the later double-confirm install tap."""
+    except through the later double-confirm install tap.
+
+    `explicit` is the owner tapping /checkupdate (the agent runs
+    `update-check --force --notify --explicit`): an explicit ask
+    overrides an earlier «خیر نصب نکن»/«بعدا یادآوری کن» for the NOTIFY
+    (installing still needs the two taps), and a version already
+    notified is notified again — unless a notify flow is already
+    pending, which is reported instead of duplicated."""
     now = time.time() if now is None else now
     with state_lock():
         st = load_state()
@@ -12438,11 +12983,18 @@ def _update_check(now=None, notify=True, force=False, dry_run=False):
             pend = None
         should_notify = bool(
             notify and available and pend is None
-            and upd.get("suppressed_version") != release["version"]
-            and not (upd.get("snoozed_version") == release["version"]
-                     and (upd.get("snooze_until") or 0) > now)
-            and not (upd.get("notified_version") == release["version"]
-                     and upd.get("snoozed_version") != release["version"]))
+            and (explicit
+                 or (upd.get("suppressed_version") != release["version"]
+                     and not (upd.get("snoozed_version")
+                              == release["version"]
+                              and (upd.get("snooze_until") or 0) > now)
+                     and not (upd.get("notified_version")
+                              == release["version"]
+                              and upd.get("snoozed_version")
+                              != release["version"]))))
+        report["pending_version"] = (pend or {}).get("version") if pend else None
+        report["suppressed_version"] = upd.get("suppressed_version")
+        report["snoozed_version"] = upd.get("snoozed_version")
         save_state(st)
     if should_notify:
         with state_lock():
@@ -12536,7 +13088,9 @@ def _maybe_daily_update_check(now=None):
 
 def cmd_update_check(a):
     report = _update_check(notify=bool(a.notify) and not a.dry_run,
-                           force=bool(a.force), dry_run=bool(a.dry_run))
+                           force=bool(a.force) or bool(a.explicit),
+                           dry_run=bool(a.dry_run),
+                           explicit=bool(a.explicit))
     out(report)
     if not report.get("ok"):
         sys.exit(1)
@@ -12985,6 +13539,11 @@ def build_parser():
                          "exists")
     sp.add_argument("--dry-run", action="store_true",
                     help="report only: no notify, no state change")
+    sp.add_argument("--explicit", action="store_true",
+                    help="the owner explicitly asked (/checkupdate): "
+                         "notify even if that version was declined, "
+                         "snoozed or already notified (a pending "
+                         "notify is reported, not duplicated)")
     add("update-status", cmd_update_status,
         "show update-check state (current/latest/pending)")
     sp = add("update-install", cmd_update_install,
@@ -12997,8 +13556,21 @@ def build_parser():
     sp.add_argument("--id", required=True)
     sp.add_argument("--seconds", type=int, default=60)
     add("chats", cmd_chats, "list paired chats")
-    sp = add("revoke", cmd_revoke, "unpair a chat")
+    sp = add("revoke", cmd_revoke, "unpair a chat (backs up its alarms/"
+             "settings first for a later restore)")
     chat(sp); approval(sp); operation(sp)
+    add("revoke-backups", cmd_revoke_backups,
+        "list local revoke backups (newest first)")
+    sp = add("revoke-restore", cmd_revoke_restore,
+             "restore a revoke backup after the owner said yes "
+             "(merge: no duplicate alarms, expired one-time alarms "
+             "skipped and reported)")
+    sp.add_argument("--id", required=True)
+    confirm(sp); approval(sp); operation(sp)
+    sp = add("revoke-backup-delete", cmd_revoke_backup_delete,
+             "delete a revoke backup for good")
+    sp.add_argument("--id", required=True)
+    confirm(sp); approval(sp); operation(sp)
 
     sp = add("poll", cmd_poll, "read new messages once (not while the watchman runs)")
     sp.add_argument("--wait", type=int, default=0, help="long-poll seconds (max 50)")

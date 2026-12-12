@@ -607,12 +607,12 @@ class TestOpenmebrowserNative(W):
 
     def test_menu_includes_openmebrowser_only_when_relay_configured(self):
         code, res, _ = self.run_cli("setcommands")
-        self.assertEqual((code, res["count"]), (0, 15))
+        self.assertEqual((code, res["count"]), (0, 16))
         self.assertNotIn("openmebrowser", res["commands"])
         self.assertNotIn("closemebrowser", res["commands"])
         self._configure()
         code, res, _ = self.run_cli("setcommands")
-        self.assertEqual((code, res["count"]), (0, 17))
+        self.assertEqual((code, res["count"]), (0, 18))
         self.assertIn("openmebrowser", res["commands"])
         self.assertIn("closemebrowser", res["commands"])
         set_calls = [b for m, b, _ in self.fake.calls
@@ -620,7 +620,7 @@ class TestOpenmebrowserNative(W):
         private = [b for b in set_calls
                    if b.get("scope", {}).get("type") == "all_private_chats"
                    and "language_code" not in b][-1]
-        self.assertEqual(len(private["commands"]), 17)
+        self.assertEqual(len(private["commands"]), 18)
         self.assertIn("openmebrowser", [c["command"]
                                     for c in private["commands"]])
         self.assertIn("closemebrowser", [c["command"]

@@ -56,7 +56,7 @@ test("health reports ok and chrome unavailable without Chrome", async () => {
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.ok, true);
-  assert.equal(body.version, "3.7.0-dev");
+  assert.equal(body.version, "3.7.0");
   assert.equal(body.chrome, false);
   // Row 18: /health is unauthenticated, so it reports no session
   // count — only liveness.

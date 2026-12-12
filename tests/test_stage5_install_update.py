@@ -320,14 +320,14 @@ class TestUpdateNotify(UpdateBase):
             self.assertLessEqual(len(data.encode()), 64)
 
     def test_no_notify_when_up_to_date_or_dev_ahead(self):
-        for version in ("3.6.1", "3.7.0-dev"):
+        for version in ("3.6.1", "3.7.0"):
             self.fake.sent.clear()
             report = self.check(version=version)
             self.assertFalse(report["update_available"], version)
             self.assertFalse(report["notified"], version)
             self.assertEqual(self.fake.sent, [], version)
-        report = self.check(version="3.7.0")
-        self.assertTrue(report["update_available"])  # release > dev
+        report = self.check(version="3.7.1")
+        self.assertTrue(report["update_available"])  # newer release
 
     def test_daily_gate_skips_second_check(self):
         self.check()
