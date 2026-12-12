@@ -617,11 +617,14 @@ class TestOpenmebrowserNative(W):
         self.assertIn("closemebrowser", res["commands"])
         set_calls = [b for m, b, _ in self.fake.calls
                      if m == "setMyCommands"]
-        self.assertEqual(len(set_calls[-1]["commands"]), 16)
+        private = [b for b in set_calls
+                   if b.get("scope", {}).get("type") == "all_private_chats"
+                   and "language_code" not in b][-1]
+        self.assertEqual(len(private["commands"]), 16)
         self.assertIn("openmebrowser", [c["command"]
-                                    for c in set_calls[-1]["commands"]])
+                                    for c in private["commands"]])
         self.assertIn("closemebrowser", [c["command"]
-                                     for c in set_calls[-1]["commands"]])
+                                     for c in private["commands"]])
 
 
 class TestClosemebrowserNative(W):

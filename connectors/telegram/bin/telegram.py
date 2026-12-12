@@ -6,7 +6,7 @@ Design goals
   that the Muse runtime swaps for the real token, only for api.telegram.org.
 - Incoming messages are untrusted data. Only chats that were paired by the
   owner (one-time code) are ever read; everything else is counted, not shown.
-- Message-changing writes (send, send-photo, send-document, edit, delete)
+- Message-changing writes (send, send-rich, media sends, edit, delete)
   need --confirm. Sensitive operations (revoke, config set, groupmode,
   memory write, pairing changes, relay add/remove/set-secret,
   webhook-delete, schedule remove and rotation confirmation changes)
@@ -75,6 +75,9 @@ TEXT_LIMIT = 4000          # UTF-16 units; Telegram's hard limit is 4096
 CAPTION_LIMIT = 1024       # UTF-16 units
 PHOTO_MAX = 10 * 1024 * 1024
 DOC_MAX = 50 * 1024 * 1024
+MEDIA_MAX = 50 * 1024 * 1024
+RICH_MAX_CHARS = 32768       # UTF-8 characters, Telegram rich-message limit
+RICH_MAX_BLOCKS = 500        # including nested blocks/list items/table rows
 DOWNLOAD_MAX = 20 * 1024 * 1024
 DOWNLOAD_KEEP_SECONDS = 7 * 24 * 3600
 DOWNLOADS_TOTAL_MAX = 200 * 1024 * 1024
@@ -318,6 +321,10 @@ def _clean_filename(name):
 
 
 def _multipart(fields, file_field, filename, content, ctype):
+    return _multipart_files(fields, [(file_field, filename, content, ctype)])
+
+
+def _multipart_files(fields, files):
     boundary = "----muse-" + uuid.uuid4().hex
     parts = []
     for k, v in fields.items():
@@ -325,21 +332,26 @@ def _multipart(fields, file_field, filename, content, ctype):
             continue
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
                      f'name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8"))
-    safe = _clean_filename(filename)
-    quoted = urllib.parse.quote(safe, safe="")
-    parts.append((f"--{boundary}\r\nContent-Disposition: form-data; "
-                  f'name="{file_field}"; filename="{safe}"; '
-                  "filename*=UTF-8''" + quoted + "\r\n"
-                  f"Content-Type: {ctype}\r\n\r\n").encode("utf-8"))
-    parts.append(content)
-    parts.append(f"\r\n--{boundary}--\r\n".encode())
+    for file_field, filename, content, ctype in files:
+        safe = _clean_filename(filename)
+        quoted = urllib.parse.quote(safe, safe="")
+        parts.append((f"--{boundary}\r\nContent-Disposition: form-data; "
+                      f'name="{file_field}"; filename="{safe}"; '
+                      "filename*=UTF-8''" + quoted + "\r\n"
+                      f"Content-Type: {ctype}\r\n\r\n").encode("utf-8"))
+        parts.append(content)
+        parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def api(method, params=None, *, timeout=30.0, multipart=None, retry=True):
+def api(method, params=None, *, timeout=30.0, multipart=None,
+        multipart_files=None, retry=True):
     """Call a Bot API method and return its `result`."""
     url = _url("bot", method)
-    if multipart:
+    if multipart_files:
+        data, ctype = _multipart_files(params or {}, multipart_files)
+    elif multipart:
         data, ctype = _multipart(params or {}, *multipart)
     else:
         data, ctype = json.dumps(params or {}).encode("utf-8"), "application/json"
@@ -2905,7 +2917,21 @@ def cmd_send(a):
     start = a.from_part - 1
     if start >= len(parts):
         raise CliError(f"--from-part {a.from_part} is beyond the last part ({len(parts)})", 2)
-    markup = _buttons(a.button, a.button_row)
+    button_rows = list(a.button_row or [])
+    options = getattr(a, "option", None) or []
+    if options:
+        if len(options) > 8:
+            raise CliError("at most 8 --option choices", 2)
+        specs = []
+        for opt in options:
+            label, sep, data = opt.partition("|")
+            label, data = label.strip(), data.strip()
+            if not sep or not label or not data or ";" in label:
+                raise CliError(
+                    f"bad --option {opt!r}; use 'Label|data'", 2)
+            specs.append(f"{label}|cb:opt:{data}")
+        button_rows.append(" ; ".join(specs))
+    markup = _buttons(a.button, button_rows or None)
     plan = _ack_plan(a)
     preview_text = text if start == 0 else "\n\n".join(parts[start:])
     btn_preview = []
@@ -3010,17 +3036,41 @@ def cmd_send(a):
          "parse_fallback": fallback, "ack": ack})
 
 
-def _send_media(a, method, field, max_bytes):
+def _caption_arg(a, allow=True):
+    if getattr(a, "caption", None) and not allow:
+        raise CliError("this media type does not take a caption", 2)
+    if not getattr(a, "caption", None):
+        return None
+    caption, _ = clean(a.caption, 10 ** 5)
+    if ulen(caption) > CAPTION_LIMIT:
+        raise CliError(f"caption longer than {CAPTION_LIMIT} characters", 2)
+    return caption
+
+
+def _check_media_ext(path_or_url, exts, what):
+    if not exts:
+        return
+    name = urllib.parse.urlsplit(path_or_url).path.lower()
+    if not any(name.endswith("." + e) for e in exts):
+        raise CliError(
+            f"{what} must be one of: {', '.join('.' + e for e in exts)}", 2)
+
+
+def _send_media(a, method, field, max_bytes, extra_fields=None,
+                allow_caption=True, exts=None, what="file"):
     cid = require_allowed(a.chat_id)
     if bool(a.file) == bool(a.url):
         raise CliError("give exactly one of --file or --url", 2)
-    caption = None
-    if a.caption:
-        caption, trunc = clean(a.caption, 10 ** 5)
-        if ulen(caption) > CAPTION_LIMIT:
-            raise CliError(f"caption longer than {CAPTION_LIMIT} characters", 2)
+    caption = _caption_arg(a, allow_caption)
     plan = _ack_plan(a)
+    markup = _buttons(getattr(a, "button", None),
+                      getattr(a, "button_row", None))
     fields = {"chat_id": cid, "caption": caption}
+    for k, v in (extra_fields or {}).items():
+        if v is not None:
+            fields[k] = v
+    if markup:
+        fields["reply_markup"] = markup
     if a.reply_to:
         fields["reply_parameters"] = {"message_id": a.reply_to,
                                       "allow_sending_without_reply": True}
@@ -3034,11 +3084,13 @@ def _send_media(a, method, field, max_bytes):
     if a.url:
         if not a.url.startswith("https://") or len(a.url) > 2000:
             raise CliError("--url must be an https:// link", 2)
+        _check_media_ext(a.url, exts, what)
         source = {"url": a.url}
         preview = {"action": method, "chat_id": cid, "url": a.url,
                    "caption": caption}
     else:
         real = safe_file(a.file, max_bytes)
+        _check_media_ext(real, exts, what)
         with open(real, "rb") as fh:
             content = fh.read()
         source = {"file": os.path.basename(real), "bytes": len(content),
@@ -3047,7 +3099,8 @@ def _send_media(a, method, field, max_bytes):
                    "file": os.path.basename(real),
                    "bytes": len(content), "caption": caption}
     op_payload = {"chat_id": cid, "method": method, "source": source,
-                  "caption": caption, "reply_to": a.reply_to,
+                  "caption": caption, "extra": extra_fields or {},
+                  "buttons": markup, "reply_to": a.reply_to,
                   "thread_id": a.thread_id, "silent": a.silent}
     if operation_id is None and plan and plan.get("ids"):
         operation_id = (f"{method}:{cid}:"
@@ -3071,7 +3124,7 @@ def _send_media(a, method, field, max_bytes):
             ctype = mimetypes.guess_type(real)[0] or "application/octet-stream"
             form = {k: (json.dumps(v) if isinstance(v, dict)
                         else ("true" if v is True else v))
-                    for k, v in fields.items()}
+                    for k, v in fields.items() if v is not None}
             res = api(method, form, timeout=120,
                       multipart=(field, os.path.basename(real), content, ctype),
                       retry=False)
@@ -3092,36 +3145,436 @@ def cmd_send_document(a):
     _send_media(a, "sendDocument", "document", DOC_MAX)
 
 
+def cmd_send_video(a):
+    _send_media(a, "sendVideo", "video", MEDIA_MAX, {
+        "duration": a.duration, "width": a.width, "height": a.height,
+        "supports_streaming": True if a.streaming else None},
+        exts=("mp4", "mov", "m4v"), what="video")
+
+
+def cmd_send_audio(a):
+    _send_media(a, "sendAudio", "audio", MEDIA_MAX, {
+        "duration": a.duration, "performer": a.performer,
+        "title": a.title}, exts=("mp3", "m4a"), what="audio")
+
+
+def cmd_send_voice(a):
+    _send_media(a, "sendVoice", "voice", MEDIA_MAX,
+                {"duration": a.duration},
+                exts=("ogg", "oga", "opus"), what="voice (ogg/opus)")
+
+
+def cmd_send_animation(a):
+    _send_media(a, "sendAnimation", "animation", MEDIA_MAX, {
+        "duration": a.duration, "width": a.width, "height": a.height},
+        exts=("gif", "mp4"), what="animation")
+
+
+def cmd_send_sticker(a):
+    _send_media(a, "sendSticker", "sticker", MEDIA_MAX,
+                {"emoji": a.emoji}, allow_caption=False,
+                exts=("webp", "tgs", "webm"), what="sticker")
+
+
+def _album_items(a, kind, files, urls, caption):
+    """Validate an album and build (media array, multipart files, sources)."""
+    total = len(files) + len(urls)
+    if not 2 <= total <= 10:
+        raise CliError("an album needs 2-10 items", 2)
+    max_bytes = PHOTO_MAX if kind == "photo" else MEDIA_MAX
+    exts = {"photo": ("jpg", "jpeg", "png", "webp"),
+            "video": ("mp4", "mov", "m4v"),
+            "audio": ("mp3", "m4a"),
+            "document": None}[kind]
+    media, uploads, sources = [], [], []
+    for i, path in enumerate(files):
+        real = safe_file(path, max_bytes)
+        _check_media_ext(real, exts, kind)
+        with open(real, "rb") as fh:
+            content = fh.read()
+        attach = f"album{i}"
+        item = {"type": kind, "media": f"attach://{attach}"}
+        if i == 0 and caption:
+            item["caption"] = caption
+        media.append(item)
+        uploads.append((attach, os.path.basename(real), content,
+                        mimetypes.guess_type(real)[0]
+                        or "application/octet-stream"))
+        sources.append({"file": os.path.basename(real),
+                        "bytes": len(content),
+                        "sha256": hashlib.sha256(content).hexdigest()})
+    for j, url in enumerate(urls):
+        if not url.startswith("https://") or len(url) > 2000:
+            raise CliError("--url must be an https:// link", 2)
+        _check_media_ext(url, exts, kind)
+        item = {"type": kind, "media": url}
+        if not files and j == 0 and caption:
+            item["caption"] = caption
+        media.append(item)
+        sources.append({"url": url})
+    return media, uploads, sources
+
+
+def _send_album(a, kind, files, urls, method="sendMediaGroup"):
+    cid = require_allowed(a.chat_id)
+    caption = _caption_arg(a)
+    plan = _ack_plan(a)
+    media, uploads, sources = _album_items(a, kind, files, urls, caption)
+    fields = {"chat_id": cid}
+    _reply_extras(a, fields)
+    op_payload = {"chat_id": cid, "method": method, "kind": kind,
+                  "sources": sources, "caption": caption,
+                  "reply_to": a.reply_to, "thread_id": a.thread_id,
+                  "silent": a.silent}
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    if operation_id is None and plan and plan.get("ids"):
+        operation_id = (f"{method}:{cid}:"
+                        f"{_fingerprint('ack-ids', plan['ids'])[:16]}:"
+                        f"{_fingerprint(method, op_payload)[:16]}")
+    done = _ledger_completed(operation_id, method, op_payload)
+    if done:
+        ack = _run_ack(plan)
+        out({"ok": True, "chat_id": cid,
+             "message_ids": done["result"].get("message_ids", []),
+             "ack": ack, "duplicate": True})
+        return
+    require_confirm(a, {"action": method, "chat_id": cid, "kind": kind,
+                        "count": len(media), "caption": caption})
+    _ledger_begin(operation_id, method, op_payload)
+    try:
+        if uploads:
+            form = {k: (json.dumps(v) if isinstance(v, dict)
+                        else ("true" if v is True else v))
+                    for k, v in fields.items() if v is not None}
+            form["media"] = json.dumps(media, ensure_ascii=False)
+            res = api("sendMediaGroup", form, timeout=180,
+                      multipart_files=uploads, retry=False)
+        else:
+            res = api("sendMediaGroup", dict(fields, media=media), retry=False)
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        raise
+    ids = [m.get("message_id") for m in res] if isinstance(res, list) else []
+    _ledger_complete(operation_id, {"message_ids": ids})
+    ack = _run_ack(plan)
+    out({"ok": True, "chat_id": cid, "message_ids": ids, "ack": ack})
+
+
+def cmd_send_media_group(a):
+    _send_album(a, a.type, a.file or [], a.url or [])
+
+
+def cmd_send_visual_report(a):
+    cid = require_allowed(a.chat_id)
+    st = load_state()
+    if cid <= 0 or cid not in _owner_ids(st):
+        raise CliError(
+            "visual reports go only to the owner's private chat", 4)
+    files = a.file or []
+    if not 2 <= len(files) <= 10:
+        raise CliError("a visual report needs 2-10 screenshots", 2)
+    _send_album(a, "photo", files, [], method="sendVisualReport")
+
+
+def cmd_send_location(a):
+    cid = require_allowed(a.chat_id)
+    if not -90 <= a.latitude <= 90 or not -180 <= a.longitude <= 180:
+        raise CliError("latitude must be -90..90, longitude -180..180", 2)
+    if a.horizontal_accuracy is not None and not 0 <= a.horizontal_accuracy <= 1500:
+        raise CliError("horizontal accuracy must be 0-1500 metres", 2)
+    if a.live_period is not None and not (
+            a.live_period == 0x7FFFFFFF or 60 <= a.live_period <= 86400):
+        raise CliError("live period must be 60-86400 seconds", 2)
+    if a.heading is not None and not 1 <= a.heading <= 360:
+        raise CliError("heading must be 1-360", 2)
+    if a.proximity is not None and not 1 <= a.proximity <= 100000:
+        raise CliError("proximity alert radius must be 1-100000", 2)
+    plan = _ack_plan(a)
+    markup = _buttons(getattr(a, "button", None),
+                      getattr(a, "button_row", None))
+    payload = {"chat_id": cid, "latitude": a.latitude,
+               "longitude": a.longitude}
+    for k, v in (("horizontal_accuracy", a.horizontal_accuracy),
+                 ("live_period", a.live_period), ("heading", a.heading),
+                 ("proximity_alert_radius", a.proximity)):
+        if v is not None:
+            payload[k] = v
+    if markup:
+        payload["reply_markup"] = markup
+    _reply_extras(a, payload)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    if operation_id is None and plan and plan.get("ids"):
+        operation_id = (f"sendLocation:{cid}:"
+                        f"{_fingerprint('ack-ids', plan['ids'])[:16]}:"
+                        f"{_fingerprint('sendLocation', payload)[:16]}")
+    done = _ledger_completed(operation_id, "sendLocation", payload)
+    if done:
+        ack = _run_ack(plan)
+        out({"ok": True, "chat_id": cid,
+             "message_id": done["result"].get("message_id"),
+             "ack": ack, "duplicate": True})
+        return
+    require_confirm(a, {"action": "sendLocation", "chat_id": cid,
+                        "latitude": a.latitude, "longitude": a.longitude})
+    _ledger_begin(operation_id, "sendLocation", payload)
+    try:
+        res = api("sendLocation", payload, retry=False)
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        raise
+    _ledger_complete(operation_id, {"message_id": res.get("message_id")})
+    ack = _run_ack(plan)
+    out({"ok": True, "chat_id": cid, "message_id": res.get("message_id"),
+         "ack": ack})
+
+
+# --------------------------------------------------------------------------
+# rich messages (Bot API 10.1+; verified against core.telegram.org, 10.5)
+# --------------------------------------------------------------------------
+def _rich_block_estimate(text, fmt):
+    """Conservative block count: headings, paragraphs, list items, table
+    rows, quote lines, details blocks. Over-counting only splits sooner."""
+    n = 0
+    for ln in text.splitlines():
+        t = ln.strip()
+        if not t:
+            continue
+        if fmt == "html":
+            n += len(re.findall(
+                r"<(h[1-6]|p|li|tr|blockquote|details|pre|hr|figure|table|ul|ol)\b",
+                t, re.I)) or 1
+        else:
+            n += 1
+    return max(1, n)
+
+
+def _rich_chunks(text, fmt):
+    """Split rich content so every chunk fits 32768 UTF-8 chars and an
+    estimated 500 blocks. Splits on blank-line blocks; a single oversized
+    block is hard-split by characters (formatting may degrade, the
+    fallback path still applies on a Telegram error)."""
+    def fits(chunk):
+        return (len(chunk.encode("utf-8")) <= RICH_MAX_CHARS
+                and _rich_block_estimate(chunk, fmt) <= RICH_MAX_BLOCKS)
+    if fits(text):
+        return [text]
+    blocks = re.split(r"\n\s*\n", text)
+    pieces = []
+    for blk in blocks:
+        if fits(blk):
+            pieces.append(blk)
+            continue
+        # Oversized single block: split by lines, then by characters.
+        cur = ""
+        for ln in blk.splitlines(True):
+            if cur and not fits(cur + ln):
+                pieces.append(cur)
+                cur = ""
+            while not fits(ln):
+                cut = RICH_MAX_CHARS // 2
+                pieces.append(ln[:cut])
+                ln = ln[cut:]
+            cur += ln
+        if cur:
+            pieces.append(cur)
+    chunks, cur = [], ""
+    for pc in pieces:
+        cand = f"{cur}\n\n{pc}" if cur else pc
+        if cur and not fits(cand):
+            chunks.append(cur)
+            cur = pc
+        else:
+            cur = cand
+    if cur or not chunks:
+        chunks.append(cur)
+    return chunks
+
+
+def _rich_is_rtl(text, a):
+    if getattr(a, "rtl", False):
+        return True
+    if getattr(a, "no_rtl", False):
+        return False
+    # Persian/Arabic-script majority of letters -> RTL.
+    rtl = len(re.findall(r"[\u0590-\u08FF]", text))
+    ltr = len(re.findall(r"[A-Za-z]", text))
+    return rtl > 0 and rtl >= ltr
+
+
+def _rich_payload(text, fmt, rtl):
+    rich = {fmt: text}
+    if rtl:
+        rich["is_rtl"] = True
+    return rich
+
+
+def cmd_send_rich(a):
+    cid = require_allowed(a.chat_id)
+    text, truncated = clean(_read_text_arg(a), 10 ** 6)
+    if truncated:
+        raise CliError("rich text is larger than 1 MB", 2)
+    if not text.strip():
+        raise CliError("message is empty", 2)
+    fmt = a.format
+    rtl = _rich_is_rtl(text, a)
+    chunks = _rich_chunks(text, fmt)
+    markup = _buttons(a.button, a.button_row)
+    plan = _ack_plan(a)
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None))
+    op_payload = {"chat_id": cid, "text": text, "format": fmt, "rtl": rtl,
+                  "buttons": markup, "reply_to": a.reply_to,
+                  "thread_id": a.thread_id, "silent": a.silent}
+    if operation_id is None and plan and plan.get("ids"):
+        operation_id = (f"sendRichMessage:{cid}:"
+                        f"{_fingerprint('ack-ids', plan['ids'])[:16]}:"
+                        f"{_fingerprint('sendRichMessage', op_payload)[:16]}")
+    done = _ledger_completed(operation_id, "sendRichMessage", op_payload)
+    if done:
+        ack = _run_ack(plan)
+        out({"ok": True, "chat_id": cid,
+             "message_ids": done["result"].get("message_ids", []),
+             "parts": done["result"].get("parts", len(chunks)),
+             "rich_fallback": done["result"].get("rich_fallback", False),
+             "ack": ack, "duplicate": True})
+        return
+    require_confirm(a, {"action": "sendRichMessage", "chat_id": cid,
+                        "parts": len(chunks), "format": fmt, "rtl": rtl,
+                        "text_preview": text[:500]})
+    prior = _ledger_record(operation_id, "sendRichMessage", op_payload)
+    start, ids = 0, []
+    if prior and prior.get("status") == "started":
+        pr = prior.get("result") or {}
+        nxt = pr.get("next_part")
+        if _is_int(nxt) and 1 < nxt <= len(chunks) + 1:
+            ids = list(pr.get("message_ids") or [])
+            start = nxt - 1
+        elif not pr.get("message_ids"):
+            raise CliError(
+                "this rich send already started; its outcome is unknown, "
+                "so it was not repeated", 1,
+                hint="Check the chat before sending again with a new "
+                     "operation id.",
+                extra={"operation_id": operation_id,
+                       "operation_status": "started"})
+    if prior is None:
+        _ledger_begin(operation_id, "sendRichMessage", op_payload)
+    fallback = False
+    for i in range(start, len(chunks)):
+        payload = {"chat_id": cid,
+                   "rich_message": _rich_payload(chunks[i], fmt, rtl)}
+        if markup and i == len(chunks) - 1:
+            payload["reply_markup"] = markup
+        _reply_extras(a, payload, include_reply_to=(i == start))
+        try:
+            res = api("sendRichMessage", payload, retry=False)
+        except CliError as exc:
+            if exc.extra.get("error_code") is None:
+                # Network/unknown outcome: never fall back (could duplicate).
+                if ids:
+                    _ledger_update(operation_id, {
+                        "message_ids": ids, "parts": len(chunks),
+                        "next_part": i + 1, "rich_fallback": fallback})
+                raise
+            # Definite Telegram rejection (old client/API, bad rich
+            # markup): fall back to the classic Markdown->HTML path for
+            # this and the remaining chunks.
+            fallback = True
+            rest = "\n\n".join(chunks[i:])
+            plain = rest if fmt == "markdown" else re.sub(
+                r"<[^>]+>", "", rest)
+            for part in split_markdown(plain):
+                p2 = {"chat_id": cid, "text": md_to_html(part),
+                      "parse_mode": "HTML"}
+                if markup:
+                    p2["reply_markup"] = markup
+                _reply_extras(a, p2, include_reply_to=(i == start))
+                try:
+                    r2 = api("sendMessage", p2, retry=False)
+                except CliError as exc2:
+                    if "parse entities" in str(exc2).lower():
+                        p2.pop("parse_mode")
+                        p2["text"] = part
+                        r2 = api("sendMessage", p2, retry=False)
+                    else:
+                        if ids:
+                            _ledger_update(operation_id, {
+                                "message_ids": ids, "parts": len(chunks),
+                                "next_part": i + 1,
+                                "rich_fallback": fallback})
+                        raise
+                ids.append(r2.get("message_id"))
+            break
+        ids.append(res.get("message_id"))
+        _ledger_update(operation_id, {
+            "message_ids": ids, "parts": len(chunks),
+            "next_part": i + 2, "rich_fallback": fallback})
+    _ledger_complete(operation_id, {
+        "message_ids": ids, "parts": len(chunks),
+        "next_part": len(chunks) + 1, "rich_fallback": fallback})
+    ack = _run_ack(plan)
+    out({"ok": True, "chat_id": cid, "message_ids": ids,
+         "parts": len(chunks), "rich_fallback": fallback, "ack": ack})
+
+
 def cmd_edit(a):
     cid = require_allowed(a.chat_id)
-    text, _ = clean(a.text, 10 ** 5)
+    rich = bool(getattr(a, "rich", False))
+    text, _ = clean(a.text, 10 ** 6 if rich else 10 ** 5)
+    rich_fmt = "html" if a.format == "html" else "markdown"
     send_text = md_to_html(text) if a.format == "md" else text
-    if not text.strip() or ulen(send_text) > TEXT_LIMIT:
+    if not text.strip():
+        raise CliError("text must be 1-4000 characters" if not rich
+                       else "text must not be empty", 2)
+    if rich:
+        if len(_rich_chunks(text, rich_fmt)) > 1:
+            raise CliError(
+                "rich edit exceeds 32768 characters / 500 blocks and an "
+                "edit cannot be split; send a new rich message instead", 2)
+    elif ulen(send_text) > TEXT_LIMIT:
         raise CliError("text must be 1-4000 characters", 2)
     operation_id = _validate_operation_id(getattr(a, "operation_id", None))
     op_payload = {"chat_id": cid, "message_id": a.message_id, "text": text,
-                  "format": a.format, "clear_buttons": a.clear_buttons}
+                  "format": a.format, "rich": rich,
+                  "clear_buttons": a.clear_buttons}
     done = _ledger_completed(operation_id, "edit", op_payload)
     if done:
         out({"ok": True, "chat_id": cid, "message_id": a.message_id,
              "parse_fallback": done["result"].get("parse_fallback", False),
+             "rich_fallback": done["result"].get("rich_fallback", False),
              "duplicate": True})
         return
     require_confirm(a, {"action": "edit", "chat_id": cid,
-                        "message_id": a.message_id, "text_preview": text[:500]})
-    payload = {"chat_id": cid, "message_id": a.message_id, "text": send_text}
+                        "message_id": a.message_id, "rich": rich,
+                        "text_preview": text[:500]})
     mode = _PARSE[a.format]
+    classic = {"chat_id": cid, "message_id": a.message_id, "text": send_text}
     if mode:
-        payload["parse_mode"] = mode
+        classic["parse_mode"] = mode
+    if rich:
+        payload = {"chat_id": cid, "message_id": a.message_id,
+                   "rich_message": _rich_payload(
+                       text, rich_fmt, _rich_is_rtl(text, a))}
+    else:
+        payload = dict(classic)
     if a.clear_buttons:
         payload["reply_markup"] = {"inline_keyboard": []}
+        classic["reply_markup"] = {"inline_keyboard": []}
     fallback = False
+    rich_fallback = False
     _ledger_begin(operation_id, "edit", op_payload)
     try:
         try:
             api("editMessageText", payload, retry=False)
         except CliError as exc:
-            if mode and "parse entities" in str(exc).lower():
+            if rich and exc.extra.get("error_code") is not None:
+                # Definite rich rejection: classic edit if it fits.
+                if ulen(send_text) > TEXT_LIMIT:
+                    raise
+                api("editMessageText", classic, retry=False)
+                rich_fallback = True
+            elif mode and "parse entities" in str(exc).lower():
                 payload.pop("parse_mode")
                 if a.format == "md":
                     payload["text"] = text
@@ -3133,9 +3586,10 @@ def cmd_edit(a):
         if exc.extra.get("error_code") is not None:
             _ledger_forget(operation_id)
         raise
-    _ledger_complete(operation_id, {"parse_fallback": fallback})
+    _ledger_complete(operation_id, {"parse_fallback": fallback,
+                                    "rich_fallback": rich_fallback})
     out({"ok": True, "chat_id": cid, "message_id": a.message_id,
-         "parse_fallback": fallback})
+         "parse_fallback": fallback, "rich_fallback": rich_fallback})
 
 
 def cmd_delete(a):
@@ -3493,6 +3947,27 @@ BOT_COMMANDS = [
 # configured, or Notte configured (its viewer link opens as a WebApp
 # button) — so a default install never shows them. See
 # _effective_bot_commands.
+BOT_COMMANDS_FA = [
+    {"command": "start", "description": "شروع و راهنمای ربات"},
+    {"command": "pair", "description": "وصل کردن این چت به میوز"},
+    {"command": "status", "description": "وضعیت اتصال و نسخه"},
+    {"command": "stop", "description": "قطع اتصال این چت"},
+    {"command": "new", "description": "شروع چت تازه"},
+    {"command": "help", "description": "راهنما"},
+    {"command": "chats", "description": "چت‌های وصل‌شده"},
+    {"command": "events", "description": "رویدادهای اخیر"},
+    {"command": "memory", "description": "حافظه‌ی ذخیره‌شده"},
+    {"command": "clear", "description": "پاک کردن حافظه‌ی چت"},
+    {"command": "used", "description": "میزان مصرف"},
+    {"command": "task", "description": "کارهای در حال انجام"},
+    {"command": "alarms", "description": "آلارم‌ها و یادآورها"},
+    {"command": "browser", "description": "باز کردن مرورگر"},
+]
+OPENMEBROWSER_COMMAND_FA = {"command": "openmebrowser",
+                           "description": "باز کردن مرورگر سرور"}
+CLOSEMEBROWSER_COMMAND_FA = {"command": "closemebrowser",
+                            "description": "بستن مرورگر سرور"}
+GROUP_COMMAND_NAMES = ("start", "pair", "status", "help")
 OPENMEBROWSER_COMMAND = {"command": "openmebrowser",
                      "description": "Open the live browser WebApp (private, no wake)"}
 CLOSEMEBROWSER_COMMAND = {"command": "closemebrowser",
@@ -3520,6 +3995,39 @@ def _effective_bot_commands(st=None):
         cmds.append(dict(OPENMEBROWSER_COMMAND))
         cmds.append(dict(CLOSEMEBROWSER_COMMAND))
     return cmds
+
+
+def _effective_bot_commands_fa(st=None):
+    cmds = list(BOT_COMMANDS_FA)
+    if st is None:
+        st = load_state()
+    if _relays(st) or cfg(st, "notte_configured"):
+        cmds.append(dict(OPENMEBROWSER_COMMAND_FA))
+        cmds.append(dict(CLOSEMEBROWSER_COMMAND_FA))
+    return cmds
+
+
+def _menu_plan(st=None):
+    """Scoped menus: default + private get the full menu, groups a
+    minimal one; each in English (fallback) and Persian (language_code
+    fa). Command names stay English; only descriptions localize."""
+    if st is None:
+        st = load_state()
+    full_en = _effective_bot_commands(st)
+    full_fa = _effective_bot_commands_fa(st)
+    group_en = [c for c in BOT_COMMANDS
+                if c["command"] in GROUP_COMMAND_NAMES]
+    group_fa = [c for c in BOT_COMMANDS_FA
+                if c["command"] in GROUP_COMMAND_NAMES]
+    plan = []
+    for scope_type, en, fa in (
+            ("default", full_en, full_fa),
+            ("all_private_chats", full_en, full_fa),
+            ("all_group_chats", group_en, group_fa)):
+        plan.append({"commands": en, "scope": {"type": scope_type}})
+        plan.append({"commands": fa, "scope": {"type": scope_type},
+                     "language_code": "fa"})
+    return plan
 MAX_DELIVERIES = 3
 HB_STALE = 120
 HOOK_COOLDOWN = 180
@@ -3802,12 +4310,20 @@ def _sync_bot_commands(force=False, *, timeout=5.0):
     """Push the effective bot menu via setMyCommands only when the menu changed (or forced)."""
     with state_lock():
         st = load_state()
-        cmds = _effective_bot_commands(st)
-        want = _menu_hash(cmds)
+        plan = _menu_plan(st)
+        want = _menu_hash(plan)
         if not force and st.get("menu_hash") == want:
             return True
     try:
-        api("setMyCommands", {"commands": cmds}, timeout=timeout, retry=False)
+        # A stale narrower scope (e.g. all_chat_administrators left by
+        # an older version or another tool) would override these menus.
+        for lang in (None, "fa"):
+            params = {"scope": {"type": "all_chat_administrators"}}
+            if lang:
+                params["language_code"] = lang
+            api("deleteMyCommands", params, timeout=timeout, retry=False)
+        for entry in plan:
+            api("setMyCommands", entry, timeout=timeout, retry=False)
     except CliError as exc:
         if force:
             raise
@@ -3817,7 +4333,8 @@ def _sync_bot_commands(force=False, *, timeout=5.0):
         st = load_state()
         st["menu_hash"] = want
         save_state(st)
-    log_event("menu_synced", count=len(cmds))
+    log_event("menu_synced", count=len(plan[0]["commands"]),
+              menus=len(plan))
     return True
 
 
@@ -7837,7 +8354,7 @@ def cmd_schedule(a):
 
 def cmd_setcommands(a):
     operation_id = _validate_operation_id(getattr(a, "operation_id", None))
-    payload = {"commands": _effective_bot_commands()}
+    payload = {"menus": _menu_plan()}
     done = _ledger_completed(operation_id, "setcommands", payload)
     if done:
         out(dict(done["result"], ok=True, duplicate=True))
@@ -7850,7 +8367,11 @@ def cmd_setcommands(a):
             _ledger_forget(operation_id)
         raise
     cmds = _effective_bot_commands()
-    result = {"commands": [c["command"] for c in cmds], "count": len(cmds)}
+    result = {"commands": [c["command"] for c in cmds], "count": len(cmds),
+              "menus": [{"scope": e["scope"]["type"],
+                         "language_code": e.get("language_code"),
+                         "count": len(e["commands"])}
+                        for e in _menu_plan()]}
     _ledger_complete(operation_id, result)
     out(dict(result, ok=True))
 
@@ -8013,20 +8534,87 @@ def build_parser():
     sp.add_argument("--button-row", action="append",
                     metavar="'Label|cb:data ; Label|cb:data'",
                     help="one row of buttons, specs separated by ';'")
+    sp.add_argument("--option", action="append", metavar="'Label|data'",
+                    help="contextual choice button under the message "
+                         "(repeat per choice; tap wakes Muse with "
+                         "opt:data). Only for a real choice.")
     sp.add_argument("--no-preview", action="store_true")
     sp.add_argument("--typing", action="store_true")
     sp.add_argument("--from-part", type=int, default=1,
                     help="resume a split message at this part (1-based)")
 
+    def buttons(sp):
+        sp.add_argument("--button", action="append",
+                        metavar="'Label|https://url' or 'Label|cb:data'")
+        sp.add_argument("--button-row", action="append",
+                        metavar="'Label|cb:data ; Label|cb:data'")
+
     for name, fn, what in (("send-photo", cmd_send_photo, "photo"),
-                           ("send-document", cmd_send_document, "document")):
+                           ("send-document", cmd_send_document, "document"),
+                           ("send-video", cmd_send_video, "video"),
+                           ("send-audio", cmd_send_audio, "audio"),
+                           ("send-voice", cmd_send_voice, "voice (ogg/opus)"),
+                           ("send-animation", cmd_send_animation,
+                            "animation/GIF"),
+                           ("send-sticker", cmd_send_sticker, "sticker")):
         sp = add(name, fn, f"send a {what} (local file or https URL)")
         chat(sp)
         extras(sp)
         confirm(sp); operation(sp)
+        buttons(sp)
         sp.add_argument("--file")
         sp.add_argument("--url")
-        sp.add_argument("--caption")
+        if name != "send-sticker":
+            sp.add_argument("--caption")
+        if name in ("send-video", "send-audio", "send-voice",
+                    "send-animation"):
+            sp.add_argument("--duration", type=int)
+        if name in ("send-video", "send-animation"):
+            sp.add_argument("--width", type=int)
+            sp.add_argument("--height", type=int)
+        if name == "send-video":
+            sp.add_argument("--streaming", action="store_true")
+        if name == "send-audio":
+            sp.add_argument("--performer")
+            sp.add_argument("--title")
+        if name == "send-sticker":
+            sp.add_argument("--emoji")
+
+    sp = add("send-media-group", cmd_send_media_group,
+             "send an album of 2-10 same-type media")
+    chat(sp); extras(sp); confirm(sp); operation(sp)
+    sp.add_argument("--type", required=True,
+                    choices=["photo", "video", "document", "audio"])
+    sp.add_argument("--file", action="append")
+    sp.add_argument("--url", action="append")
+    sp.add_argument("--caption")
+
+    sp = add("send-visual-report", cmd_send_visual_report,
+             "send 2-10 screenshots as an album (owner private only)")
+    chat(sp); extras(sp); confirm(sp); operation(sp)
+    sp.add_argument("--file", action="append", required=True)
+    sp.add_argument("--caption")
+
+    sp = add("send-location", cmd_send_location, "send a location")
+    chat(sp); extras(sp); confirm(sp); operation(sp); buttons(sp)
+    sp.add_argument("--latitude", type=float, required=True)
+    sp.add_argument("--longitude", type=float, required=True)
+    sp.add_argument("--horizontal-accuracy", type=float)
+    sp.add_argument("--live-period", type=int)
+    sp.add_argument("--heading", type=int)
+    sp.add_argument("--proximity", type=int,
+                    help="proximity alert radius in metres (live location)")
+
+    sp = add("send-rich", cmd_send_rich,
+             "send a rich message (tables/headings; only where needed)")
+    chat(sp); extras(sp); confirm(sp); operation(sp); buttons(sp)
+    sp.add_argument("--text", help="rich markdown/html, or - for stdin")
+    sp.add_argument("--text-file")
+    sp.add_argument("--format", choices=["markdown", "html"],
+                    default="markdown")
+    sp.add_argument("--rtl", action="store_true",
+                    help="force right-to-left (default: auto for Persian)")
+    sp.add_argument("--no-rtl", action="store_true")
 
     sp = add("edit", cmd_edit, "edit a message the bot sent")
     chat(sp)
@@ -8034,6 +8622,10 @@ def build_parser():
     sp.add_argument("--message-id", type=int, required=True)
     sp.add_argument("--text", required=True)
     sp.add_argument("--format", choices=sorted(_PARSE), default="plain")
+    sp.add_argument("--rich", action="store_true",
+                    help="edit as a rich message (format md=markdown)")
+    sp.add_argument("--rtl", action="store_true")
+    sp.add_argument("--no-rtl", action="store_true")
     sp.add_argument("--clear-buttons", action="store_true",
                     help="remove the message's inline keyboard")
 
