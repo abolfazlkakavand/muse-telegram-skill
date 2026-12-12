@@ -271,6 +271,12 @@ look — never paste the relay secret in chat.
    the button again with a fresh token, no Muse wake.)
 4. **Password typing:** open a login page and type the password in the
    WebApp — it goes straight to the browser, never through chat.
+5. **Dashboard:** tap `/panel` in the bot's private chat — a
+   «📊 پنل وضعیت» button opens the mini-app dashboard on the same
+   subdomain/port (path `/panel`): connection, usage, alarms
+   (Jalali), browser state and versions, with a refresh button.
+   Snapshot only, zero tokens. (Relay older than 3.8.0? The bot
+   says the relay must be updated first — see Day-to-day.)
 
 **Browser controls:** the WebApp works like a desktop browser. The top
 row is a tab strip — tap a tab to switch to it, × to close it, ＋ to
@@ -401,6 +407,9 @@ sudo journalctl -u muse-browser-relay -n 50  # recent logs
   real accounts.
 - The Chrome profile (logins) lives in `chrome-profile/` next to
   `server.js`; it survives relay restarts.
+- A relay restart also clears the dashboard snapshot/panel token
+  (in-memory): tap `/panel` again (or wait for the watchman's next
+  snapshot push) and it is back.
 - A relay restart loses open sessions (in-memory) and stops Chrome
   with them: Chrome is a child of the relay process, so stopping the
   service stops Chrome too, and the relay closes Chrome when it

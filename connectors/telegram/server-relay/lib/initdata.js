@@ -43,8 +43,12 @@ function safeEqualHex(a, b) {
 // SHA256(bot token): that is the login-widget scheme and does not
 // verify a Mini App initData.
 // ownerId: expected Telegram user id as a string, or "" to skip the binding.
+// maxAgeMs: replay window for auth_date (default 24h, the WebApp
+// socket's window; the panel passes a tighter 1h).
 // Returns { ok: true, user } or { ok: false, reason }.
-export function verifyInitData(initData, secretKeyHex, ownerId, nowMs = Date.now()) {
+export function verifyInitData(initData, secretKeyHex, ownerId,
+                               nowMs = Date.now(),
+                               maxAgeMs = MAX_AUTH_AGE_MS) {
   if (typeof initData !== "string" || !initData) {
     return { ok: false, reason: "missing initData" };
   }
@@ -74,7 +78,7 @@ export function verifyInitData(initData, secretKeyHex, ownerId, nowMs = Date.now
   }
   const authDate = Number(params.get("auth_date") || "0");
   if (!Number.isFinite(authDate) || authDate <= 0
-      || (nowMs - authDate * 1000) > MAX_AUTH_AGE_MS
+      || (nowMs - authDate * 1000) > maxAgeMs
       || (authDate * 1000 - nowMs) > 5 * 60 * 1000) {
     return { ok: false, reason: "stale auth_date" };
   }
