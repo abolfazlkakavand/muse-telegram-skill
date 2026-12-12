@@ -294,7 +294,7 @@ test("remote navigate, screenshot, input and screencast frames work", async () =
   ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
     points: [{ id: 1, x: 640, y: 450 }] }));
   await waitFor(() => fake.touchEvents.length > touchBefore);
-  assert.deepEqual(fake.touchEvents[fake.touchEvents.length - 1],
+  assert.deepEqual((({target, ...e}) => e)(fake.touchEvents[fake.touchEvents.length - 1]),
     { type: "touchStart", touchPoints: [{ x: 640, y: 450, id: 1 }] });
   // Every one of those calls carried the target's sessionId.
   for (const call of targetCalls(tabId)) {

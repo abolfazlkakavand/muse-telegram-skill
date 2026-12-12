@@ -94,7 +94,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.8.3"
+VERSION = "3.8.4"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»

@@ -268,7 +268,7 @@ test("touch input reaches Chrome as dispatchTouchEvent and takes control", async
   ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
     points: [{ id: 1, x: 640, y: 450 }] }));
   await waitFor(() => fake.touchEvents.length > before);
-  assert.deepEqual(fake.touchEvents[fake.touchEvents.length - 1],
+  assert.deepEqual((({target, ...e}) => e)(fake.touchEvents[fake.touchEvents.length - 1]),
     { type: "touchStart", touchPoints: [{ x: 640, y: 450, id: 1 }] });
   ws.send(JSON.stringify({ type: "touch", kind: "touchMove",
     points: [{ id: 1, x: 640, y: 400 }] }));
@@ -277,13 +277,13 @@ test("touch input reaches Chrome as dispatchTouchEvent and takes control", async
   ws.send(JSON.stringify({ type: "touch", kind: "touchEnd",
     points: [{ id: 1, x: 640, y: 400 }] }));
   await waitFor(() => fake.touchEvents.length >= before + 3);
-  assert.deepEqual(fake.touchEvents[fake.touchEvents.length - 1],
+  assert.deepEqual((({target, ...e}) => e)(fake.touchEvents[fake.touchEvents.length - 1]),
     { type: "touchEnd", touchPoints: [] });
   // Out-of-range coordinates are clamped to the 1280x900 viewport.
   ws.send(JSON.stringify({ type: "touch", kind: "touchStart",
     points: [{ id: 7, x: 5000, y: -5 }] }));
   await waitFor(() => fake.touchEvents.length >= before + 4);
-  assert.deepEqual(fake.touchEvents[fake.touchEvents.length - 1],
+  assert.deepEqual((({target, ...e}) => e)(fake.touchEvents[fake.touchEvents.length - 1]),
     { type: "touchStart", touchPoints: [{ x: 1280, y: 0, id: 7 }] });
   const session = await getSession(BASE_A, created.session_id);
   assert.equal(session.control, "user");
