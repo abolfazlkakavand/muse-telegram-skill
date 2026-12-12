@@ -304,7 +304,8 @@ class TestMessageKinds(W):                                 # 5, 42, 39, 27
     def unsupported(self, uid, chat, sender=None):
         u = msg(uid, chat, "", sender=sender)
         u["message"].pop("text")
-        u["message"]["poll"] = {"id": "p"}
+        # Stage 3 made poll messages supported; dice stays unsupported.
+        u["message"]["dice"] = {"emoji": "🎲", "value": 3}
         return u
 
     def test_unsupported_message_does_not_wake_muse(self):

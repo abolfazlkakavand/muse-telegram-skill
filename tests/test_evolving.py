@@ -23,22 +23,28 @@ class TestMessageKinds(W):
     def test_edits_are_only_requested_when_asked_for(self):
         # Item 34: live watchman always requests edited_message (to update
         # unacked messages in place), while manual poll only asks when flagged.
+        # Stage 3: both also request poll/poll_answer so smart-poll votes
+        # are collected; manual poll still never takes callback taps.
         self.pair()
         self.watch()
         last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
         self.assertEqual(
             last["allowed_updates"],
-            ["message", "edited_message", "callback_query", "my_chat_member"])
+            ["message", "edited_message", "callback_query", "my_chat_member",
+             "poll", "poll_answer"])
         self.run_cli("poll")
         last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
-        self.assertEqual(last["allowed_updates"], ["message"])
+        self.assertEqual(last["allowed_updates"],
+                         ["message", "my_chat_member", "poll", "poll_answer"])
         edited = msg(10, 111, "fixed")
         edited["edited_message"] = edited.pop("message")
         self.fake.updates.append(edited)
         _, r, _ = self.run_cli("poll", "--include-edited")
         self.assertTrue(r["messages"][0]["edited"])
         last = [b for m, b, _ in self.fake.calls if m == "getUpdates"][-1]
-        self.assertEqual(last["allowed_updates"], ["message", "edited_message"])
+        self.assertEqual(last["allowed_updates"],
+                         ["message", "edited_message", "my_chat_member",
+                          "poll", "poll_answer"])
 
 
 class TestOwnerlessGroup(W):
