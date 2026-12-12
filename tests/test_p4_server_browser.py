@@ -603,12 +603,14 @@ class TestOpenmebrowserNative(W):
         self.assertTrue(any("باز نیست" in (s.get("text") or "")
                             for s in self.fake.sent))
 
-    def test_relay_not_configured_says_it_is_not_connected(self):
+    def test_relay_not_configured_says_no_browser_open(self):
+        # No session recorded at all: the honest line is that no
+        # browser is open (multi-browser, 2026-12-12).
         code, res = self._tap_openmebrowser()
         self.assertEqual(code, 0)
         self.assertEqual(res["event"], "idle")
         self.assertIsNone(self._sent_button_url())
-        self.assertTrue(any("وصل نیست" in (s.get("text") or "")
+        self.assertTrue(any("مرورگری باز نیست" in (s.get("text") or "")
                             for s in self.fake.sent))
 
     def test_openmebrowser_in_a_group_is_ignored(self):
@@ -710,12 +712,12 @@ class TestClosemebrowserNative(W):
         self.assertTrue(any("باز نیست" in (s.get("text") or "")
                             for s in self.fake.sent))
 
-    def test_close_with_relay_not_configured_says_it_is_not_connected(self):
+    def test_close_with_relay_not_configured_says_no_browser_open(self):
         code, res = self._tap_closemebrowser()
         self.assertEqual(code, 0)
         self.assertEqual(res["event"], "idle")
         self.assertFalse(any("/close" in p for _, p, _, _ in _RelayHandler.seen))
-        self.assertTrue(any("وصل نیست" in (s.get("text") or "")
+        self.assertTrue(any("مرورگری باز نیست" in (s.get("text") or "")
                             for s in self.fake.sent))
 
     def test_close_when_relay_says_404_clears_state_anyway(self):
@@ -788,13 +790,18 @@ class TestRow53ClearClearsActiveBrowser(W):
         self.assertIsNone(tg.load_state()["active_browser"]["kind"])
         self.assertIsNone(tg.load_state()["server_browser"]["session_id"])
 
-    def test_server_clear_clears_nofte_live_pointer(self):
-        # A Notte-live browser runs on the relay session: closing the
-        # relay session closes it too, so its pointer must go as well.
+    def test_server_clear_keeps_notte_live_pointer(self):
+        # Multi-browser: Notte-live has its OWN relay slot, so
+        # clearing the own-server session never touches Notte.
         self._set_server_session()
+        self._set_nofte_session()
         self._set_active("--kind", "notte", "--notte-mode", "live")
         self.run_cli("server-browser", "clear")
-        self.assertIsNone(tg.load_state()["active_browser"]["kind"])
+        ab = tg.load_state()["active_browser"]
+        self.assertEqual((ab["kind"], ab["notte_mode"]),
+                         ("notte", "live"))
+        self.assertEqual(tg.load_state()["notte_browser"]["session_id"],
+                         "n-1")
 
     def test_server_clear_keeps_nofte_shot_pointer(self):
         # A Notte screenshots session does not run on the relay: it

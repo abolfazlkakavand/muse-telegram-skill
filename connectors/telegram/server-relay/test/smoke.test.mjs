@@ -56,7 +56,7 @@ test("health reports ok and chrome unavailable without Chrome", async () => {
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.ok, true);
-  assert.equal(body.version, "3.8.2");
+  assert.equal(body.version, "3.8.3");
   assert.equal(body.chrome, false);
   // Row 18: /health is unauthenticated, so it reports no session
   // count — only liveness.
@@ -111,6 +111,29 @@ test("WebApp page and client script are served", async () => {
   const js = await fetch(`${BASE}/app/app.js`);
   assert.equal(js.status, 200);
   assert.match(await js.text(), /WebSocket/);
+});
+
+test("static files revalidate with ETag and ship gzipped", async () => {
+  // Slow-open fix (2026-12-12): app.js was re-downloaded in full,
+  // uncompressed, on every WebApp open behind the Telegram splash.
+  const first = await fetch(`${BASE}/app/app.js`);
+  assert.equal(first.status, 200);
+  const etag = first.headers.get("etag");
+  assert.ok(etag, "ETag present");
+  await first.text();
+  const again = await fetch(`${BASE}/app/app.js`, {
+    headers: { "If-None-Match": etag },
+  });
+  assert.equal(again.status, 304);
+  const gz = await fetch(`${BASE}/app/app.js`, {
+    headers: { "Accept-Encoding": "gzip" },
+  });
+  assert.equal(gz.status, 200);
+  assert.equal(gz.headers.get("content-encoding"), "gzip");
+  assert.match(await gz.text(), /WebSocket/);
+  const page = await (await fetch(`${BASE}/app/`)).text();
+  assert.match(page, /<script defer src="https:\/\/telegram\.org/);
+  assert.match(page, /<script defer src="app\.js">/);
 });
 
 test("security headers are present on API and WebApp responses", async () => {

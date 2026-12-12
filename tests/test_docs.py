@@ -142,9 +142,9 @@ class TestDocs(unittest.TestCase):
         self.assertEqual(len(cmds), 16)
         self.assertEqual(
             cmds,
-            ["start", "pair", "status", "stop", "new", "help",
-             "chats", "events", "memory", "clear", "used", "task", "alarms",
-             "data", "browser", "checkupdate"])
+            ["start", "help", "status", "used", "task", "alarms",
+             "browser", "new", "stop", "clear", "memory", "data",
+             "chats", "events", "checkupdate", "pair"])
         for doc in ("README.md", os.path.join("connectors", "telegram", "SKILL.md")):
             text = read(doc)
             for cmd in cmds + ["openmebrowser", "closemebrowser", "panel"]:
@@ -164,12 +164,13 @@ class TestDocs(unittest.TestCase):
             [c["command"]
              for c in tg._effective_bot_commands(
                  {"config": {"relay_url": "https://browser.example.com"}})],
-            cmds + ["openmebrowser", "closemebrowser", "panel"])
+            cmds[:7] + ["openmebrowser", "closemebrowser", "panel"]
+            + cmds[7:])
         self.assertEqual(
             [c["command"]
              for c in tg._effective_bot_commands(
                  {"config": {"notte_configured": True}})],
-            cmds + ["openmebrowser", "closemebrowser"])
+            cmds[:7] + ["openmebrowser", "closemebrowser"] + cmds[7:])
 
     def test_phase_c_docs_cover_schedules_groups_md_callbacks_and_used(self):
         skill = read("connectors", "telegram", "SKILL.md")

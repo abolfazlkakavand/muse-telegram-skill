@@ -79,7 +79,7 @@ Full install steps for Ubuntu 24 over Termius SSH are in
 `../docs/server-browser-setup.md`.
 
 `GET /health` is unauthenticated liveness only and returns
-`{"ok":true,"version":"3.8.2","chrome":...}` — no secret, no session
+`{"ok":true,"version":"3.8.3","chrome":...}` — no secret, no session
 count. The skill's `doctor` reads it (without sending the relay secret)
 to show which relay build is actually running; an older relay without
 `version`, or an unreachable relay, is reported honestly. Bump
