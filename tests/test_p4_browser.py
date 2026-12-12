@@ -94,7 +94,7 @@ class TestBrowserCommand(W):
     def test_bot_menu_includes_browser(self):
         names = [c["command"] for c in tg.BOT_COMMANDS]
         self.assertIn("browser", names)
-        self.assertEqual(len(names), 14)
+        self.assertEqual(len(names), 15)
         self.assertEqual(len(set(names)), len(names))
 
 

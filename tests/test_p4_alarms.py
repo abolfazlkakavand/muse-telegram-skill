@@ -48,7 +48,7 @@ class TestAlarmsCommand(W):
     def test_bot_menu_includes_alarms(self):
         names = [c["command"] for c in tg.BOT_COMMANDS]
         self.assertIn("alarms", names)
-        self.assertEqual(len(names), 14)
+        self.assertEqual(len(names), 15)
         self.assertEqual(len(set(names)), len(names))
 
 
