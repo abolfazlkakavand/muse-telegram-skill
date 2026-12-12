@@ -94,7 +94,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.8.0"
+VERSION = "3.8.1"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -897,7 +897,7 @@ def _blank_panel():
     and the relay name — the panel token itself is never stored here
     (the relay holds its hash; a fresh /panel mints a new one)."""
     return {"last_push_at": None, "last_attempt_at": None,
-            "relay_name": None}
+            "last_refresh_check_at": None, "relay_name": None}
 
 
 def _normalize_panel(raw, issues):
@@ -907,7 +907,8 @@ def _normalize_panel(raw, issues):
     if not isinstance(raw, dict):
         issues.append("panel")
         return out_panel
-    for key in ("last_push_at", "last_attempt_at"):
+    for key in ("last_push_at", "last_attempt_at",
+                "last_refresh_check_at"):
         val = raw.get(key)
         if val is None or _is_num(val):
             out_panel[key] = float(val) if val is not None else None
@@ -9262,6 +9263,14 @@ def _native_closemebrowser(m):
 # the relay operator configured TELEGRAM_INITDATA_SECRET_HEX).
 PANEL_TOKEN_TTL_SECONDS = 2 * 60 * 60
 PANEL_PUSH_INTERVAL_SECONDS = 300
+# Refresh-tap path: the panel records the tap on the relay; the
+# watchman asks the relay about it at most every few seconds and
+# pushes a fresh snapshot immediately when one is pending. While
+# the panel is in use (recent push or refresh), the Telegram long
+# poll shortens so a tap is answered in seconds, not up to 25s.
+PANEL_REFRESH_CHECK_SECONDS = 4
+PANEL_FAST_WINDOW_SECONDS = 900
+PANEL_FAST_POLL_SECONDS = 5
 PANEL_ALARMS_SHOWN = 10
 
 
@@ -9291,7 +9300,6 @@ def _panel_snapshot(st, now=None):
     chats = st.get("allowed_chats") or []
     usage = st.get("usage") or _blank_usage()
     upd = st.get("update") or _blank_update()
-    latest = upd.get("latest_version")
     scheds = sorted(st.get("schedules") or [],
                     key=lambda sc: sc.get("next_run") or 0)
     alarms = []
@@ -9348,14 +9356,77 @@ def _panel_snapshot(st, now=None):
             "notte_open": bool(nb.get("session_id")),
             "notte_country": nb.get("country"),
         },
-        "update": {
-            "latest_version": latest,
-            "available": bool(latest and version_newer(latest, VERSION)),
-            "pending": bool(upd.get("pending")),
-            "last_check": iso(upd["last_check"]) if upd.get("last_check") else None,
-        },
+        "update": _panel_update_info(upd, now),
     }
 
+
+def _panel_update_info(upd, now=None):
+    """Honest update state for the panel snapshot.
+
+    `latest_version` in state is only a cache from the last update
+    check. After a manual install (main chat / server pull) that
+    cache can be OLDER than the running VERSION — e.g. cache 3.7.2,
+    installed 3.8.0 — and the panel must never present that stale
+    number as «آخرین نسخهٔ منتشرشده». Rules:
+    - cache newer than VERSION  -> available, show it;
+    - cache == VERSION          -> up to date, show it;
+    - cache older than VERSION  -> provably stale: hide it
+      (latest_version None), state "ahead_of_cache", stale True;
+    - no cache                  -> state "unknown", stale True.
+    `last_check` is always carried so the panel can label how old
+    the information is instead of pretending it is live."""
+    now = time.time() if now is None else now
+    latest = upd.get("latest_version")
+    last_check = upd.get("last_check")
+    info = {
+        "current_version": VERSION,
+        "latest_version": None,
+        "available": False,
+        "pending": bool(upd.get("pending")),
+        "state": "unknown",
+        "stale": True,
+        "last_check": iso(last_check) if last_check else None,
+    }
+    if latest and version_newer(latest, VERSION):
+        info.update(latest_version=latest, available=True,
+                    state="available")
+    elif latest and parse_version(latest) is not None \
+            and parse_version(latest) == parse_version(VERSION):
+        info.update(latest_version=latest, state="up_to_date")
+    elif latest and version_newer(VERSION, latest):
+        info["state"] = "ahead_of_cache"
+    if last_check and now - float(last_check) < UPDATE_CHECK_INTERVAL \
+            and info["state"] in ("available", "up_to_date"):
+        info["stale"] = False
+    return info
+
+
+def _refresh_update_cache_if_stale(now=None):
+    """Before a panel snapshot: if the cached latest version is
+    provably wrong (older than the running VERSION — the manual-
+    install case) or was never checked, run one real update check
+    (zero model tokens; notifies natively only if an even newer
+    release really exists, exactly like the daily check) so the
+    panel shows reality. Throttled by last_attempt so repeated
+    /panel taps or the 5-minute snapshot refresh never hammer
+    GitHub, and never raises into the panel path."""
+    try:
+        now = time.time() if now is None else now
+        upd = load_state().get("update") or _blank_update()
+        latest = upd.get("latest_version")
+        provably_stale = bool(latest and version_newer(VERSION, latest))
+        never_checked = not latest and not upd.get("last_check")
+        if not (provably_stale or never_checked):
+            return False
+        last_attempt = upd.get("last_attempt")
+        if last_attempt and now - float(last_attempt) < 900:
+            return False
+        _update_check(now=now, notify=True, force=True)
+        return True
+    except Exception as exc:  # the panel must never die for a check
+        log_event("panel_update_refresh_failed",
+                  error=type(exc).__name__)
+        return False
 
 def _panel_push(st, relay_name=None, mint_token=False, timeout=10.0):
     """Push one snapshot to a relay (default: the first). With
@@ -9363,6 +9434,8 @@ def _panel_push(st, relay_name=None, mint_token=False, timeout=10.0):
     one-time panel URL — the token itself is returned ONLY to the
     native /panel handler, which puts it in the owner's WebApp
     button; it is never printed by a CLI command or logged."""
+    if _refresh_update_cache_if_stale():
+        st = load_state()
     relay_cfg = _resolve_relay(st, relay_name)
     owner_chat, _owners = _owner_private_chat(st)
     if owner_chat is None:
@@ -9475,6 +9548,59 @@ def _maybe_panel_push(now=None):
         log_event("panel_push_failed", error=type(exc).__name__)
         return False
 
+
+def _panel_watch_tick(now=None):
+    """One watchman-loop panel step (zero tokens, never raises).
+
+    - Asks the relay (throttled) whether the owner tapped refresh
+      in the panel; a pending tap pushes a FRESH snapshot at once,
+      bypassing the 5-minute periodic throttle — every refresh tap
+      must return new data, not re-read the stale snapshot.
+    - Otherwise the periodic snapshot push runs as before.
+    Returns the epoch until which the watch loop should use the
+    short Telegram poll (panel in use), or None."""
+    try:
+        now = time.time() if now is None else now
+        st = load_state()
+        if not _relays(st):
+            return None
+        owner_chat, _owners = _owner_private_chat(st)
+        if owner_chat is None:
+            return None
+        panel = st.get("panel") or _blank_panel()
+        fast_until = None
+        last_push = panel.get("last_push_at")
+        if last_push and now - float(last_push) < PANEL_FAST_WINDOW_SECONDS:
+            fast_until = float(last_push) + PANEL_FAST_WINDOW_SECONDS
+        last_check = panel.get("last_refresh_check_at")
+        if last_check is None or now - float(last_check) \
+                >= PANEL_REFRESH_CHECK_SECONDS:
+            with state_lock():
+                st2 = load_state()
+                panel2 = dict(st2.get("panel") or _blank_panel())
+                panel2["last_refresh_check_at"] = now
+                st2["panel"] = panel2
+                save_state(st2)
+            try:
+                _status, resp = _relay_request(
+                    load_state(), "GET", "/panel/refresh-status",
+                    timeout=5.0)
+            except CliError:
+                resp = None  # old/down relay: periodic push still runs
+            if isinstance(resp, dict) and resp.get("pending"):
+                _panel_push(load_state(), timeout=5.0)
+                log_event("panel_refresh_pushed",
+                          seq=resp.get("refresh_seq"))
+                return now + PANEL_FAST_WINDOW_SECONDS
+            if isinstance(resp, dict) and resp.get("requested_at"):
+                # A tap happened recently: stay fast a while so the
+                # next tap is answered in seconds too.
+                fast_until = now + PANEL_FAST_WINDOW_SECONDS
+        _maybe_panel_push(now=now)
+        return fast_until
+    except Exception as exc:  # the watchman must never die for the panel
+        log_event("panel_push_failed", error=type(exc).__name__)
+        return None
 
 def cmd_panel(a):
     """`panel status|push` for the agent: status never prints a token
@@ -10378,6 +10504,7 @@ def cmd_watch(a):
     long_outage_logged = False
     last_typing = {}
     typing_error_logged = False
+    panel_fast_until = None
     try:
         with state_lock():
             st = load_state()
@@ -10407,7 +10534,7 @@ def cmd_watch(a):
                     return
                 _run_due_polls()
                 _maybe_daily_update_check()
-                _maybe_panel_push()
+                panel_fast_until = _panel_watch_tick()
                 if _deliver_poll_wakes():
                     _touch(spath("watchman.heartbeat"))
                     return
@@ -10440,6 +10567,10 @@ def cmd_watch(a):
                                       error_code=exc.extra.get("error_code"))
                             typing_error_logged = True
             poll_wait = TYPING_INTERVAL if t_chats else 25
+            if panel_fast_until and time.time() < panel_fast_until:
+                # Panel in use: short poll so a refresh tap recorded
+                # on the relay is picked up within seconds.
+                poll_wait = min(poll_wait, PANEL_FAST_POLL_SECONDS)
             if sched_wait is not None:
                 poll_wait = min(poll_wait, max(1, int(sched_wait)))
             # Live-status timer/pending-label refresh and poll

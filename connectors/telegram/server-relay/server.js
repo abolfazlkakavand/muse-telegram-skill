@@ -146,14 +146,15 @@ import crypto from "node:crypto";
 import WebSocket, { WebSocketServer } from "ws";
 import { createAuthLimiter, isTokenExpired } from "./lib/auth.js";
 import { verifyInitData } from "./lib/initdata.js";
-import { blankPanel, applyPanelPush, authorizePanel } from "./lib/panel.js";
+import { blankPanel, applyPanelPush, authorizePanel,
+  requestPanelRefresh, panelRefreshStatus } from "./lib/panel.js";
 import { assertSafeNavigationUrl, isBlockedIp, resolveHost, pinnedLookupFor } from "./lib/ssrf.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.8.0";
+const RELAY_VERSION = "3.8.1";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -3903,7 +3904,8 @@ async function handleApi(req, res) {
   // configured), see lib/panel.js. Failures count toward the same
   // lockout as API auth failures. The token/initData travel in the
   // POST body, never the URL, and are never logged.
-  if (req.method === "POST" && url.pathname === "/panel/data") {
+  if (req.method === "POST" && (url.pathname === "/panel/data"
+      || url.pathname === "/panel/refresh")) {
     let panelBody = null;
     try {
       panelBody = await readBody(req);
@@ -3921,6 +3923,25 @@ async function handleApi(req, res) {
         log(`panel auth failed from ${ip}`);
       }
       sendJson(res, verdict.status, { error: verdict.error });
+      return;
+    }
+    if (url.pathname === "/panel/refresh") {
+      // Authorized refresh tap: record the request; the watchman
+      // picks it up on its next loop and pushes a fresh snapshot.
+      // The page then polls /panel/data until snapshot_at passes
+      // requested_at. No data is returned here on purpose — the
+      // checkmark must mean NEW data actually arrived.
+      const r = requestPanelRefresh(panelState);
+      sendJson(res, 200, {
+        ok: true,
+        refresh_seq: r.seq,
+        deduped: r.deduped,
+        requested_at: new Date(r.requestedAt).toISOString(),
+        snapshot_at: panelState.snapshotAt
+          ? new Date(panelState.snapshotAt).toISOString() : null,
+        relay_version: RELAY_VERSION,
+        server_time: new Date().toISOString(),
+      });
       return;
     }
     sendJson(res, 200, {
@@ -3957,6 +3978,21 @@ async function handleApi(req, res) {
   // (Bearer-authenticated above; the relay secret never reaches the
   // panel page). Token fields are present only on a fresh /panel
   // mint; a periodic refresh omits them and keeps the live token.
+  // GET /panel/refresh-status — the watchman asks whether the
+  // owner tapped refresh in the panel (Bearer-authenticated above).
+  if (req.method === "GET" && url.pathname === "/panel/refresh-status") {
+    const st = panelRefreshStatus(panelState);
+    sendJson(res, 200, {
+      ok: true, panel: true, version: RELAY_VERSION,
+      pending: st.pending, refresh_seq: st.seq,
+      requested_at: st.requestedAt
+        ? new Date(st.requestedAt).toISOString() : null,
+      snapshot_at: st.snapshotAt
+        ? new Date(st.snapshotAt).toISOString() : null,
+    });
+    return;
+  }
+
   if (req.method === "POST" && url.pathname === "/panel/snapshot") {
     const verdict = applyPanelPush(panelState, body);
     if (!verdict.ok) {
