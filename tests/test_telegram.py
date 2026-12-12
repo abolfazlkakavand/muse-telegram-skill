@@ -46,6 +46,11 @@ class FakeTG:
         body = {}
         if raw.startswith(b"{"):
             body = json.loads(raw)
+        else:
+            m_media = re.search(rb'name="media"\r\n\r\n(\[.*\])\r\n--',
+                                raw, re.S)
+            if m_media:
+                body = {"media": json.loads(m_media.group(1))}
         self.calls.append((method, body, raw))
         queue = self.fail.get(method)
         if queue:
@@ -73,6 +78,17 @@ class FakeTG:
         return {"message_id": 7}
 
     m_sendDocument = m_sendPhoto
+    m_sendVideo = m_sendAudio = m_sendVoice = m_sendAnimation = m_sendPhoto
+    m_sendSticker = m_sendLocation = m_sendRichMessage = m_sendPhoto
+
+    def m_sendMediaGroup(self, b):
+        media = b.get("media") or []
+        if isinstance(media, str):
+            media = json.loads(media)
+        return [{"message_id": 200 + i} for i in range(len(media))]
+
+    def m_deleteMyCommands(self, b):
+        return True
 
     def m_editMessageText(self, b):
         return True

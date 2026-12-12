@@ -174,19 +174,19 @@ class TestMemoryClearAndMenu(W):                           # Feature 5 & Group 5
     def test_menu_syncs_automatically_once_and_setcommands_forces_push(self):
         self.run_cli("doctor")
         set_calls = [b for m, b, _ in self.fake.calls if m == "setMyCommands"]
-        self.assertEqual(len(set_calls), 1)
+        self.assertEqual(len(set_calls), 6)  # 3 scopes x en/fa
         self.assertEqual(len(set_calls[0]["commands"]), 14)
         # Subsequent watch/pair calls do NOT re-call setMyCommands while hash matches
         self.pair()
         self.watch()
         self.watch()
         set_calls2 = [b for m, b, _ in self.fake.calls if m == "setMyCommands"]
-        self.assertEqual(len(set_calls2), 1)
+        self.assertEqual(len(set_calls2), 6)
         # Explicit setcommands forces a push
         code, res, _ = self.run_cli("setcommands")
         self.assertEqual((code, res["count"]), (0, 14))
         set_calls3 = [b for m, b, _ in self.fake.calls if m == "setMyCommands"]
-        self.assertEqual(len(set_calls3), 2)
+        self.assertEqual(len(set_calls3), 12)
 
 
 class TestUsedCommand(W):                                  # Feature 6
