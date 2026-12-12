@@ -215,7 +215,7 @@ class TestMenus(Stage2):
         self.assertEqual(len(sets), 6)
         by = {(b["scope"]["type"], b.get("language_code")): b["commands"]
               for b in sets}
-        self.assertEqual(len(by[("all_private_chats", None)]), 14)
+        self.assertEqual(len(by[("all_private_chats", None)]), 15)
         fa = by[("all_private_chats", "fa")]
         self.assertEqual([c["command"] for c in fa],
                          [c["command"] for c in
@@ -224,8 +224,10 @@ class TestMenus(Stage2):
         group = by[("all_group_chats", "fa")]
         self.assertEqual([c["command"] for c in group],
                          ["start", "pair", "status", "help"])
-        all_names = [c["command"] for b in sets for c in b["commands"]]
-        self.assertNotIn("data", all_names)  # /data is stage 4
+        # /data joined the private menu in stage 4; groups stay minimal.
+        self.assertIn("data",
+                      [c["command"] for c in by[("all_private_chats", None)]])
+        self.assertNotIn("data", [c["command"] for c in group])
 
 
 class TestOptionButtons(Stage2):
