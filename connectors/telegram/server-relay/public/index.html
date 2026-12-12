@@ -7,35 +7,51 @@
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; overflow: hidden; background: #111; }
-  body { font-family: sans-serif; color: #eee; display: flex; flex-direction: column; }
+  html, body { height: 100%; overflow: hidden; background: #0b0d12; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, Tahoma, sans-serif;
+    color: #eef1f6; display: flex; flex-direction: column;
+    -webkit-tap-highlight-color: transparent;
+  }
   #status {
-    padding: 6px 10px; font-size: 13px; background: #222;
+    padding: 6px 10px; font-size: 13px;
+    background: linear-gradient(180deg, #171b24, #12151d);
+    border-bottom: 1px solid rgba(255,255,255,0.06);
     display: flex; justify-content: space-between; align-items: center;
     gap: 8px; min-height: 32px;
   }
+  #who { color: #9aa4b5; font-size: 12.5px; }
   #status .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #888; margin-left: 5px; }
   #status .dot.on { background: #4caf50; }
   #status .dot.user { background: #ff9800; }
   #state {
-    display: inline-flex; align-items: center; background: #2a2a2a;
-    border-radius: 999px; padding: 4px 10px;
+    display: inline-flex; align-items: center;
+    background: rgba(255,255,255,0.07);
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 999px; padding: 4px 11px; font-weight: 600;
   }
   button { transition: transform 0.15s, background 0.15s, opacity 0.15s; }
   button:active { transform: scale(0.96); }
   button:disabled { opacity: 0.4; }
   #tabs {
-    display: flex; gap: 4px; padding: 6px 6px 0; background: #1a1a1a;
-    overflow-x: auto; align-items: stretch;
+    display: flex; gap: 5px; padding: 7px 7px 0;
+    background: linear-gradient(180deg, #12151d, #0e1118);
+    overflow-x: auto; align-items: stretch; scrollbar-width: none;
   }
+  #tabs::-webkit-scrollbar { display: none; }
   #tabs .tab {
     display: flex; align-items: center; gap: 6px; max-width: 180px;
-    min-width: 0; padding: 7px 8px; font-size: 13px; border: none;
-    border-radius: 8px 8px 0 0; background: #2a2a2a; color: #999;
+    min-width: 0; padding: 7px 10px; font-size: 13px;
+    border: 1px solid rgba(255,255,255,0.05); border-bottom: none;
+    border-radius: 11px 11px 0 0; background: #1b2029; color: #9aa4b5;
     cursor: pointer; flex: none;
     transition: transform 0.15s, background 0.15s, opacity 0.15s;
   }
-  #tabs .tab.active { background: #4a4a4a; color: #fff; }
+  #tabs .tab.active {
+    background: linear-gradient(180deg, #2b3342, #232a37); color: #fff;
+    border-color: rgba(255,255,255,0.12);
+    box-shadow: inset 0 2px 0 #3d8bfd;
+  }
   #tabs .tab.active .t { font-weight: 700; }
   #tabs .tab .t {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
@@ -53,33 +69,44 @@
   }
   #view { flex: 1; position: relative; overflow: hidden; touch-action: none; background: #000; }
   #nav {
-    display: flex; gap: 8px; padding: 8px 10px; background: #222;
+    display: flex; gap: 8px; padding: 8px 10px;
+    background: linear-gradient(180deg, #1a1f2a, #141922);
+    border-bottom: 1px solid rgba(255,255,255,0.06);
     position: relative; align-items: center;
   }
   #nav button {
-    flex: none; width: 44px; height: 44px; font-size: 19px; border: none;
-    border-radius: 12px; background: #333; color: #fff; cursor: pointer;
+    flex: none; width: 44px; height: 44px; font-size: 19px;
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 14px; background: #242b38; color: #fff; cursor: pointer;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.35);
     padding: 0;
   }
   #nav button:disabled { opacity: 0.4; }
   #addr-form { flex: 1; min-width: 0; display: flex; }
   #addr {
-    flex: 1; min-width: 0; height: 44px; padding: 0 12px; font-size: 15px;
-    border: 1px solid #444; border-radius: 12px; background: #111;
-    color: #eee; outline: none;
+    flex: 1; min-width: 0; height: 44px; padding: 0 15px; font-size: 15px;
+    font-family: inherit;
+    border: 1px solid rgba(255,255,255,0.10); border-radius: 999px;
+    background: #0d1017; color: #eef1f6; outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
   }
-  #addr:focus { border-color: #2f6fb2; }
+  #addr::placeholder { color: #778195; }
+  #addr:focus {
+    border-color: #3d8bfd;
+    box-shadow: 0 0 0 3px rgba(61, 139, 253, 0.28);
+  }
   #menu {
     position: absolute; top: calc(100% + 4px); left: 8px; min-width: 230px;
-    background: #2a2a2a; border-radius: 12px; z-index: 10;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6); overflow: hidden; padding: 4px;
+    background: rgba(30, 36, 48, 0.97); border-radius: 16px; z-index: 10;
+    border: 1px solid rgba(255,255,255,0.10);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); overflow: hidden; padding: 5px;
   }
   #menu button {
     display: block; width: 100%; height: auto; padding: 11px 14px;
     font-size: 14px; text-align: right; background: transparent;
-    border-radius: 8px;
+    border-radius: 11px; font-family: inherit; color: #eef1f6;
   }
-  #menu button:hover { background: #3a3a3a; }
+  #menu button:hover, #menu button:active { background: #333c4d; }
   /* The clip wrapper IS the window: it is laid out exactly over
      the displayed image (the content box) and clipped with
      overflow:hidden. The pinch preview is a transform on the <img>
@@ -101,7 +128,9 @@
   #zoom-slider {
     position: absolute; z-index: 5; display: none;
     touch-action: none;
-    background: rgba(0,0,0,0.35); border-radius: 12px;
+    background: rgba(10, 13, 20, 0.55); border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.14);
+    box-shadow: 0 6px 18px rgba(0,0,0,0.45);
   }
   #zoom-slider.zoom-horizontal {
     display: flex; flex-direction: row; align-items: center;
@@ -113,8 +142,9 @@
   }
   #zoom-value {
     flex: none; min-width: 26px; height: 22px; padding: 0 3px;
-    border: none; border-radius: 11px; background: rgba(0,0,0,0.55);
-    color: #fff; font-size: 12px; cursor: pointer;
+    border: none; border-radius: 11px; background: rgba(61,139,253,0.85);
+    color: #fff; font-size: 12px; font-weight: 700; cursor: pointer;
+    font-family: inherit;
   }
   #zoom-track {
     position: relative; border-radius: 2px;
@@ -128,7 +158,7 @@
   }
   #zoom-thumb {
     position: absolute; width: 18px; height: 18px; border-radius: 50%;
-    background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+    background: #fff; box-shadow: 0 1px 5px rgba(0,0,0,0.65), 0 0 0 2px rgba(61,139,253,0.55);
   }
   #zoom-slider.zoom-horizontal #zoom-thumb {
     top: 50%; left: 0%; transform: translate(-50%, -50%);
@@ -139,16 +169,28 @@
   #frame-clip { position: absolute; overflow: hidden; left: 0; top: 0; width: 100%; height: 100%; }
   #frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; display: block; }
   #hint {
-    position: absolute; inset: 0; display: flex; align-items: center;
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center;
     justify-content: center; text-align: center; padding: 20px;
-    color: #aaa; font-size: 15px; pointer-events: none;
+    color: #aab4c6; font-size: 15px; pointer-events: none;
+    background: radial-gradient(420px 300px at 50% 42%, #18202f 0%, #0b0d12 70%);
   }
-  #bar { display: flex; gap: 10px; padding: 10px; background: #222; }
+  #bar {
+    display: flex; gap: 10px; padding: 10px;
+    background: linear-gradient(180deg, #141922, #10141d);
+    border-top: 1px solid rgba(255,255,255,0.06);
+  }
   #bar button {
-    flex: 1; padding: 12px 4px; font-size: 15px; border: none;
-    border-radius: 10px; background: #2f6fb2; color: #fff; cursor: pointer;
+    flex: 1; padding: 12px 4px; font-size: 15px; font-weight: 700;
+    font-family: inherit;
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 14px; color: #fff; cursor: pointer;
+    background: linear-gradient(135deg, #2f7fd0, #5b5bd6);
+    box-shadow: 0 4px 14px rgba(47, 111, 210, 0.35);
   }
-  #bar button.secondary { background: #444; }
+  #bar button.secondary {
+    background: #242b38; box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+  }
   #bar button:disabled { opacity: 0.45; }
   #kbd {
     position: absolute; bottom: 8px; right: 8px; width: 1px; height: 1px;

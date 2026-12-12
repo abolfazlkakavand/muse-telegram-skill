@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   blankPanel, applyPanelPush, authorizePanel, panelTokenHash,
+  requestPanelRefresh, panelRefreshStatus,
 } from "../lib/panel.js";
 
 const OWNER = 111222333;
@@ -258,7 +259,44 @@ test("panel http: snapshot push needs the relay secret", async () => {
   assert.equal(ok.status, 200);
   const out = await ok.json();
   assert.equal(out.panel, true);
-  assert.equal(out.version, "3.8.0");
+  assert.equal(out.version, "3.8.1");
+});
+
+test("panel http: refresh tap -> watchman status -> fresh snapshot -> data", async () => {
+  const post = (path, payload, headers = {}) => fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(payload) });
+  // Owner tap records a pending request.
+  const tap = await post("/panel/refresh",
+    { init_data: buildInitData(), panel_token: TOKEN });
+  assert.equal(tap.status, 200);
+  const tapBody = await tap.json();
+  assert.equal(tapBody.ok, true);
+  assert.ok(tapBody.requested_at);
+  // Watchman status (relay secret) shows the pending tap.
+  const status = await fetch(`${BASE}/panel/refresh-status`, {
+    headers: { Authorization: `Bearer ${SECRET}` } });
+  assert.equal(status.status, 200);
+  const statusBody = await status.json();
+  assert.equal(statusBody.pending, true);
+  assert.equal(statusBody.refresh_seq, tapBody.refresh_seq);
+  // Skill pushes a changed snapshot; data now returns it, newer
+  // than the request, and pending clears.
+  await new Promise((r) => setTimeout(r, 5));
+  const push = await post("/panel/snapshot",
+    { owner_id: OWNER, snapshot: { skill_version: "3.8.0", n: 99 } },
+    { Authorization: `Bearer ${SECRET}` });
+  assert.equal(push.status, 200);
+  const data = await post("/panel/data",
+    { init_data: buildInitData(), panel_token: TOKEN });
+  const dataBody = await data.json();
+  assert.equal(dataBody.snapshot.n, 99);
+  assert.ok(Date.parse(dataBody.snapshot_at)
+            > Date.parse(tapBody.requested_at));
+  const after = await (await fetch(`${BASE}/panel/refresh-status`, {
+    headers: { Authorization: `Bearer ${SECRET}` } })).json();
+  assert.equal(after.pending, false);
 });
 
 test("panel http: owner reads the snapshot; stranger and bad token cannot", async () => {
@@ -269,7 +307,7 @@ test("panel http: owner reads the snapshot; stranger and bad token cannot", asyn
   assert.equal(good.status, 200);
   const data = await good.json();
   assert.equal(data.snapshot.skill_version, "3.8.0");
-  assert.equal(data.relay_version, "3.8.0");
+  assert.equal(data.relay_version, "3.8.1");
   assert.ok(data.snapshot_at);
   // The relay secret and the token hash never come back to the page.
   const raw = JSON.stringify(data);
@@ -284,4 +322,62 @@ test("panel http: owner reads the snapshot; stranger and bad token cannot", asyn
   assert.equal(badToken.status, 401);
   const noInit = await post({ panel_token: TOKEN });
   assert.equal(noInit.status, 401);
+});
+
+test("panel ui: refresh feedback overlay + stale-latest guard ship in the static files", async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const html = fs.readFileSync(
+    path.join(here, "..", "public", "panel.html"), "utf8");
+  const js = fs.readFileSync(
+    path.join(here, "..", "public", "panel.js"), "utf8");
+  // Centered checkmark overlay exists and is wired in the client.
+  assert.match(html, /id="feedback"/);
+  assert.match(html, /id="feedback-mark"/);
+  assert.match(js, /showFeedback\(true, "به‌روز شد"/);
+  assert.match(js, /showFeedback\(false,/);
+  // A failed refresh keeps the previous data (hasData gate), and a
+  // cached latest older than the installed version is never shown.
+  assert.match(js, /isRefresh && hasData/);
+  assert.match(js, /verCmp\(latest, current\) < 0/);
+  assert.match(js, /ahead_of_cache/);
+  // Snapshot strings still render via textContent only.
+  assert.doesNotMatch(js, /\.innerHTML/);
+  // No external assets beyond Telegram's own WebApp script.
+  assert.doesNotMatch(html, /https?:\/\/(?!telegram\.org)/);
+});
+
+test("panel refresh: every tap requests fresh data; debounce joins pending double-taps", () => {
+  const panel = blankPanel();
+  const t0 = 1_700_000_000_000;
+  applyPanelPush(panel, { owner_id: OWNER, snapshot: { n: 1 } }, t0);
+  // First tap: new request, pending until a newer snapshot lands.
+  const r1 = requestPanelRefresh(panel, t0 + 10_000);
+  assert.equal(r1.deduped, false);
+  assert.equal(panelRefreshStatus(panel).pending, true);
+  // Double-tap inside the debounce window joins the same request.
+  const r2 = requestPanelRefresh(panel, t0 + 11_000);
+  assert.equal(r2.deduped, true);
+  assert.equal(r2.seq, r1.seq);
+  assert.equal(r2.requestedAt, r1.requestedAt);
+  // Skill pushes fresh data -> no longer pending.
+  applyPanelPush(panel, { owner_id: OWNER, snapshot: { n: 2 } },
+                 t0 + 12_000);
+  assert.equal(panelRefreshStatus(panel).pending, false);
+  assert.equal(panel.snapshot.n, 2);
+  // Next tap (even 1s later) is a real new request: repeated
+  // refreshes keep returning changed data, never swallowed.
+  const r3 = requestPanelRefresh(panel, t0 + 13_000);
+  assert.equal(r3.deduped, false);
+  assert.equal(r3.seq, r1.seq + 1);
+  assert.equal(panelRefreshStatus(panel).pending, true);
+  applyPanelPush(panel, { owner_id: OWNER, snapshot: { n: 3 } },
+                 t0 + 14_000);
+  assert.equal(panel.snapshot.n, 3);
+  assert.equal(panelRefreshStatus(panel).pending, false);
+  // A tap after the debounce window while still pending (skill
+  // slow) re-arms the request instead of joining a stale one.
+  const r4 = requestPanelRefresh(panel, t0 + 20_000);
+  const r5 = requestPanelRefresh(panel, t0 + 24_000);
+  assert.equal(r5.deduped, false);
+  assert.equal(r5.seq, r4.seq + 1);
 });

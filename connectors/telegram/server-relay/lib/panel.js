@@ -32,6 +32,16 @@
 //   3. The snapshot is refreshed by the skill (on /panel and every
 //      few minutes from the watchman, zero model tokens). The panel
 //      shows the snapshot age honestly; there is no live ticking.
+//   4. Refresh tap = genuinely fresh data: the page POSTs
+//      /panel/refresh (same authorization), which records a refresh
+//      request here; the watchman polls GET /panel/refresh-status
+//      (Bearer relay secret) each loop and pushes a brand-new
+//      snapshot at once when a request is pending; the page polls
+//      /panel/data until snapshot_at is newer than its request, then
+//      renders + shows the checkmark. If the skill never answers,
+//      the page says so honestly and keeps the old data. Requests
+//      are debounced: taps within 3s of a still-pending request join
+//      that request instead of queueing duplicates.
 //
 // The snapshot is minimized by the skill before it is pushed: no
 // chat contents, no memory text, no tokens, no relay secret. This
@@ -53,6 +63,8 @@ export function blankPanel() {
     ownerId: "",           // paired owner id registered by the skill
     tokenHash: "",         // sha256 hex of the live panel token
     tokenExpiresAt: 0,     // ms epoch
+    refreshRequestedAt: 0, // ms epoch of the last refresh tap
+    refreshSeq: 0,         // increments per accepted refresh request
   };
 }
 
@@ -191,4 +203,36 @@ export function authorizePanel(panel, body, opts = {}) {
     if (!v.ok) return deny;
   }
   return { ok: true, userId: parsed.userId };
+}
+
+export const PANEL_REFRESH_DEBOUNCE_MS = 3000;
+
+// Record one authorized refresh tap. Debounce: a tap while an
+// earlier request is still pending (no snapshot pushed since it)
+// and younger than the debounce window joins that request — same
+// seq, same requested_at — so double-taps never queue duplicates,
+// while a tap after the previous refresh landed (or after the
+// window) always starts a real new request.
+export function requestPanelRefresh(panel, nowMs = Date.now()) {
+  const pending = panel.refreshRequestedAt > panel.snapshotAt;
+  if (pending && nowMs - panel.refreshRequestedAt
+        < PANEL_REFRESH_DEBOUNCE_MS) {
+    return { seq: panel.refreshSeq,
+             requestedAt: panel.refreshRequestedAt, deduped: true };
+  }
+  panel.refreshSeq += 1;
+  panel.refreshRequestedAt = nowMs;
+  return { seq: panel.refreshSeq, requestedAt: nowMs, deduped: false };
+}
+
+// What the skill's watchman reads (Bearer-authenticated route):
+// a refresh is pending when the last tap is newer than the last
+// snapshot the relay received.
+export function panelRefreshStatus(panel) {
+  return {
+    pending: panel.refreshRequestedAt > panel.snapshotAt,
+    seq: panel.refreshSeq,
+    requestedAt: panel.refreshRequestedAt || null,
+    snapshotAt: panel.snapshotAt || null,
+  };
 }

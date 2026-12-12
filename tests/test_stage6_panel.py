@@ -279,3 +279,171 @@ class TestPanelCliAndPeriodic(Stage6):
         panel = tg.load_state()["panel"]
         self.assertIsNone(panel["last_push_at"])
         self.assertIsNone(panel["relay_name"])
+
+
+class TestPanelLatestVersion(Stage6):
+    """Regression: panel showed «آخرین نسخهٔ منتشرشده 3.7.2» while
+    3.8.0 was installed — the snapshot copied the cached
+    latest_version from the last daily check verbatim, even when a
+    manual install had already moved past it."""
+
+    def snapshot_with_update(self, latest, last_check=None):
+        self.pair(chat=OWNER, uid=1)
+        with tg.state_lock():
+            st = tg.load_state()
+            st["update"]["latest_version"] = latest
+            st["update"]["last_check"] = last_check
+            tg.save_state(st)
+        return tg._panel_snapshot(tg.load_state())["update"]
+
+    def test_stale_cache_older_than_installed_is_never_shown(self):
+        upd = self.snapshot_with_update("0.0.1", time.time() - 3600)
+        self.assertIsNone(upd["latest_version"])
+        self.assertFalse(upd["available"])
+        self.assertEqual(upd["state"], "ahead_of_cache")
+        self.assertTrue(upd["stale"])
+        self.assertEqual(upd["current_version"], tg.VERSION)
+        self.assertIsNotNone(upd["last_check"])
+
+    def test_cache_equal_to_installed_is_up_to_date(self):
+        upd = self.snapshot_with_update(tg.VERSION, time.time() - 60)
+        self.assertEqual(upd["latest_version"], tg.VERSION)
+        self.assertEqual(upd["state"], "up_to_date")
+        self.assertFalse(upd["available"])
+        self.assertFalse(upd["stale"])
+
+    def test_cache_newer_is_available(self):
+        upd = self.snapshot_with_update("9.9.9", time.time() - 60)
+        self.assertEqual(upd["latest_version"], "9.9.9")
+        self.assertTrue(upd["available"])
+        self.assertEqual(upd["state"], "available")
+
+    def test_no_cache_is_unknown_not_up_to_date(self):
+        upd = self.snapshot_with_update(None, None)
+        self.assertIsNone(upd["latest_version"])
+        self.assertEqual(upd["state"], "unknown")
+        self.assertTrue(upd["stale"])
+
+    def test_old_check_is_labeled_stale(self):
+        upd = self.snapshot_with_update(
+            tg.VERSION, time.time() - tg.UPDATE_CHECK_INTERVAL - 60)
+        self.assertEqual(upd["state"], "up_to_date")
+        self.assertTrue(upd["stale"])
+
+    def test_panel_push_refreshes_provably_stale_cache(self):
+        self.pair(chat=OWNER, uid=1)
+        self.configure_relay()
+        with tg.state_lock():
+            st = tg.load_state()
+            st["update"]["latest_version"] = "0.0.1"
+            st["update"]["last_check"] = time.time() - 7200
+            st["update"]["last_attempt"] = time.time() - 7200
+            tg.save_state(st)
+        release = {"version": tg.VERSION, "tag": "v" + tg.VERSION,
+                   "notes": "", "zipball_url": "https://example.com/z",
+                   "html_url": None}
+        with mock.patch.object(tg, "_fetch_latest_release",
+                               return_value=release), \
+                mock.patch.object(tg, "_relay_update_info",
+                                  return_value=[]), \
+                self.fake_relay():
+            code, res, _ = self.tap("/panel")
+        self.assertEqual(code, 0)
+        snap = self.pushes[-1]["data"]["snapshot"]
+        self.assertEqual(snap["update"]["latest_version"], tg.VERSION)
+        self.assertEqual(snap["update"]["state"], "up_to_date")
+        self.assertFalse(snap["update"]["stale"])
+
+    def test_refresh_throttled_and_failure_still_pushes(self):
+        self.pair(chat=OWNER, uid=1)
+        self.configure_relay()
+        with tg.state_lock():
+            st = tg.load_state()
+            st["update"]["latest_version"] = "0.0.1"
+            st["update"]["last_check"] = time.time() - 7200
+            st["update"]["last_attempt"] = time.time() - 60
+            tg.save_state(st)
+        # Recent attempt: no GitHub fetch (mock would raise), the
+        # snapshot still pushes with the stale number hidden.
+        with self.fake_relay():
+            code, res, _ = self.tap("/panel")
+        self.assertEqual(code, 0)
+        snap = self.pushes[-1]["data"]["snapshot"]
+        self.assertIsNone(snap["update"]["latest_version"])
+        self.assertEqual(snap["update"]["state"], "ahead_of_cache")
+
+
+class TestPanelRefreshFresh(Stage6):
+    """Refresh tap must return FRESH data: the tap is recorded on
+    the relay, the watchman sees it next loop and pushes a new
+    snapshot at once (bypassing the 5-minute periodic throttle)."""
+
+    def relay_with_pending(self, pending=True):
+        calls = []
+
+        def _request(st, method, path, data=None, timeout=15.0,
+                     relay=None):
+            calls.append((method, path))
+            self.pushes.append({"method": method, "path": path,
+                                "data": data, "relay": relay})
+            if path == "/panel/refresh-status":
+                return 200, {"ok": True, "panel": True,
+                             "pending": pending, "refresh_seq": 7,
+                             "requested_at": "2026-12-12T00:00:00Z"}
+            return 200, {"ok": True, "panel": True,
+                         "version": tg.VERSION}
+        return calls, mock.patch.object(
+            tg, "_relay_request", side_effect=_request)
+
+    def test_pending_refresh_pushes_fresh_snapshot_immediately(self):
+        self.pair(chat=OWNER, uid=1)
+        self.configure_relay()
+        # Periodic throttle would block: attempt was seconds ago.
+        with tg.state_lock():
+            st = tg.load_state()
+            st["panel"]["last_attempt_at"] = time.time()
+            st["panel"]["last_push_at"] = time.time()
+            tg.save_state(st)
+        calls, patcher = self.relay_with_pending(pending=True)
+        with patcher:
+            fast_until = tg._panel_watch_tick()
+        self.assertIn(("GET", "/panel/refresh-status"), calls)
+        self.assertIn(("POST", "/panel/snapshot"), calls)
+        self.assertIsNotNone(fast_until)
+        self.assertGreater(fast_until, time.time())
+
+    def test_no_pending_no_extra_push_and_check_throttled(self):
+        self.pair(chat=OWNER, uid=1)
+        self.configure_relay()
+        with tg.state_lock():
+            st = tg.load_state()
+            st["panel"]["last_attempt_at"] = time.time()
+            st["panel"]["last_push_at"] = time.time()
+            tg.save_state(st)
+        calls, patcher = self.relay_with_pending(pending=False)
+        with patcher:
+            tg._panel_watch_tick()
+            # Second tick inside the check throttle: no relay call.
+            tg._panel_watch_tick()
+        self.assertEqual(
+            calls.count(("GET", "/panel/refresh-status")), 1)
+        self.assertNotIn(("POST", "/panel/snapshot"), calls)
+
+    def test_repeated_refresh_taps_each_push(self):
+        self.pair(chat=OWNER, uid=1)
+        self.configure_relay()
+        calls, patcher = self.relay_with_pending(pending=True)
+        with patcher:
+            tg._panel_watch_tick()
+            # Next tap a few seconds later: check throttle passed.
+            later = time.time() + tg.PANEL_REFRESH_CHECK_SECONDS + 1
+            tg._panel_watch_tick(now=later)
+        self.assertEqual(calls.count(("POST", "/panel/snapshot")), 2)
+
+    def test_old_relay_without_refresh_status_never_raises(self):
+        self.pair(chat=OWNER, uid=1)
+        self.configure_relay()
+        with mock.patch.object(
+                tg, "_relay_request",
+                side_effect=tg.CliError("HTTP 404", 5)):
+            self.assertIsNone(tg._panel_watch_tick())
