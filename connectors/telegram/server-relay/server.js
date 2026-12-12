@@ -154,7 +154,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.8.1";
+const RELAY_VERSION = "3.8.2";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -227,6 +227,22 @@ function envIntClamped(name, fallback, min, max) {
   return Math.max(min, Math.min(max, Math.round(v)));
 }
 const SCREENCAST_QUALITY = envIntClamped("SCREENCAST_QUALITY", 60, 1, 95);
+// Row 80: ONE viewport for both browsers — the own-server Chrome
+// and a remote (Notte) Chrome both browse at 1280x900, so the frame
+// aspect, the displayed size and the touch mapping are identical.
+// A tab whose real viewport still differs (override refused) keeps
+// its MEASURED size on tab.viewportWidth/Height and every input
+// path maps through that instead of assuming 1280x900.
+const VIEWPORT_WIDTH = 1280;
+const VIEWPORT_HEIGHT = 900;
+function tabViewport(tab) {
+  const w = tab && tab.viewportWidth;
+  const h = tab && tab.viewportHeight;
+  return {
+    width: Number.isFinite(w) && w > 0 ? w : VIEWPORT_WIDTH,
+    height: Number.isFinite(h) && h > 0 ? h : VIEWPORT_HEIGHT,
+  };
+}
 const SCREENCAST_MAX_WIDTH = envIntClamped("SCREENCAST_MAX_WIDTH", 896, 320, 1280);
 const SCREENCAST_MAX_HEIGHT = envIntClamped("SCREENCAST_MAX_HEIGHT", 630, 180, 900);
 const SCREENCAST_MAX_FPS = envIntClamped("SCREENCAST_MAX_FPS", 18, 0, 60);
@@ -1598,25 +1614,50 @@ async function finishTab(session, targetId, cdp, url) {
   // with --window-size=1280,900, but a remote (Notte) Chrome opens at
   // its own size (observed 1365x681) and the whole input path assumes
   // 1280x900 — the frame aspect then differs from 1280:900 and taps
-  // land off-target. Forcing the metrics here makes every frame
-  // the same aspect and the touch mapping exact. Best-effort like stealth:
-  // a failure must never break session creation (the mapping degrades,
-  // the session still works).
-  // Row 73: skipped when the real local window already gives an
-  // exact, natural 1280x900 viewport (see calibrateLocalWindow) —
-  // the override's outer == inner geometry is itself a tell.
-  if (!naturalGeometry) try {
+  // land off-target (row 80: y was scaled by 900/681, so lower taps
+  // landed far below the finger or outside the viewport entirely).
+  // Forcing the metrics here makes every frame the same aspect and
+  // the touch mapping exact. Best-effort like stealth: a failure must
+  // never break session creation — the measured viewport below then
+  // drives the mapping instead, so taps stay exact either way.
+  // Row 73: skipped when the real window already gives an exact,
+  // natural 1280x900 viewport (local calibrateLocalWindow, or a
+  // Notte session started with viewport_width/height 1280/900) —
+  // the override's geometry change is itself a tell.
+  // Row 80 ROOT CAUSE: Notte REJECTS the override when
+  // screenWidth/screenHeight ride along ("Native desktop viewport:
+  // ... custom display and device emulation are unsupported", live
+  // 2026-12-12) — so the remote override must NOT carry them; plain
+  // width/height is accepted, keeps the natural outer size
+  // (1296x995) and the real 1920x1080 screen. Local tabs keep the
+  // screen size (row 72: headless reported an 800x600 screen smaller
+  // than its own window; row 78: 1366x1024 matches the Xvfb screen).
+  const alreadyViewport = !!probe
+    && probe.innerWidth === VIEWPORT_WIDTH
+    && probe.innerHeight === VIEWPORT_HEIGHT;
+  if (!naturalGeometry && !alreadyViewport) try {
     await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
-      // Row 72: without these, screen.* stays the real display —
-      // headless reported 800x600, a screen SMALLER than its own
-      // 1280x900 window (live 2026-12-11), which no real desktop
-      // does. Row 78: 1366x1024 matches the Xvfb screen, so
-      // fallback and natural geometry report the same monitor.
-      screenWidth: 1366, screenHeight: 1024,
+      width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT,
+      deviceScaleFactor: 1, mobile: false,
+      ...(session.remote ? {} : { screenWidth: 1366, screenHeight: 1024 }),
     });
   } catch (err) {
     log(`viewport override failed: ${err.message || err}`);
+  }
+  // Row 80: VERIFY, never assume. Re-probe the real viewport after
+  // the override (or the skip) and carry the measured size on the
+  // tab: stateMessage reports it to the WebApp and every input path
+  // maps through tabViewport(), so even a refused override leaves
+  // touch exact instead of silently wrong.
+  const measured = await probeBrowser(cdp);
+  const viewportWidth = measured && Number.isFinite(measured.innerWidth)
+    && measured.innerWidth > 0 ? measured.innerWidth : VIEWPORT_WIDTH;
+  const viewportHeight = measured && Number.isFinite(measured.innerHeight)
+    && measured.innerHeight > 0 ? measured.innerHeight : VIEWPORT_HEIGHT;
+  if (viewportWidth !== VIEWPORT_WIDTH
+      || viewportHeight !== VIEWPORT_HEIGHT) {
+    log(`tab viewport is ${viewportWidth}x${viewportHeight}, `
+      + `not ${VIEWPORT_WIDTH}x${VIEWPORT_HEIGHT} — mapping through it`);
   }
   // Intercept every in-page request too: the navigation guard only
   // covers top-level navigations, but a page's own fetch()/XHR to a
@@ -1653,6 +1694,8 @@ async function finishTab(session, targetId, cdp, url) {
     lastFrameAt: 0,
     canGoBack: false,
     canGoForward: false,
+    viewportWidth,
+    viewportHeight,
   };
   // Row 3, narrowed: a tab socket dropping used to mean Chrome died
   // and tore the session down — but a page can close a tab it opened
@@ -1829,6 +1872,10 @@ function stateMessage(session) {
     // it back to 1). Best-effort: the last scale the relay set or
     // read, not a live read (stateMessage is synchronous).
     pageScale: session.lastPageScale || 1,
+    // Row 80: the active tab's REAL viewport, so the WebApp maps
+    // touches through the measured size, not an assumed 1280x900.
+    viewportWidth: tabViewport(tab).width,
+    viewportHeight: tabViewport(tab).height,
   };
 }
 
@@ -2874,8 +2921,9 @@ async function gestureZoom(session, tab, target, ax, ay, opts = {}) {
       const anchorY = py / scaleBefore;
       // The visual viewport in CSS px — the bounds the CDP points
       // must stay inside, so the pinch registers on-screen.
-      const vw = 1280 / scaleBefore;
-      const vh = 900 / scaleBefore;
+      const vp = tabViewport(tab);
+      const vw = vp.width / scaleBefore;
+      const vh = vp.height / scaleBefore;
       const live = session.pinch && Array.isArray(session.pinch.points)
         && session.pinch.points.length === 2;
       // Row 71: the standalone pinch over-requests the ratio
@@ -3263,8 +3311,9 @@ async function correctPinchScale(session, tab, pinch, ratio, userSeq) {
     // lastPageScale — so sync both the tracking scale and the
     // confirmed scale to the read scale first (row 66:
     // gestureZoom's ratio uses the confirmed one).
-    const ax = Number.isFinite(pinch.midX) ? pinch.midX : 640;
-    const ay = Number.isFinite(pinch.midY) ? pinch.midY : 450;
+    const vp = tabViewport(tab);
+    const ax = Number.isFinite(pinch.midX) ? pinch.midX : vp.width / 2;
+    const ay = Number.isFinite(pinch.midY) ? pinch.midY : vp.height / 2;
     session.lastPageScale = actual;
     session.confirmedScale = actual;
     await gestureZoom(session, tab, clamped, ax, ay,
@@ -4029,6 +4078,8 @@ async function handleApi(req, res) {
         app_url: `${appBaseUrl(req)}/app/?s=${session.id}&t=${session.token}`,
         control: session.control,
         remote: !!session.remote,
+        viewport_width: tabViewport(activeTab(session)).width,
+        viewport_height: tabViewport(activeTab(session)).height,
       });
     } catch (err) {
       sendJson(res, err.status || 500, { error: err.message || "create_failed" });
@@ -4057,6 +4108,8 @@ async function handleApi(req, res) {
         active_tab_id: session.activeTabId,
         can_go_back: !!(tab && tab.canGoBack),
         can_go_forward: !!(tab && tab.canGoForward),
+        viewport_width: tabViewport(tab).width,
+        viewport_height: tabViewport(tab).height,
         created_at: new Date(session.createdAt).toISOString(),
       });
       return;
@@ -4163,9 +4216,10 @@ async function handleApi(req, res) {
       }
       if (req.method === "POST" && action === "click") {
         const x = body && body.x, y = body && body.y;
+        const vp = tabViewport(tab);
         if (!Number.isFinite(x) || !Number.isFinite(y)
-            || x < 0 || x > 1280 || y < 0 || y > 900) {
-          sendJson(res, 400, { error: "click needs x in 0..1280 and y in 0..900" });
+            || x < 0 || x > vp.width || y < 0 || y > vp.height) {
+          sendJson(res, 400, { error: `click needs x in 0..${vp.width} and y in 0..${vp.height}` });
           return;
         }
         const button = (body && body.button) || "left";
@@ -4219,12 +4273,13 @@ async function handleApi(req, res) {
       if (req.method === "POST" && action === "scroll") {
         const deltaY = (body && body.deltaY) || 0;
         const deltaX = (body && body.deltaX) || 0;
-        const x = (body && body.x) || 640;
-        const y = (body && body.y) || 450;
+        const vp = tabViewport(tab);
+        const x = (body && body.x) || vp.width / 2;
+        const y = (body && body.y) || vp.height / 2;
         if (!Number.isFinite(deltaY) || !Number.isFinite(deltaX)
             || Math.abs(deltaY) > 10000 || Math.abs(deltaX) > 10000
             || !Number.isFinite(x) || !Number.isFinite(y)
-            || x < 0 || x > 1280 || y < 0 || y > 900) {
+            || x < 0 || x > vp.width || y < 0 || y > vp.height) {
           sendJson(res, 400, { error: "scroll needs finite deltas and x/y in the viewport" });
           return;
         }
@@ -4537,6 +4592,7 @@ wss.on("connection", async (ws, req) => {
       // All driving input goes to the active tab.
       const tab = activeTab(session);
       if (!tab) return;
+      const vp = tabViewport(tab); // row 80: measured, not assumed
       if (msg.type === "mouse") {
         const { kind, button } = msg;
         if (kind !== "mousePressed" && kind !== "mouseReleased"
@@ -4544,7 +4600,7 @@ wss.on("connection", async (ws, req) => {
         const b = button || "left";
         if (b !== "left" && b !== "middle" && b !== "right" && b !== "none") return;
         const mouseParams = {
-          type: kind, x: cssCoord(msg.x, 1280), y: cssCoord(msg.y, 900),
+          type: kind, x: cssCoord(msg.x, vp.width), y: cssCoord(msg.y, vp.height),
           button: b,
           clickCount: kind === "mousePressed" || kind === "mouseReleased" ? 1 : 0,
         };
@@ -4585,8 +4641,8 @@ wss.on("connection", async (ws, req) => {
             if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)
                 || !Number.isInteger(p.id)) return;
             touchPoints.push({
-              x: cssCoord(p.x, 1280),
-              y: cssCoord(p.y, 900),
+              x: cssCoord(p.x, vp.width),
+              y: cssCoord(p.y, vp.height),
               id: p.id,
             });
           }
@@ -4805,8 +4861,8 @@ wss.on("connection", async (ws, req) => {
         const target = Math.max(1, from * ratio);
         const mx = Number(msg.midX);
         const my = Number(msg.midY);
-        const ax = Number.isFinite(mx) ? mx : 640;
-        const ay = Number.isFinite(my) ? my : 450;
+        const ax = Number.isFinite(mx) ? mx : vp.width / 2;
+        const ay = Number.isFinite(my) ? my : vp.height / 2;
         session.pinch.midX = ax;
         session.pinch.midY = ay;
         void gestureZoom(session, tab, target, ax, ay);
@@ -4830,7 +4886,7 @@ wss.on("connection", async (ws, req) => {
         if (!Number.isFinite(v)) return;
         const clampedV = Math.max(0, Math.min(100, v));
         const scale = Math.pow(3, clampedV / 100);
-        void gestureZoom(session, tab, scale, 640, 450);
+        void gestureZoom(session, tab, scale, vp.width / 2, vp.height / 2);
       } else if (msg.type === "wheel") {
         const deltaX = Number(msg.deltaX) || 0;
         const deltaY = Number(msg.deltaY) || 0;
@@ -4838,8 +4894,8 @@ wss.on("connection", async (ws, req) => {
             || Math.abs(deltaX) > 10000 || Math.abs(deltaY) > 10000) return;
         await tab.cdp.send("Input.dispatchMouseEvent", {
           type: "mouseWheel",
-          x: cssOptCoord(msg.x, Math.round(640 / pageScale), 1280),
-          y: cssOptCoord(msg.y, Math.round(450 / pageScale), 900),
+          x: cssOptCoord(msg.x, Math.round(vp.width / 2 / pageScale), vp.width),
+          y: cssOptCoord(msg.y, Math.round(vp.height / 2 / pageScale), vp.height),
           deltaX, deltaY,
         });
       } else if (msg.type === "key") {

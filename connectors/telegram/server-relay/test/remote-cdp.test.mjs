@@ -155,6 +155,14 @@ const BASE_D = `http://127.0.0.1:${PORT_D}`;
 // browser socket — it never spawns local Chrome and never creates a
 // local tab — and every command for its target carries a sessionId.
 test("remote session creation drives a Notte-style browser, not local Chrome", async () => {
+  // Row 80: Notte's real opening geometry, so the viewport
+  // override really runs (a tab already at 1280x900 gets none).
+  fake.setGeometry({
+    innerWidth: 1365, innerHeight: 681,
+    outerWidth: 1381, outerHeight: 776,
+    screenWidth: 1920, screenHeight: 1080,
+    availWidth: 1920, availHeight: 1080, devicePixelRatio: 1,
+  });
   const known = new Set(fake.targets.keys());
   const jsonNewBefore = fake.jsonNewCalls;
   const createBefore = fake.createTargetCalls;
@@ -202,11 +210,10 @@ test("remote session creation drives a Notte-style browser, not local Chrome", a
   const metrics = calls.find((c) =>
     c.method === "Emulation.setDeviceMetricsOverride");
   assert.ok(metrics, "viewport override must be sent on a remote tab");
-  // Row 72: screenWidth/screenHeight ride along (normal desktop
-  // screen.*, not headless's 800x600).
+  // Row 80: NO screenWidth/screenHeight on a remote tab — Notte
+  // rejects the whole override when they ride along (live).
   assert.deepEqual(metrics.params,
-    { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
-      screenWidth: 1366, screenHeight: 1024 });
+    { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   const firstNav = calls.findIndex((c) => c.method === "Page.navigate");
   assert.ok(calls.findIndex((c) =>
     c.method === "Emulation.setUserAgentOverride") < firstNav);
@@ -214,6 +221,7 @@ test("remote session creation drives a Notte-style browser, not local Chrome", a
     c.method === "Emulation.setDeviceMetricsOverride") < firstNav);
   // Fetch interception is on for the remote tab too.
   assert.ok(calls.some((c) => c.method === "Fetch.enable"));
+  fake.resetProbeAndGeometry();
 });
 
 // The cdp_url is the relay's full control of a browser, so it is

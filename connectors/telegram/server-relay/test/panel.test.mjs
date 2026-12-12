@@ -259,7 +259,7 @@ test("panel http: snapshot push needs the relay secret", async () => {
   assert.equal(ok.status, 200);
   const out = await ok.json();
   assert.equal(out.panel, true);
-  assert.equal(out.version, "3.8.1");
+  assert.equal(out.version, "3.8.2");
 });
 
 test("panel http: refresh tap -> watchman status -> fresh snapshot -> data", async () => {
@@ -307,7 +307,7 @@ test("panel http: owner reads the snapshot; stranger and bad token cannot", asyn
   assert.equal(good.status, 200);
   const data = await good.json();
   assert.equal(data.snapshot.skill_version, "3.8.0");
-  assert.equal(data.relay_version, "3.8.1");
+  assert.equal(data.relay_version, "3.8.2");
   assert.ok(data.snapshot_at);
   // The relay secret and the token hash never come back to the page.
   const raw = JSON.stringify(data);

@@ -202,7 +202,7 @@ sudo ufw allow 2053/tcp
 sudo ufw allow 80/tcp   # only for certbot renewals
 ```
 
-If your server is on a cloud panel (for example AWS Lightsail), open the same port in its firewall too. Check the relay answers: `curl -sk https://127.0.0.1:2053/health` should show `{"ok":true,"version":"3.8.1","chrome":true,...}` (the relay version; `doctor` shows the skill version and each configured relay version, and honestly reports an unreachable or too-old relay).
+If your server is on a cloud panel (for example AWS Lightsail), open the same port in its firewall too. Check the relay answers: `curl -sk https://127.0.0.1:2053/health` should show `{"ok":true,"version":"3.8.2","chrome":true,...}` (the relay version; `doctor` shows the skill version and each configured relay version, and honestly reports an unreachable or too-old relay).
 
 ### 9. Connect the skill
 
@@ -210,7 +210,7 @@ In the Muse chat (private, never in a group):
 
 1. `config set relay_url https://browser.example.com:2053`
 2. `server-browser set-secret` — paste the secret from step 6 on stdin (the command never prints it back).
-3. `server-browser call --method GET --path /health` — check: `{"ok":true,"version":"3.8.1","chrome":true,...}`
+3. `server-browser call --method GET --path /health` — check: `{"ok":true,"version":"3.8.2","chrome":true,...}`
 
 Then say «مرورگر زنده رو باز کن» to the bot and test it live: Muse drives it, you take over by tapping in the WebApp, you close the WebApp and tap the button again to reconnect to the same browser, and you type a password in the WebApp — it goes straight to the browser, never through chat. Afterwards `/openmebrowser` reopens the same live browser with one tap and no Muse wake; `/closemebrowser` closes it the same way.
 

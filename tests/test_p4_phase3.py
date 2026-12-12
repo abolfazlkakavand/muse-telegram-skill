@@ -19,6 +19,7 @@ SECRET = "a-very-long-phase3-secret-123"
 class _Handler(BaseHTTPRequestHandler):
     seen = []          # (method, path, authorization)
     mode = "ok"        # ok | redirect | drop-once | gone
+    closed_sessions = set()
     redirect_to = None
     drops_left = 0
 
@@ -39,6 +40,15 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", _Handler.redirect_to)
             self.end_headers()
+            return
+        if self.command == "POST" and self.path.endswith("/close"):
+            _Handler.closed_sessions.add(self.path.split("/")[2])
+        if self.command == "GET" and self.path.startswith("/sessions/") \
+                and self.path.split("/")[2] in _Handler.closed_sessions:
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "no such session"}')
             return
         if _Handler.mode == "gone" and self.path.startswith("/sessions/"):
             self.send_response(404)
@@ -63,6 +73,7 @@ class RelayServerCase(W):
         threading.Thread(target=self.server.serve_forever,
                          daemon=True).start()
         _Handler.seen.clear()
+        _Handler.closed_sessions.clear()
         _Handler.mode = "ok"
         _Handler.drops_left = 0
 
@@ -261,7 +272,12 @@ class TestRow42OpenmebrowserLiveness(RelayServerCase):
 
 
 class TestRow2NotteLiveCloseClearsRecord(RelayServerCase):
-    def test_close_clears_notte_record_and_tells_owner(self):
+    def test_close_wakes_muse_and_keeps_records_until_verified(self):
+        # Row 79 supersedes the row-2 behaviour: /closemebrowser on
+        # a Notte-live session must not clear records or claim
+        # closed — it wakes Muse to stop the cloud session via the
+        # Notte API and verify. (The record-clearing then happens in
+        # the agent flow, after verification.)
         self.pair()
         self._add_relay()
         self.run_cli("server-browser", "set", "--session-id", "s-1",
@@ -276,16 +292,16 @@ class TestRow2NotteLiveCloseClearsRecord(RelayServerCase):
         self.fake.updates.append(msg(10, 111, "/closemebrowser"))
         code, res, _ = self.watch()
         self.assertEqual(code, 0)
+        self.assertEqual(res["event"], "messages")
+        self.assertEqual(res["messages"][0]["owner_command"],
+                         "closemebrowser_notte")
         st = tg.load_state()
-        self.assertIsNone(st["server_browser"]["session_id"])
-        # Row 2: the Notte record must not outlive the close.
-        self.assertIsNone(st["notte_browser"]["session_id"])
-        self.assertIsNone(st["notte_browser"]["viewer_url"])
-        code, res, _ = self.run_cli("notte-browser", "status")
-        self.assertFalse(res["open"])
+        self.assertEqual(st["server_browser"]["session_id"], "s-1")
+        self.assertEqual(st["notte_browser"]["session_id"], "n-1")
         texts = [s.get("text") or "" for s in self.fake.sent]
-        self.assertTrue(any("مرورگر Notte بسته شد" in t for t in texts))
-        self.assertTrue(any("به میوز بگو" in t for t in texts))
+        self.assertTrue(any("دارم مرورگر Notte رو می‌بندم" in t
+                            for t in texts))
+        self.assertFalse(any("بسته شد" in t for t in texts))
 
 
 class TestRow41NotteStatusFiltered(unittest.TestCase):

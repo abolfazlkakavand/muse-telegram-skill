@@ -169,6 +169,7 @@ class TestRelayCommands(W):
 
 class _RelayHandler(BaseHTTPRequestHandler):
     seen = []
+    closed_sessions = set()
 
     def log_message(self, *a):
         pass
@@ -179,6 +180,15 @@ class _RelayHandler(BaseHTTPRequestHandler):
         _RelayHandler.seen.append(
             (self.server.server_address[1],
              self.headers.get("Authorization"), self.path, body))
+        if self.command == "POST" and self.path.endswith("/close"):
+            _RelayHandler.closed_sessions.add(self.path.split("/")[2])
+        if self.command == "GET" and self.path.startswith("/sessions/") \
+                and self.path.split("/")[2] in _RelayHandler.closed_sessions:
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "session not found"}')
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -200,6 +210,7 @@ class TestRelaySelection(W):
             threading.Thread(target=server.serve_forever,
                              daemon=True).start()
         _RelayHandler.seen.clear()
+        _RelayHandler.closed_sessions.clear()
 
     def tearDown(self):
         for server in self.servers:
@@ -382,6 +393,7 @@ class TestNativeRouting(W):
                                        daemon=True)
         self.thread.start()
         _RelayHandler.seen.clear()
+        _RelayHandler.closed_sessions.clear()
         self.pair()
 
     def tearDown(self):
@@ -455,7 +467,11 @@ class TestNativeRouting(W):
         self.assertIsNone(self._sent_button_url())
         self.assertTrue(any("باز نیست" in t for t in self._sent_texts()))
 
-    def test_notte_shot_close_clears_the_record_and_points_to_muse(self):
+    def test_notte_shot_close_wakes_muse_and_keeps_the_record(self):
+        # Row 79: the watchman cannot stop a Notte session, so the
+        # tap acks honestly, clears NOTHING, and wakes Muse with
+        # the session to stop+verify. Claiming «بسته شد» here was
+        # the owner's live bug.
         self.run_cli("notte-browser", "set", "--session-id", "n-1",
                      "--country", "us",
                      "--viewer-url", "https://viewer.example.com/s/abc",
@@ -464,9 +480,17 @@ class TestNativeRouting(W):
                      "--notte-mode", "shot")
         code, res = self._tap("/closemebrowser")
         self.assertEqual(code, 0)
-        self.assertEqual(res["event"], "idle")
-        self.assertIsNone(tg.load_state()["notte_browser"]["session_id"])
-        self.assertTrue(any("به میوز بگو" in t for t in self._sent_texts()))
+        self.assertEqual(res["event"], "messages")
+        m = res["messages"][0]
+        self.assertEqual(m["owner_command"], "closemebrowser_notte")
+        self.assertEqual(m["notte_close"]["session_id"], "n-1")
+        self.assertEqual(m["notte_close"]["mode"], "shot")
+        self.assertNotIn("viewer", str(m["notte_close"]))
+        self.assertEqual(tg.load_state()["notte_browser"]["session_id"],
+                         "n-1")
+        self.assertTrue(any("دارم مرورگر Notte رو می‌بندم" in t
+                            for t in self._sent_texts()))
+        self.assertFalse(any("بسته شد" in t for t in self._sent_texts()))
 
     def test_notte_shot_close_without_a_session_says_nothing_to_close(self):
         self.run_cli("active-browser", "set", "--kind", "notte",
@@ -557,11 +581,10 @@ class TestNativeRouting(W):
         self.assertTrue(any("مرورگر Notte باز نیست" in t
                             for t in self._sent_texts()))
 
-    def test_notte_live_close_names_notte_and_points_to_muse(self):
-        # Row 37 (close): the relay session is closed exactly like a
-        # server session — only the message changes, naming Notte and
-        # saying honestly that the Notte session itself is not stopped
-        # here (row 2 stays out of scope).
+    def test_notte_live_close_wakes_muse_and_keeps_records(self):
+        # Row 79 (live): same wake — the relay close alone does not
+        # stop the cloud session, so neither record is cleared and
+        # nothing claims closed until Muse stops+verifies via API.
         self._configure_relay(scheme="http")
         self._open_relay_session()
         self.run_cli("notte-browser", "set", "--session-id", "n-1",
@@ -572,14 +595,18 @@ class TestNativeRouting(W):
                      "--notte-mode", "live")
         code, res = self._tap("/closemebrowser")
         self.assertEqual(code, 0)
-        self.assertEqual(res["event"], "idle")
-        self.assertIsNone(tg.load_state()["server_browser"]["session_id"])
-        self.assertTrue(any("مرورگر Notte بسته شد" in t
+        self.assertEqual(res["event"], "messages")
+        m = res["messages"][0]
+        self.assertEqual(m["owner_command"], "closemebrowser_notte")
+        self.assertEqual(m["notte_close"]["session_id"], "n-1")
+        self.assertEqual(m["notte_close"]["mode"], "live")
+        self.assertEqual(m["notte_close"]["relay_session_id"], "s-1")
+        st = tg.load_state()
+        self.assertEqual(st["server_browser"]["session_id"], "s-1")
+        self.assertEqual(st["notte_browser"]["session_id"], "n-1")
+        self.assertTrue(any("دارم مرورگر Notte رو می‌بندم" in t
                             for t in self._sent_texts()))
-        self.assertTrue(any("به میوز بگو" in t
-                            for t in self._sent_texts()))
-        self.assertFalse(any("مرورگر سرور بسته شد" in t
-                             for t in self._sent_texts()))
+        self.assertFalse(any("بسته شد" in t for t in self._sent_texts()))
 
 
     def test_server_kind_uses_the_sessions_relay(self):

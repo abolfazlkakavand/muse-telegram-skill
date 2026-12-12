@@ -159,17 +159,23 @@ function pinchZoomRatios(ws) {
 // 720x506 screenshot (natural size), so the displayed image is
 // letterboxed. Returns the content box (screen px) the same way
 // app.js computes it.
-function setPhoneGeometry(frame, width, height) {
-  frame.getBoundingClientRect = () => ({ left: 0, top: 0, width, height });
-  frame.naturalWidth = 720;
-  frame.naturalHeight = 506;
+function setPhoneGeometry(elements, width, height) {
+  // Row 82: layout/mapping derive from the VIEW rect (top-anchored),
+  // so the stub sets the view and the frame to the same phone size.
+  elements.view.getBoundingClientRect =
+    () => ({ left: 0, top: 0, width, height });
+  elements.frame.getBoundingClientRect =
+    () => ({ left: 0, top: 0, width, height });
+  elements.frame.naturalWidth = 720;
+  elements.frame.naturalHeight = 506;
 }
 
 function phoneBox(width, height) {
   const s = Math.min(width / 720, height / 506);
   const w = 720 * s, h = 506 * s;
   return {
-    ox: (width - w) / 2, oy: (height - h) / 2,
+    // Top-anchored (row 82): oy is the view top, never centred.
+    ox: (width - w) / 2, oy: 0,
     scaleX: 1280 / (720 * s), scaleY: 900 / (506 * s),
   };
 }
@@ -423,7 +429,7 @@ test("phone 411x221: a tap at the centre of a 56px box lands inside it", () => {
   const { elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
-  setPhoneGeometry(frame, 411, 221);
+  setPhoneGeometry(elements, 411, 221);
   // The box is 56 viewport px tall, centred on (640, 450):
   // y 422..478. Its centre is screen (205.5, 112.5).
   view.dispatch("pointerdown", touchEvent(1, 206, 113));
@@ -441,7 +447,7 @@ test("phone 315x221: a tap at the centre of a 56px box lands inside it", () => {
   const { elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
-  setPhoneGeometry(frame, 315, 221);
+  setPhoneGeometry(elements, 315, 221);
   view.dispatch("pointerdown", touchEvent(1, 157, 113));
   const starts = sentTouches(ws).filter((m) => m.kind === "touchStart");
   assert.equal(starts.length, 1);
@@ -458,7 +464,7 @@ test("a touch on the black bars is ignored", () => {
   const { elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
-  setPhoneGeometry(frame, 411, 221);
+  setPhoneGeometry(elements, 411, 221);
   view.dispatch("pointerdown", touchEvent(1, 10, 110)); // left bar
   view.dispatch("pointerdown", touchEvent(2, 400, 110)); // right bar
   assert.equal(sentTouches(ws).length, 0,
@@ -549,51 +555,61 @@ test("lift during the outage flushes the end and does not re-start", () => {
     sentTouches(ws).find((m) => m.kind === "touchEnd").points, []);
 });
 
-// Row 46: the frame's natural size drives the mapping, not a
-// hardcoded 1280x900. A Notte viewport of 1365x681 gives a 720x359
-// frame (letterboxed in the 720x506 box); a tap in the middle of the
-// displayed image must land in the middle of the 1280x900 viewport.
-test("a 720x359 frame maps the image centre to the viewport centre", () => {
+// Row 80: a frame from a 1365x681 viewport (override refused)
+// maps through the MEASURED viewport the relay reports in state —
+// the image centre lands on (682, 340), the real centre, not on
+// (640, 450) with y scaled by 900/681 (the owner's bad Notte
+// touch). The box is top-anchored in the 720x506 view: the
+// 720x359 image spans y 0..359, centre (360, 179.5).
+test("a 720x359 frame maps the image centre to the measured viewport centre", () => {
   const { elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
   frame.naturalWidth = 720;
   frame.naturalHeight = 359;
-  // The displayed image is 720x359, centred vertically in the
-  // 720x506 box: it spans y 73.5..432.5, so its centre is (360, 253).
-  view.dispatch("pointerdown", touchEvent(1, 360, 253));
+  ws.onmessage({ data: JSON.stringify({
+    type: "state", control: "user", pageScale: 1,
+    viewportWidth: 1365, viewportHeight: 681,
+  }) });
+  view.dispatch("pointerdown", touchEvent(1, 360, 180));
   const starts = sentTouches(ws).filter((m) => m.kind === "touchStart");
   assert.equal(starts.length, 1);
-  // Centre of the viewport is (640, 450); the touch lift (2 screen
-  // px at the Y scale 900/359, capped at 8 page px) takes 5 off the y.
-  assert.deepEqual(starts[0].points, [{ id: 1, x: 640, y: 445 }]);
+  // Centre of the real viewport is (682, 340); the touch lift
+  // (2 screen px at the Y scale 681/359, capped at 8) takes 4 off.
+  assert.deepEqual(starts[0].points, [{ id: 1, x: 683, y: 337 }]);
 });
 
-// The same frame, with a precise mouse pointer (no lift): the centre
-// maps exactly, and the bottom-right corner of the displayed image
-// maps to the bottom-right of the viewport (within rounding).
+// The same frame, with a precise mouse pointer (no lift): the
+// centre maps exactly, and the bottom-right corner of the
+// displayed image maps to the bottom-right of the measured
+// viewport (within rounding).
 test("a 720x359 frame maps mouse points without the lift", () => {
   const { elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
   frame.naturalWidth = 720;
   frame.naturalHeight = 359;
+  ws.onmessage({ data: JSON.stringify({
+    type: "state", control: "user", pageScale: 1,
+    viewportWidth: 1365, viewportHeight: 681,
+  }) });
   const mouseEvent = (pointerId, clientX, clientY) => ({
     pointerId, pointerType: "mouse", clientX, clientY,
     preventDefault() {},
   });
-  view.dispatch("pointerdown", mouseEvent(1, 360, 253));
+  view.dispatch("pointerdown", mouseEvent(1, 360, 180));
   const pressed = ws.sent.map((s) => JSON.parse(s))
     .find((m) => m.type === "mouse" && m.kind === "mousePressed");
   assert.ok(pressed, "a mouse press must be sent");
-  assert.equal(pressed.x, 640);
-  assert.equal(pressed.y, 450);
-  view.dispatch("pointerdown", mouseEvent(2, 720, 432));
+  assert.equal(pressed.x, 683);
+  assert.ok(Math.abs(pressed.y - 341) <= 1,
+    `centre y is ${pressed.y}, want ~341`);
+  view.dispatch("pointerdown", mouseEvent(2, 720, 359));
   const pressed2 = ws.sent.map((s) => JSON.parse(s))
     .filter((m) => m.type === "mouse" && m.kind === "mousePressed");
-  assert.equal(pressed2[1].x, 1280);
-  assert.ok(Math.abs(pressed2[1].y - 900) <= 1,
-    `bottom-right y is ${pressed2[1].y}, want ~900`);
+  assert.equal(pressed2[1].x, 1365);
+  assert.ok(Math.abs(pressed2[1].y - 681) <= 1,
+    `bottom-right y is ${pressed2[1].y}, want ~681`);
 });
 
 // Before the first frame loads the natural size is 0: viewPoint
@@ -623,7 +639,7 @@ test("live pinch zoom: wrapper box stays fixed, no transform, ratios track (phon
   const view = elements.view;
   const frame = elements.frame;
   const clip = elements["frame-clip"];
-  setPhoneGeometry(frame, 411, 221);
+  setPhoneGeometry(elements, 411, 221);
   frame.naturalWidth = 720;
   frame.naturalHeight = 506;
   const VIEW_W = 411, VIEW_H = 221;
@@ -721,7 +737,7 @@ test("pinch both directions: the wrapper box never changes, no transform, live r
   const view = elements.view;
   const frame = elements.frame;
   const clip = elements["frame-clip"];
-  setPhoneGeometry(frame, 411, 221);
+  setPhoneGeometry(elements, 411, 221);
   frame.naturalWidth = 720;
   frame.naturalHeight = 506;
   const box = phoneBox(411, 221);
@@ -874,7 +890,7 @@ test("pinchZoom carries the fingers' midpoint in frame coords", () => {
   const { clock, elements, ws } = loadApp();
   const view = elements.view;
   const frame = elements.frame;
-  setPhoneGeometry(frame, 720, 506);
+  setPhoneGeometry(elements, 720, 506);
   view.dispatch("pointerdown", touchEvent(1, 90, 253));
   view.dispatch("pointerdown", touchEvent(2, 270, 253));
   clock.now += 40;
@@ -905,12 +921,13 @@ test("the slider sits below the frame in portrait, not on it", () => {
   const frame = elements.frame;
   const slider = elements["zoom-slider"];
   view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 382, height: 854 });
-  setPhoneGeometry(frame, 382, 854);
+  setPhoneGeometry(elements, 382, 854);
   frame.dispatch("load", {});
   // The frame (720x506 image in a 382x854 view) is 382 wide and
-  // ~268 tall, centred: its bottom is ~561, the view is 854.
+  // ~268 tall, TOP-anchored (row 82, so the keyboard cannot cover
+  // it): its bottom is ~268, the view is 854.
   const s = Math.min(382 / 720, 854 / 506);
-  const frameBottom = (854 - 506 * s) / 2 + 506 * s;
+  const frameBottom = 506 * s;
   assert.equal(slider.style.display, "flex",
     "the slider must be visible on a portrait phone");
   assert.ok(slider.classList.contains("zoom-horizontal"),
@@ -941,7 +958,7 @@ test("the slider sits to the frame's right in landscape", () => {
   const frame = elements.frame;
   const slider = elements["zoom-slider"];
   view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 854, height: 382 });
-  setPhoneGeometry(frame, 854, 382);
+  setPhoneGeometry(elements, 854, 382);
   frame.dispatch("load", {});
   const s = Math.min(854 / 720, 382 / 506);
   const frameRight = (854 - 720 * s) / 2 + 720 * s;
@@ -969,7 +986,7 @@ test("slider drag sends at most ~30/sec but updates the thumb every move", () =>
   const thumb = elements["zoom-thumb"];
   const value = elements["zoom-value"];
   view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 382, height: 854 });
-  setPhoneGeometry(frame, 382, 854);
+  setPhoneGeometry(elements, 382, 854);
   frame.dispatch("load", {});
   assert.ok(slider.classList.contains("zoom-horizontal"),
     "the slider must be horizontal for this drag");
@@ -1008,7 +1025,7 @@ test("vertical slider value comes from the pointer height", () => {
   const track = elements["zoom-track"];
   const thumb = elements["zoom-thumb"];
   view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 854, height: 382 });
-  setPhoneGeometry(frame, 854, 382);
+  setPhoneGeometry(elements, 854, 382);
   frame.dispatch("load", {});
   assert.ok(slider.classList.contains("zoom-vertical"),
     "the slider must be vertical for this drag");

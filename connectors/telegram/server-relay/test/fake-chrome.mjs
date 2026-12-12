@@ -129,6 +129,11 @@ export async function startFakeChrome(opts = {}) {
   let probeTemplate = { ...HEADLESS_PROBE };
   let geometryTemplate = { ...HEADLESS_GEOMETRY };
   let windowResizeStuck = false;
+  // Row 80: Notte refuses Emulation.setDeviceMetricsOverride when
+  // screenWidth/screenHeight ride along, and a plain override
+  // really resizes the viewport. The fake models both, plus a
+  // reject-everything mode for the measured-viewport fallback.
+  let metricsOverrideReject = false;
   let lastWindowTargetId = null;
   // Row 66: hang the next N synthesised pinch gestures (no reply,
   // no scale change) — a gesture Chrome never answers, so the
@@ -292,6 +297,28 @@ export async function startFakeChrome(opts = {}) {
     let error = null;
     if (!KNOWN_METHODS.has(method)) {
       error = { code: -32601, message: `'${method}' wasn't found` };
+    } else if (method === "Emulation.setDeviceMetricsOverride") {
+      if (metricsOverrideReject
+          || params.screenWidth !== undefined
+              && target.rejectScreenDims) {
+        error = { code: -32000, message: "Native desktop viewport: "
+          + "supports desktop width/height at the native DPR; "
+          + "mobile, custom display and device emulation are "
+          + "unsupported" };
+      } else {
+        const g = target.geometry
+          || (target.geometry = { ...HEADLESS_GEOMETRY });
+        const deltaW = g.outerWidth - g.innerWidth;
+        const deltaH = g.outerHeight - g.innerHeight;
+        g.innerWidth = params.width;
+        g.innerHeight = params.height;
+        g.outerWidth = params.width + deltaW;
+        g.outerHeight = params.height + deltaH;
+        if (params.screenWidth !== undefined) {
+          g.screenWidth = params.screenWidth;
+          g.screenHeight = params.screenHeight;
+        }
+      }
     } else if (method === "Page.navigate") {
       navigations.push(params.url);
       if (failNavigateCount > 0) {
@@ -1116,10 +1143,12 @@ export async function startFakeChrome(opts = {}) {
     setBrowserProbe(v) { probeTemplate = { ...HEADLESS_PROBE, ...v }; },
     setGeometry(v) { geometryTemplate = { ...HEADLESS_GEOMETRY, ...v }; },
     setWindowResizeStuck(v) { windowResizeStuck = Boolean(v); },
+    setMetricsOverrideReject(v) { metricsOverrideReject = Boolean(v); },
     resetProbeAndGeometry() {
       probeTemplate = { ...HEADLESS_PROBE };
       geometryTemplate = { ...HEADLESS_GEOMETRY };
       windowResizeStuck = false;
+      metricsOverrideReject = false;
     },
     emitInPageRequest,
     emitFrame,
