@@ -162,7 +162,7 @@ class TestSchedules(W):                                    # Feature 2
         with mock.patch.object(tg.time, "time", return_value=base + 15):
             code, res, _ = self.watch(1)
         self.assertEqual((code, res["event"]), (0, "idle"))
-        self.assertEqual(self.fake.sent[s0]["text"], "ping")
+        self.assertEqual(self.fake.sent[s0]["text"], "⏰ یادآوری\n\nping")
         self.assertEqual(tg.load_state()["schedules"], [])
 
         # 3. Delayed within 6h gets [Delayed] tag; delayed > 6h is dropped/skipped
@@ -179,7 +179,7 @@ class TestSchedules(W):                                    # Feature 2
         with mock.patch.object(tg.time, "time", return_value=base + 4000):
             self.watch(1)
         texts = [s["text"] for s in self.fake.sent[s1:]]
-        self.assertEqual(texts, ["[Delayed] within 6h"])
+        self.assertEqual(texts, ["⏰ یادآوری (با تأخیر)\n\nwithin 6h"])
         self.assertEqual(tg.load_state()["schedules"], [])
 
         # 4. Wake schedule exits watch with event: scheduled and advances daily next_run
@@ -235,7 +235,8 @@ class TestSchedules(W):                                    # Feature 2
             code, res, _ = self.watch(1)
         self.assertEqual((code, res["event"]), (0, "idle"))
         self.assertEqual(len(self.fake.sent), s0 + 1)
-        self.assertEqual(self.fake.sent[s0]["text"], "tz-proof reminder")
+        self.assertEqual(self.fake.sent[s0]["text"],
+                         "⏰ یادآوری\n\ntz-proof reminder")
         scheds = tg.load_state()["schedules"]
         self.assertEqual(len(scheds), 1)
         self.assertGreater(scheds[0]["next_run"], base + 3600 * 20)

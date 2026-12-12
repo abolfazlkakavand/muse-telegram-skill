@@ -82,7 +82,14 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.7.0"
+VERSION = "3.7.1"
+def _ltr(text):
+    """Isolate an LTR string (version, id, path) inside RTL Persian text
+    with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
+    renders in order instead of reversed («dev-3.7.0»)."""
+    return "\u2066" + str(text) + "\u2069"
+
+
 API_HOST = "api.telegram.org"
 ALLOWED_HOSTS = (API_HOST,)
 CRED_NAMES = ("custom.telegram",)
@@ -130,8 +137,11 @@ RESERVED_CALLBACK_PREFIXES = ("gm:", "clr:", "gr:", "ownok:", "ownno:",
 # selected workspace files) — never secrets, state or credentials, and
 # honestly NOT the official in-app «Download your agent data» export,
 # which only the owner can trigger inside the app.
-DATA_CONFIRM_TEXT = ("این کل دیتا یا همون اطلاعات میوز شما هست. آیا مطمئن هستید که "
-                     "میخواهید اطلاعات یا همون دیتا برای شما از تلگرام ارسال بشه؟")
+DATA_CONFIRM_TEXT = ("📦 ارسال اطلاعات\n\n"
+                     "این کل دیتا یا همون اطلاعات میوز شما هست. آیا مطمئن هستید که "
+                     "میخواهید اطلاعات یا همون دیتا برای شما از تلگرام ارسال بشه؟\n\n"
+                     "• حافظه، تنظیمات و خلاصه آلارم‌ها فرستاده می‌شه\n"
+                     "• هیچ رمز یا توکنی داخلش نیست")
 DATA_REQUEST_TTL = 600
 DATA_REQUEST_MAX = 20
 DATA_PART_MAX = 49 * 1024 * 1024   # each sent part stays under the 50 MB cap
@@ -2360,9 +2370,11 @@ def _require_owner_approval(args, op, payload, description,
         created = (cid, dict(rec))
     cid, rec = created
     text = ("⚠️ تأیید مالک لازم است\n\n"
+            "📋 کاری که قرار است انجام شود:\n"
             f"{description}\n\n"
-            "اگر خودت این کار را خواسته‌ای، تأیید کن. "
-            "این تأیید فقط برای همین کار و فقط یک بار است و تا ۱۰ دقیقه اعتبار دارد.")
+            "• فقط برای همین کار و فقط یک بار\n"
+            "• تا ۱۰ دقیقه اعتبار دارد\n\n"
+            "اگر خودت این کار را خواسته‌ای، تأیید کن.")
     markup = {"inline_keyboard": [[
         {"text": "تأیید می‌کنم ✅", "callback_data": f"ownok:{cid}"},
         {"text": "نه، انجام نده ❌", "callback_data": f"ownno:{cid}"},
@@ -7616,28 +7628,29 @@ def status_text(i):
     w, s, h = i["watchman"], i["session"], i["hook"]
     hb = "n/a" if w["heartbeat_age_s"] is None else f"{w['heartbeat_age_s']}s ago"
     hk = "never ran" if h["last_check_age_s"] is None else f"{h['last_check_age_s']}s ago"
-    lines = [f"Watchman: {'running' if w['running'] else 'not running'} (heartbeat {hb})",
-             f"Version: {i.get('version') or VERSION}",
-             f"Session: {s['handled']}/{s['rotate_after']} messages handled",
-             f"Pending: {i['pending_unacked']}, paired chats: {i['paired_chats']}, "
+    lines = ["📊 وضعیت ربات", "",
+             f"• Watchman: {'running' if w['running'] else 'not running'} (heartbeat {hb})",
+             f"• Version: {_ltr(i.get('version') or VERSION)}",
+             f"• Session: {s['handled']}/{s['rotate_after']} messages handled",
+             f"• Pending: {i['pending_unacked']}, paired chats: {i['paired_chats']}, "
              f"schedules: {i.get('scheduled_count', 0)}",
-             f"Hook: last check {hk}, restarts last hour {h['restarts_last_hour']}"]
+             f"• Hook: last check {hk}, restarts last hour {h['restarts_last_hour']}"]
     if i.get("held_messages"):
-        lines.append(f"Held (group without an owner): {i['held_messages']}")
+        lines.append(f"• Held (group without an owner): {i['held_messages']}")
     if w["last_error"]:
         if w.get("retrying"):
             mins = w.get("retrying_for_minutes") or 0
-            lines.append(f"Retrying for {mins} minute(s); last error: {w['last_error']}")
+            lines.append(f"• Retrying for {mins} minute(s); last error: {w['last_error']}")
         else:
-            lines.append("Last error: " + w["last_error"])
+            lines.append("• Last error: " + w["last_error"])
     lat = i.get("latency") or {}
     a2d = lat.get("arrival_to_deliver") or {}
     d2a = lat.get("deliver_to_ack") or {}
     if a2d.get("samples"):
-        lines.append(f"Latency arrival→deliver: median {a2d['median_s']}s, "
+        lines.append(f"• Latency arrival→deliver: median {a2d['median_s']}s, "
                      f"p95 {a2d['p95_s']}s ({a2d['samples']} samples)")
     if d2a.get("samples"):
-        lines.append(f"Latency deliver→ack: median {d2a['median_s']}s, "
+        lines.append(f"• Latency deliver→ack: median {d2a['median_s']}s, "
                      f"p95 {d2a['p95_s']}s ({d2a['samples']} samples)")
     return "\n".join(lines)
 
@@ -9280,15 +9293,17 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
                  "callback_data": f"upd:stop:{m['pending_id']}"},
             ]]}
             _say(m["chat_id"],
-                 f"نصب نسخه {m['version']} چند دقیقه اتصال تلگرام رو "
-                 "قطع می‌کنه. اگه وسط نصب مشکلی پیش بیاد، خودکار به "
-                 "نسخه قبلی برمی‌گرده و قطع نمی‌مونی.\n\n"
+                 f"⚠️ تأیید نهایی نصب\n\n"
+                 f"• نسخه جدید: {_ltr(m['version'])}\n"
+                 "• نصب چند دقیقه اتصال تلگرام رو قطع می‌کنه\n"
+                 "• اگه وسط نصب مشکلی پیش بیاد، خودکار به نسخه قبلی "
+                 "برمی‌گرده و قطع نمی‌مونی\n\n"
                  "مطمئنی نصب کنم؟", reply_markup=markup)
             continue
         if kind == "upd_no":
             _clear_keyboard(m["chat_id"], m.get("message_id"))
             _say(m["chat_id"],
-                 f"باشه، نسخه {m['version']} رو نصب نمی‌کنم ❌")
+                 f"باشه، نسخه {_ltr(m['version'])} رو نصب نمی‌کنم ❌")
             continue
         if kind == "upd_later":
             _clear_keyboard(m["chat_id"], m.get("message_id"))
@@ -9298,7 +9313,7 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
         if kind == "upd_go":
             _clear_keyboard(m["chat_id"], m.get("message_id"))
             _say(m["chat_id"],
-                 f"✅ باشه، دارم نسخه {m['version']} رو نصب می‌کنم… "
+                 f"✅ باشه، دارم نسخه {_ltr(m['version'])} رو نصب می‌کنم…\n"
                  "چند دقیقه اتصال قطع می‌شه.")
             continue
         if kind == "clear_ask":
@@ -9874,7 +9889,8 @@ def _run_due_schedules(now):
     for ev, fields in events_to_log:
         log_event(ev, **fields)
     for sid, cid, txt, delayed in to_send:
-        body = f"[Delayed] {txt}" if delayed else txt
+        body = ("⏰ یادآوری (با تأخیر)\n\n" + txt if delayed
+                else "⏰ یادآوری\n\n" + txt)
         _say(cid, body)
         log_event("schedule_sent", id=sid, delayed=delayed)
     if wake_event is not None:
@@ -12853,20 +12869,48 @@ def _fetch_latest_release():
             if isinstance(data.get("html_url"), str) else None}
 
 
-def _release_notes_summary(notes, limit=UPDATE_NOTES_MAX):
-    """Tidy one-paragraph summary of release notes for the notify text."""
+def _release_notes_bullets(notes, limit=UPDATE_NOTES_MAX, max_items=6):
+    """Short, deduped change bullets from release notes for the notify.
+
+    Release bodies repeat themselves (title, summary paragraph, bullet
+    list, changelog link); the notify must never dump that as one wall
+    of text. Headings and link-only lines are dropped, markdown marks
+    stripped, duplicate lines removed (case/space-insensitive), each
+    bullet capped and at most `max_items` kept within `limit` chars."""
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", notes or "")
-    lines = []
-    for line in text.splitlines():
-        line = line.strip().lstrip("#").strip()
-        line = re.sub(r"[*_`>]", "", line).strip()
-        if line:
-            lines.append(line)
-    summary = " ".join(lines)
-    summary = re.sub(r"\s+", " ", summary).strip()
-    if len(summary) > limit:
-        summary = summary[:limit].rsplit(" ", 1)[0].rstrip(" ،,") + "…"
-    return summary
+    bullets, seen = [], set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"^[-*•]\s+", "", line)
+        line = re.sub(r"[*_`>]", "", line).strip(" \t-")
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line or line.lower().startswith(
+                ("full changelog", "what's changed", "whats changed")):
+            continue
+        if re.fullmatch(r"https?://\S+", line):
+            continue
+        key = line.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(line) > 160:
+            line = line[:160].rsplit(" ", 1)[0].rstrip(" ،,") + "…"
+        bullets.append(line)
+    kept, total = [], 0
+    for line in bullets[:max_items]:
+        if kept and total + len(line) > limit:
+            break
+        kept.append(line)
+        total += len(line)
+    return kept
+
+
+def _release_notes_summary(notes, limit=UPDATE_NOTES_MAX):
+    """Back-compat one-line summary (bullets joined); the notify itself
+    uses the bullet list, never this paragraph."""
+    return " • ".join(_release_notes_bullets(notes, limit))
 
 
 def _relay_update_info(st, latest_version):
@@ -12891,18 +12935,51 @@ def _relay_update_info(st, latest_version):
 
 
 def _update_notify_text(version, notes, relay_infos):
-    lines = [f"نسخه جدید اسکیل تلگرام اومد، نسخه {version}",
-             f"نسخه فعلی: {VERSION}"]
-    summary = _release_notes_summary(notes)
-    if summary:
-        lines += ["", "تغییرات:", summary]
+    """Tidy classic (plain-text) update notify: title, version lines
+    with bidi-isolated numbers, change bullets, relay note, question.
+    Used as the fallback when Telegram definitely rejects the rich
+    form; the buttons ride on either form."""
+    lines = ["🆕 نسخه جدید اسکیل تلگرام اومد", "",
+             f"• نسخه جدید: {_ltr(version)}",
+             f"• نسخه فعلی: {_ltr(VERSION)}"]
+    bullets = _release_notes_bullets(notes)
+    if bullets:
+        lines += ["", "📋 تغییرات:"]
+        lines += [f"• {b}" for b in bullets]
     behind = [r for r in relay_infos if r.get("update_available")]
     if behind:
-        names = "، ".join(f"{r['name']} ({r['version']})" for r in behind)
-        lines += ["", f"مرورگر سرور (رله) هم نسخه قدیمی‌تره: {names}. "
-                      "آپدیت رله از راه دور انجام نمی‌شه؛ دستور آماده‌اش "
-                      "بعد از نصب اسکیل برات فرستاده می‌شه."]
+        lines += ["", "🌐 مرورگر سرور:"]
+        for r in behind:
+            lines.append(f"• {r['name']}: نسخه {_ltr(r['version'])} "
+                         "(قدیمی‌تره)")
+        lines.append("• آپدیت رله از راه دور انجام نمی‌شه؛ دستور "
+                     "آماده‌اش بعد از نصب اسکیل برات فرستاده می‌شه.")
     lines += ["", "نصب کنم؟"]
+    return "\n".join(lines)
+
+
+def _update_notify_rich_text(version, notes, relay_infos):
+    """Rich (Markdown, RTL) update notify — the primary form. Bot API
+    sendRichMessage accepts reply_markup inline keyboards, so the
+    install buttons work on the rich message itself; on a definite
+    Telegram rejection the caller falls back to the tidy classic text
+    with the same buttons."""
+    lines = ["# 🆕 نسخه جدید اسکیل تلگرام اومد", "",
+             f"- نسخه جدید: `{version}`",
+             f"- نسخه فعلی: `{VERSION}`"]
+    bullets = _release_notes_bullets(notes)
+    if bullets:
+        lines += ["", "## 📋 تغییرات", ""]
+        lines += [f"- {b}" for b in bullets]
+    behind = [r for r in relay_infos if r.get("update_available")]
+    if behind:
+        lines += ["", "## 🌐 مرورگر سرور", ""]
+        for r in behind:
+            lines.append(f"- {r['name']}: نسخه `{r['version']}` "
+                         "(قدیمی‌تره)")
+        lines.append("- آپدیت رله از راه دور انجام نمی‌شه؛ دستور "
+                     "آماده‌اش بعد از نصب اسکیل برات فرستاده می‌شه.")
+    lines += ["", "**نصب کنم؟**"]
     return "\n".join(lines)
 
 
@@ -12981,8 +13058,22 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
                      or not version_newer(pend.get("version"), VERSION)):
             upd["pending"] = None
             pend = None
+        # A newer release supersedes a still-unanswered notify for an
+        # older version: the old pending is replaced (its buttons go
+        # stale by id and can never install the old version) and the
+        # owner is notified about the newest version instead. An
+        # already double-confirmed (approved) install is never
+        # superseded mid-flight.
+        superseded = None
+        if (pend and available
+                and pend.get("stage") in ("notified", "confirm2")
+                and version_newer(release["version"],
+                                  pend.get("version"))):
+            superseded = {"version": pend.get("version"),
+                          "chat_id": pend.get("chat_id"),
+                          "message_id": pend.get("message_id")}
         should_notify = bool(
-            notify and available and pend is None
+            notify and available and (pend is None or superseded)
             and (explicit
                  or (upd.get("suppressed_version") != release["version"]
                      and not (upd.get("snoozed_version")
@@ -12993,6 +13084,7 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
                               and upd.get("snoozed_version")
                               != release["version"]))))
         report["pending_version"] = (pend or {}).get("version") if pend else None
+        report["superseded_version"] = (superseded or {}).get("version")
         report["suppressed_version"] = upd.get("suppressed_version")
         report["snoozed_version"] = upd.get("snoozed_version")
         save_state(st)
@@ -13015,6 +13107,9 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
                 notify_text = _update_notify_text(
                     upd["latest_version"], upd.get("release_notes") or "",
                     relay_infos)
+                rich_text = _update_notify_rich_text(
+                    upd["latest_version"], upd.get("release_notes") or "",
+                    relay_infos)
         sent = False
         if pend_id:
             markup = {"inline_keyboard": [
@@ -13025,14 +13120,34 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
                 [{"text": "بعدا یادآوری کن ⏰",
                   "callback_data": f"upd:later:{pend_id}"}],
             ]}
+            # Rich first (structured, RTL, buttons on the rich
+            # message); classic tidy text only on a DEFINITE Telegram
+            # rejection of the rich form. An unknown outcome (network)
+            # never falls back — that could duplicate the notify.
+            rich_fallback = False
             try:
-                res = api("sendMessage",
-                          {"chat_id": chat_id, "text": notify_text,
+                res = api("sendRichMessage",
+                          {"chat_id": chat_id,
+                           "rich_message": {"markdown": rich_text,
+                                            "is_rtl": True},
                            "reply_markup": markup}, retry=False)
                 sent = True
             except CliError as exc:
-                log_event("update_notify_failed",
-                          error_code=exc.extra.get("error_code"))
+                if exc.extra.get("error_code") is not None:
+                    rich_fallback = True
+                    try:
+                        res = api("sendMessage",
+                                  {"chat_id": chat_id,
+                                   "text": notify_text,
+                                   "reply_markup": markup}, retry=False)
+                        sent = True
+                    except CliError as exc2:
+                        log_event("update_notify_failed",
+                                  error_code=exc2.extra.get("error_code"))
+                else:
+                    log_event("update_notify_failed",
+                              error_code=None)
+            report["rich_fallback"] = rich_fallback
             with state_lock():
                 st = load_state()
                 upd = st["update"]
@@ -13048,6 +13163,24 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
                         upd["pending"] = None
                     st["update"] = upd
                     save_state(st)
+            if sent and superseded and superseded.get("message_id"):
+                # The old notify becomes a tidy superseded note with
+                # no buttons; even if this edit fails, its buttons are
+                # already stale (pending id replaced) and install
+                # nothing.
+                try:
+                    api("editMessageText",
+                        {"chat_id": superseded["chat_id"],
+                         "message_id": superseded["message_id"],
+                         "text": ("ℹ️ این پیام قدیمی شده\n\n"
+                                  f"• نسخه {_ltr(superseded['version'])} "
+                                  "دیگه نصب نمی‌شه\n"
+                                  "• نسخه جدیدتر اومده؛ پیام تازه‌تر "
+                                  "رو ببین"),
+                         "reply_markup": {"inline_keyboard": []}},
+                        retry=False)
+                except CliError:
+                    pass
         report["notified"] = sent
     return report
 
@@ -13425,8 +13558,10 @@ def cmd_update_install(a):
         _ledger_complete(operation_id, result)
         log_event("update_failed", version=pend["version"],
                   rolled_back=result["rolled_back"])
-        _say(chat_id, f"آپدیت نشد ❌\nنسخه قبلی ({VERSION}) برگشت و "
-                      f"اتصال سر جاشه.\nدلیل: {reason}")
+        _say(chat_id, f"آپدیت نشد ❌\n\n"
+                      f"• نسخه قبلی ({_ltr(VERSION)}) برگشت\n"
+                      f"• اتصال سر جاشه\n"
+                      f"• دلیل: {reason}")
         out(dict(result, ok=False))
         sys.exit(1)
     with state_lock():
@@ -13451,13 +13586,14 @@ def cmd_update_install(a):
                                     ("installed", "version",
                                      "from_version")})
     log_event("update_installed", version=pend["version"])
-    _say(chat_id, f"نسخه جدید {pend['version']} با موفقیت نصب شد ✅")
+    _say(chat_id, f"✅ نسخه جدید {_ltr(pend['version'])} با موفقیت نصب شد")
     behind = [r for r in relay_infos if r.get("update_available")]
     if behind:
         names = "، ".join(r["name"] for r in behind)
         _say(chat_id,
-             f"مرورگر سرور ({names}) هنوز نسخه قدیمی‌تره. آپدیتش از راه "
-             "دور انجام نمی‌شه؛ این دستور رو روی سرورت (Termius) اجرا کن:\n"
+             f"🌐 مرورگر سرور ({names}) هنوز نسخه قدیمی‌تره.\n\n"
+             "آپدیتش از راه دور انجام نمی‌شه؛ این دستور رو روی سرورت "
+             "(Termius) اجرا کن:\n"
              f"`{RELAY_UPDATE_COMMAND}`")
     out(dict(result, ok=True,
              next="Restart the watchman now so the new code takes over: "

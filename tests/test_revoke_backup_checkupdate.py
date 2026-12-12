@@ -346,21 +346,24 @@ class TestCheckUpdate(RevokeBase):
                                         "--notify", "--explicit")
             self.assertEqual(code, 0, res)
             self.assertTrue(res["notified"])
-            notify = [s for s in self.fake.sent
-                      if "نسخه جدید" in s["text"]]
+            notify = [b for m, b, _ in self.fake.calls
+                      if m == "sendRichMessage"
+                      and "نسخه جدید" in b["rich_message"]["markdown"]]
             self.assertEqual(len(notify), 1)
-            self.assertIn("9.9.9", notify[0]["text"])
+            self.assertIn("9.9.9", notify[0]["rich_message"]["markdown"])
             # Again while pending: reported, not duplicated.
             code, res, _ = self.run_cli("update-check", "--force",
                                         "--notify", "--explicit")
             self.assertEqual(code, 0, res)
             self.assertFalse(res["notified"])
             self.assertEqual(res["pending_version"], "9.9.9")
-            self.assertEqual(len([s for s in self.fake.sent
-                                  if "نسخه جدید" in s["text"]]), 1)
+            self.assertEqual(len([b for m, b, _ in self.fake.calls
+                                  if m == "sendRichMessage"
+                                  and "نسخه جدید" in
+                                  b["rich_message"]["markdown"]]), 1)
 
     def test_version_is_370(self):
-        self.assertEqual(tg.VERSION, "3.7.0")
+        self.assertEqual(tg.VERSION, "3.7.1")
 
 
 class TestRecoveryRepair(RevokeBase):
