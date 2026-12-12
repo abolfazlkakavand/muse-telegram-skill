@@ -31,7 +31,8 @@ class TestRotationWarning(W):
         st = tg._blank_state()
         self.assertEqual(st["rotation_prompt"],
                          {"state": "none", "remind_at_handled": None,
-                          "memory_mode": None, "prompt_id": None})
+                          "memory_mode": None, "prompt_id": None,
+                          "warned_at_handled": None})
         self.assertEqual(st["version"], 4)
 
     def test_normalize_drops_bad_rotation_prompt(self):
@@ -43,7 +44,8 @@ class TestRotationWarning(W):
         st = tg.load_state()
         self.assertEqual(st["rotation_prompt"],
                          {"state": "none", "remind_at_handled": None,
-                          "memory_mode": None, "prompt_id": None})
+                          "memory_mode": None, "prompt_id": None,
+                          "warned_at_handled": None})
         raw["rotation_prompt"] = {"state": "snoozed", "remind_at_handled": 60,
                                   "memory_mode": "main", "prompt_id": "a1b2c3d4"}
         tg._write_json_file(tg.spath("state.json"), raw)
@@ -172,7 +174,9 @@ class TestRotationWarning(W):
         self.assertEqual(st["rotation_prompt"]["remind_at_handled"], 70)
         self.assertIn(tg.ROT_SNOOZE_TEXT, [b.get("text") for b in self.fake.sent])
 
-    def test_stale_prompt_id_tap_is_rejected(self):
+    def test_stale_prompt_id_later_tap_still_snoozes(self):
+        # 2026-12-12: a later/snooze tap on an older warning message must
+        # snooze, not vanish while state stays "warned" forever.
         self.pair()
         pid = self._warned(handled=50)
         self.fake.updates.append(cb_update(
@@ -180,10 +184,10 @@ class TestRotationWarning(W):
         code, res, _ = self.watch()
         self.assertEqual((code, res["event"]), (0, "idle"))
         st = tg.load_state()
-        self.assertEqual(st["rotation_prompt"]["state"], "warned")
-        self.assertEqual(st["rotation_prompt"]["prompt_id"], pid)
-        self.assertNotIn(tg.ROT_LATER_TEXT,
-                         [b.get("text") for b in self.fake.sent])
+        self.assertEqual(st["rotation_prompt"]["state"], "snoozed")
+        self.assertEqual(st["rotation_prompt"]["remind_at_handled"], 60)
+        self.assertIn(tg.ROT_LATER_TEXT,
+                      [b.get("text") for b in self.fake.sent])
         ans = [b for meth, b, _ in self.fake.calls
                if meth == "answerCallbackQuery"]
         self.assertTrue(any(a["callback_query_id"] == "cq1" for a in ans))

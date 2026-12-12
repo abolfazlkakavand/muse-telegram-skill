@@ -454,7 +454,8 @@ def state_lock():
 
 def _blank_rotation_prompt():
     return {"state": "none", "remind_at_handled": None,
-            "memory_mode": None, "prompt_id": None}
+            "memory_mode": None, "prompt_id": None,
+            "warned_at_handled": None}
 
 
 def _blank_state():
@@ -947,8 +948,13 @@ def _normalize_state(raw, issues=None):
     if pid is not None and not isinstance(pid, str):
         issues.append("rotation_prompt.prompt_id")
         pid = None
+    wah = rp.get("warned_at_handled")
+    if wah is not None and not (_is_int(wah) and wah >= 0):
+        issues.append("rotation_prompt.warned_at_handled")
+        wah = None
     st["rotation_prompt"] = {"state": rp_state, "remind_at_handled": rah,
-                             "memory_mode": mm, "prompt_id": pid}
+                             "memory_mode": mm, "prompt_id": pid,
+                             "warned_at_handled": wah}
     st["config"] = _normalize_config(st.get("config"), issues)
     if st.get("bot_username") is not None and not isinstance(st.get("bot_username"), str):
         issues.append("bot_username")
@@ -4803,22 +4809,38 @@ def _handle_internal_callback(st, m, natives):
             return True
         rp = st.get("rotation_prompt") or {}
         pid = parts[2]
-        if (m.get("chat_type") != "private"
-                or m["from"]["id"] not in _owner_ids(st)
-                or rp.get("state") != "warned"
-                or not pid or rp.get("prompt_id") != pid):
+        owner_private = (m.get("chat_type") == "private"
+                         and m["from"]["id"] in _owner_ids(st))
+        # "change" is sensitive: only the current warning's exact button
+        # counts. "later"/"snooze" only postpone, so a tap on an older
+        # warning message (stale prompt_id after a re-warning) still
+        # snoozes instead of being silently dropped while state stays
+        # "warned" forever.
+        if parts[1] == "change":
+            accepted = (owner_private and rp.get("state") == "warned"
+                        and bool(pid) and rp.get("prompt_id") == pid)
+        else:
+            accepted = (owner_private
+                        and rp.get("state") in ("warned", "snoozed"))
+        if not accepted:
+            log_event("rotation_answer", action="rejected",
+                      tapped=parts[1], state=rp.get("state"))
             return True
         rp = dict(rp)
         if parts[1] == "change":
             rp.update({"state": "confirmed", "remind_at_handled": None,
-                       "prompt_id": None})
+                       "prompt_id": None, "warned_at_handled": None})
             st["rotation_prompt"] = rp
             natives.append(("rot_change", {"chat_id": cid, "message_id": mid}))
             log_event("rotation_answer", action="change")
             return "deliver"
         delta = 10 if parts[1] == "later" else 20
         rah = _session(st)["handled"] + delta
-        rp.update({"state": "snoozed", "remind_at_handled": rah, "prompt_id": None})
+        prev_rah = rp.get("remind_at_handled")
+        if rp.get("state") == "snoozed" and _is_int(prev_rah):
+            rah = max(prev_rah, rah)  # never shorten an existing snooze
+        rp.update({"state": "snoozed", "remind_at_handled": rah,
+                   "prompt_id": None, "warned_at_handled": None})
         st["rotation_prompt"] = rp
         natives.append((f"rot_{parts[1]}", {"chat_id": cid, "message_id": mid,
                                             "remind_at_handled": rah}))
@@ -4835,7 +4857,8 @@ def _handle_internal_callback(st, m, natives):
             return True
         rp = dict(rp)
         rp.update({"state": "confirmed", "memory_mode": mode,
-                   "remind_at_handled": None, "prompt_id": None})
+                   "remind_at_handled": None, "prompt_id": None,
+                   "warned_at_handled": None})
         st["rotation_prompt"] = rp
         natives.append(("mem_choice", {"chat_id": cid, "message_id": mid}))
         log_event("rotation_answer", action="memory_choice", memory_mode=mode)
@@ -5910,11 +5933,21 @@ def _deliver():
     rp = st.get("rotation_prompt") or {}
     rp_state = rp.get("state") or "none"
     rah = rp.get("remind_at_handled")
+    wah = rp.get("warned_at_handled")
     projected = s["handled"] + len(due)
     has_new = any(m.get("owner_command") == "new" for m in due)
+    # An unanswered warning re-warns after a bounded number of further
+    # handled messages (half the rotation budget, at least 10): a missed
+    # or dismissed warning must never silence rotation forever, and the
+    # interval is wider than both snooze choices (10/20) so it cannot
+    # spam. Legacy warned state without warned_at_handled re-warns at
+    # once, which also migrates stuck installs with no state surgery.
+    rewarn_after = max(10, limit // 2)
     should_warn = bool(cfg(st, "rotation_warning")) and (not has_new and (
         (projected >= limit and rp_state == "none")
-        or (rp_state == "snoozed" and _is_int(rah) and projected >= rah)))
+        or (rp_state == "snoozed" and _is_int(rah) and projected >= rah)
+        or (rp_state == "warned" and projected >= limit
+            and (not _is_int(wah) or projected >= wah + rewarn_after))))
     should_rotate = projected >= limit or has_new
     if should_rotate and rp_state != "confirmed":
         next_msg += (" Rotation is not confirmed yet: send the rotation warning "
@@ -6581,7 +6614,8 @@ def cmd_session(a):
             snooze_log = None
             if a.state == "warned":
                 rp = {"state": "warned", "remind_at_handled": None,
-                      "memory_mode": None, "prompt_id": secrets.token_hex(4)}
+                      "memory_mode": None, "prompt_id": secrets.token_hex(4),
+                      "warned_at_handled": _session(st)["handled"]}
             elif a.state == "snoozed":
                 prev_rah = rp.get("remind_at_handled")
                 rah = a.remind_at_handled
@@ -6593,13 +6627,14 @@ def cmd_session(a):
                 if rp.get("state") == "snoozed" and _is_int(prev_rah):
                     rah = max(prev_rah, rah)
                 rp.update({"state": "snoozed", "remind_at_handled": rah,
-                           "prompt_id": None})
+                           "prompt_id": None, "warned_at_handled": None})
                 snooze_log = (rah, prev_rah)
             elif a.state == "asked_memory":
-                rp.update({"state": "asked_memory", "prompt_id": None})
+                rp.update({"state": "asked_memory", "prompt_id": None,
+                           "warned_at_handled": None})
             elif a.state == "confirmed":
                 rp.update({"state": "confirmed", "remind_at_handled": None,
-                           "prompt_id": None})
+                           "prompt_id": None, "warned_at_handled": None})
             st["rotation_prompt"] = rp
             _ledger_in_state(
                 st, operation_id, "session-set-rotation-prompt", payload,
@@ -6638,7 +6673,7 @@ def cmd_session(a):
                                "can confirm rotation", 3)
             rp = dict(st.get("rotation_prompt") or _blank_rotation_prompt())
             rp.update({"state": "confirmed", "remind_at_handled": None,
-                       "prompt_id": None})
+                       "prompt_id": None, "warned_at_handled": None})
             if a.memory_mode is not None:
                 rp["memory_mode"] = a.memory_mode
             st["rotation_prompt"] = rp
@@ -6675,7 +6710,8 @@ def cmd_session(a):
                                "can answer the memory question", 3)
             rp = dict(st.get("rotation_prompt") or _blank_rotation_prompt())
             rp.update({"state": "confirmed", "memory_mode": a.mode,
-                       "remind_at_handled": None, "prompt_id": None})
+                       "remind_at_handled": None, "prompt_id": None,
+                       "warned_at_handled": None})
             st["rotation_prompt"] = rp
             _ledger_in_state(st, operation_id, "session-set-memory-choice",
                              payload, {"rotation_prompt": rp})
