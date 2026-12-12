@@ -139,22 +139,22 @@ class TestDocs(unittest.TestCase):
 
     def test_bot_menu_commands_match_code_and_docs(self):
         cmds = [c["command"] for c in tg.BOT_COMMANDS]
-        self.assertEqual(len(cmds), 15)
+        self.assertEqual(len(cmds), 16)
         self.assertEqual(
             cmds,
             ["start", "pair", "status", "stop", "new", "help",
              "chats", "events", "memory", "clear", "used", "task", "alarms",
-             "data", "browser"])
+             "data", "browser", "checkupdate"])
         for doc in ("README.md", os.path.join("connectors", "telegram", "SKILL.md")):
             text = read(doc)
             for cmd in cmds + ["openmebrowser", "closemebrowser"]:
                 self.assertIn(f"/{cmd}", text, (doc, cmd))
         # /openmebrowser and /closemebrowser are conditional: they join
         # the menu only when the server browser is configured (relay_url
-        # set). A default install shows 15 commands, 17 with a server.
+        # set). A default install shows 16 commands, 18 with a server.
         # The section heading must say the same (it once said 15, which
         # matches neither count).
-        self.assertIn("## Bot menu commands (15)",
+        self.assertIn("## Bot menu commands (16)",
                       read("connectors", "telegram", "SKILL.md"))
         self.assertEqual(
             [c["command"] for c in tg._effective_bot_commands({"config": {}})],

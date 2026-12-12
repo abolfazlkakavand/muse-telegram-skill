@@ -143,7 +143,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.7.0-dev";
+const RELAY_VERSION = "3.7.0";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);

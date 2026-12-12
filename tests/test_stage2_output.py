@@ -215,7 +215,7 @@ class TestMenus(Stage2):
         self.assertEqual(len(sets), 6)
         by = {(b["scope"]["type"], b.get("language_code")): b["commands"]
               for b in sets}
-        self.assertEqual(len(by[("all_private_chats", None)]), 15)
+        self.assertEqual(len(by[("all_private_chats", None)]), 16)
         fa = by[("all_private_chats", "fa")]
         self.assertEqual([c["command"] for c in fa],
                          [c["command"] for c in
