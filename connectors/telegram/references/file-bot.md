@@ -106,3 +106,5 @@ sudo systemctl status muse-file-gateway --no-pager
 ```
 
 No secret is re-entered and `telegram-bot-api` is not restarted.
+
+- **File over 2000 MB:** `fetch-send` probes the size on the gateway BEFORE downloading. Over the cap nothing is downloaded; the owner is asked in Persian with buttons «۱ به چند تکه تبدیل کن✅️» / «۲ خیر تبدیل نکن❌️» / «۳ خودم دانلود می‌کنم» (split offered only when feasible: ≤10 GB and enough server disk). On the `opt:bigfile:<choice>:<id>` callback run `bigfile-choice --chat-id <owner private> --id <id> --choice split|no|self --ack-ids <update_id> --confirm`: split downloads once on the server and sends <2 GB `.part001…` parts in order with reassembly instructions (cat / copy /b); no cancels with no download; self sends the direct link. The local Bot API (`--local`) cap is 2000 MB — verified in code/docs, do not waste bandwidth testing over it.
