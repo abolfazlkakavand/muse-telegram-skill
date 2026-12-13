@@ -10,17 +10,16 @@ class TestHeavyChatStability(W):
         self.put_state(**kw)
     def _deliver(self,uid):
         self.fake.updates.append(msg(uid,111,"hello")); _,res,_=self.watch(); return res
-    def test_warns_at_40_not_39(self):
-        self.pair(); self._set(38); self.assertFalse(self._deliver(10)["session"].get("should_warn",False))
-        self._set(39); self.assertTrue(self._deliver(11)["session"]["should_warn"])
-    def test_strong_at_100_with_recent_latency(self):
+    def test_warns_at_50_not_49(self):
+        self.pair(); self._set(48); self.assertFalse(self._deliver(10)["session"].get("should_warn",False))
+        self._set(49); self.assertTrue(self._deliver(11)["session"]["should_warn"])
+    def test_no_strong_or_latency_fields_at_100(self):
         self.pair(); self._set(99)
-        with open(tg.spath("events.log"),"a",encoding="utf-8") as fh:
-            fh.write(json.dumps({"event":"ack","deliver_to_ack_s":[6.0,8.0]})+"\n")
         s=self._deliver(10)["session"]
-        self.assertTrue(s["rotation_strong"]); self.assertEqual(s["recent_reply_median_s"],7.0)
+        self.assertTrue(s["should_warn"])
+        self.assertNotIn("rotation_strong",s); self.assertNotIn("recent_reply_median_s",s)
     def test_change_tap_defaults_summary_one_click(self):
-        self.pair(); self._set(40,{"state":"warned","remind_at_handled":None,"memory_mode":None,"prompt_id":"abc12345","warned_at_handled":40})
+        self.pair(); self._set(50,{"state":"warned","remind_at_handled":None,"memory_mode":None,"prompt_id":"abc12345","warned_at_handled":50})
         self.fake.updates.append(cb_update(10,111,"rot:change:abc12345")); self.watch()
         rp=tg.load_state()["rotation_prompt"]
         self.assertEqual((rp["state"],rp["memory_mode"]),("confirmed","summary"))

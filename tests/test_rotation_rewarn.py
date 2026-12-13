@@ -9,7 +9,7 @@ warning message, whose prompt_id no longer matched and was silently
 dropped) silenced rotation for good.
 
 Fix: warned_at_handled tracks when the warning was shown; an unanswered
-warning re-warns after max(10, rotate_after//2) further handled
+warning re-warns after max(10, rotate_after//2) = 25 further handled
 messages; legacy warned state without the field re-warns at once; stale
 later/snooze taps still snooze (change stays strict).
 """
@@ -40,11 +40,11 @@ class TestRotationRewarn(W):
 
     def test_warned_rewarns_after_interval_not_before(self):
         self.pair()
-        # Warned at handled 50; reminder interval is 10.
-        self._set(58, self._warned(50))
-        self.assertFalse(self._deliver(10))   # projected 59 < 60
-        self._set(59, self._warned(50))
-        self.assertTrue(self._deliver(11))    # projected 60 >= 60
+        # Warned at handled 50; reminder interval is 25.
+        self._set(73, self._warned(50))
+        self.assertFalse(self._deliver(10))   # projected 74 < 75
+        self._set(74, self._warned(50))
+        self.assertTrue(self._deliver(11))    # projected 75 >= 75
 
     def test_set_warned_records_warned_at_handled(self):
         self.pair()

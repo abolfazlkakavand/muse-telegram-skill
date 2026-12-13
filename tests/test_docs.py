@@ -435,7 +435,7 @@ class TestDocs(unittest.TestCase):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("rotate directly with the automatic-summary default",
                        "main Muse memory stays connected",
-                       "Warning starts at 40", "rotation_strong"):
+                       "Warning starts at the `rotate_after` limit"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_parallel_watch_and_send(self):
