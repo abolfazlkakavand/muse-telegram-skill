@@ -223,10 +223,10 @@ class TestNewBeforeRedelivery(V396):
 
 class TestDocsAndVersion(unittest.TestCase):
     def test_version_bumped_both(self):
-        self.assertEqual(tg.VERSION, "3.9.6")
-        self.assertIn('RELAY_VERSION = "3.9.6"',
+        self.assertEqual(tg.VERSION, "3.9.7")
+        self.assertIn('RELAY_VERSION = "3.9.7"',
                       read("server-relay", "server.js"))
-        self.assertIn("version 3.9.6", read("SKILL.md"))
+        self.assertIn("version 3.9.7", read("SKILL.md"))
 
     def test_docs_carry_lease_rule(self):
         core = read("SKILL.md")
