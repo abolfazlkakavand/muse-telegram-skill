@@ -151,6 +151,36 @@ class FileBot(unittest.TestCase):
         # Prechecks run before secret prompts.
         self.assertLess(sh.index("Precheck:"), sh.index('read -rp "api_id'))
 
+    def test_gateway_allowlist_covers_every_api_method(self):
+        # Regression (v3.9.4): deleteMyCommands/editMessageReplyMarkup/
+        # leaveChat were missing from the gateway allowlist, so the file
+        # bot's menu sync failed (set_commands_failed) on every cycle.
+        # The allowlist must cover every method telegram.py can send
+        # through api()/_gateway_api/_gateway_send_file, including the
+        # dynamic _send_media methods (api(method) with a variable).
+        import ast, re
+        with open(os.path.join(ROOT, "bin", "telegram.py")) as fh:
+            src = fh.read()
+        with open(os.path.join(ROOT, "bin", "file-gateway.py")) as fh:
+            gw = fh.read()
+        allowed = set()
+        for node in ast.walk(ast.parse(gw)):
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(x, ast.Name) and x.id == "ALLOWED_METHODS"
+                    for x in node.targets):
+                allowed = {e.value for e in node.value.elts}
+        self.assertTrue(allowed)
+        used = set(re.findall(r'\bapi\(\s*["\']([A-Za-z]+)["\']', src))
+        used |= set(re.findall(r'_send_media\(a,\s*["\']([A-Za-z]+)["\']', src))
+        # _send_album's method= is an internal operation name only
+        # (e.g. sendVisualReport); it always calls api("sendMediaGroup").
+        self.assertIn("sendMediaGroup", used)
+        self.assertEqual(used - allowed, set(),
+                         f"gateway allowlist misses: {sorted(used - allowed)}")
+        for m in ("deleteMyCommands", "editMessageReplyMarkup", "leaveChat"):
+            self.assertIn(m, used)
+            self.assertIn(m, allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

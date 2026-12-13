@@ -34,7 +34,8 @@ ALLOWED_METHODS = {
     "getWebhookInfo", "deleteWebhook", "setMyCommands",
     "getMyCommands", "getChatMember", "sendLocation", "forwardMessage",
     "copyMessage", "pinChatMessage", "unpinChatMessage", "logOut",
-    "close", "sendRichMessage",
+    "close", "sendRichMessage", "deleteMyCommands",
+    "editMessageReplyMarkup", "leaveChat",
 }
 SEND_METHODS = {m for m in ALLOWED_METHODS if m.startswith("send")}
 
