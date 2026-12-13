@@ -110,10 +110,18 @@ class TestDocs(unittest.TestCase):
         self.assertNotIn("3.8+", read("README.md"))
         self.assertNotIn("Python 3.8+", tg.__doc__)
 
-    def test_install_prompt_is_pinned_to_a_full_commit(self):
-        self.assertRegex(
-            read("README.md"),
-            r"/muse-telegram-skill/[0-9a-f]{40}/connectors/telegram/SKILL\.md")
+    def test_install_prompt_installs_latest_version(self):
+        readme = read("README.md")
+        self.assertIn(
+            "Install the latest version of this connector: "
+            "https://raw.githubusercontent.com/abolfazlmsr/"
+            "muse-telegram-skill/main/connectors/telegram/SKILL.md",
+            readme)
+        self.assertNotIn("abolfazlkakavand", readme)
+        self.assertNotIn(
+            "abolfazlkakavand",
+            read(os.path.join("connectors", "telegram", "docs",
+                              "server-browser-setup.md")))
 
     def test_nobody_claims_an_ownerless_group_is_heard(self):
         for name in ("README.md", "SECURITY.md", os.path.join("connectors", "telegram", "SKILL.md")):
