@@ -61,8 +61,8 @@ class TestLiveStatus(Stage3):
         res = self.start_status()
         self.assertEqual(res["status"]["label"], "working")
         sent = self.calls("sendMessage")[-1]
-        self.assertIn("Muse is working", sent["text"])
-        self.assertIn("Elapsed: 00:00", sent["text"])
+        self.assertIn("میوز داره کار می‌کنه", sent["text"])
+        self.assertIn("زمان گذشته: ۰۰:۰۰", sent["text"])
         button = sent["reply_markup"]["inline_keyboard"][0][0]
         self.assertEqual(button["text"], "لغو کردن ✕")
         self.assertEqual(button["callback_data"], "stcancel:10:work")
@@ -85,7 +85,7 @@ class TestLiveStatus(Stage3):
         self.assertEqual(code, 0)
         self.assertTrue(res["edited"])
         edit = self.calls("editMessageText")[-1]
-        self.assertIn("Muse is searching the web", edit["text"])
+        self.assertIn("میوز داره تو وب جستجو می‌کنه", edit["text"])
         code, res, _ = self.run_cli("status-check", "--task-id", "10:work")
         self.assertFalse(res["cancel_requested"])
         code, res, _ = self.run_cli(
@@ -119,7 +119,7 @@ class TestLiveStatus(Stage3):
             tg.save_state(st)
         tg._refresh_live_statuses()
         edit = self.calls("editMessageText")[-1]
-        self.assertIn("fixing bugs", edit["text"])
+        self.assertIn("باگ‌ها رو درست می‌کنه", edit["text"])
         rec = tg.load_state()["live_statuses"]["10:work"]
         self.assertIsNone(rec["pending_label"])
 
@@ -180,7 +180,7 @@ class TestLiveStatus(Stage3):
         self.assertEqual(code, 0)
         self.assertTrue(res["shown"])
         edit = self.calls("editMessageText")[-1]
-        self.assertIn("error", edit["text"])
+        self.assertIn("میوز به خطا خورد", edit["text"])
         self.assertIn("the build failed", edit["text"])
         self.assertEqual(edit["reply_markup"], {"inline_keyboard": []})
 
@@ -192,7 +192,7 @@ class TestLiveStatus(Stage3):
         self.assertEqual(code, 4)
         code, _, _ = self.run_cli(
             "status-start", "--chat-id", str(OWNER), "--task-id", "t1",
-            "--label", "در حال کار", "--confirm")
+            "--label", "<b>کار</b>", "--confirm")
         self.assertEqual(code, 2)
 
     def test_reserved_callback_prefixes_rejected(self):

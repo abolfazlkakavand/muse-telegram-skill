@@ -50,7 +50,7 @@ class FileBot(unittest.TestCase):
                 tg.cmd_send_document(self._args(self._big()))
         self.assertIn("ربات فایل", str(cm.exception))
 
-    def test_large_routes_via_gateway_and_deletes_spool(self):
+    def test_large_routes_via_gateway_and_retains_spool_10min(self):
         self._file_state()
         spool = os.path.join(self.tmp, "browser-downloads")
         os.makedirs(spool)
@@ -63,6 +63,12 @@ class FileBot(unittest.TestCase):
              mock.patch.object(tg, "out") as out:
             tg.cmd_send_document(self._args(p, delete_after_send=True))
         self.assertTrue(send.called)
+        # Owner rule v3.9.5: sent spool stays 10 minutes for a
+        # re-request, then the watchman deletes it (verified gone).
+        self.assertTrue(os.path.exists(p))
+        self.assertIsNotNone(
+            out.call_args[0][0]["spool_retained_until"])
+        tg._spool_tick(now=out.call_args[0][0]["spool_retained_until"] + 1)
         self.assertFalse(os.path.exists(p))
         self.assertEqual(out.call_args[0][0]["via_bot"], "file")
 

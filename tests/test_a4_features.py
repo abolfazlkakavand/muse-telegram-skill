@@ -115,7 +115,9 @@ class TestTypingKeepalive(W):                              # item 35
         with mock.patch.object(tg.time, "time", return_value=base + 125):
             self.watch(2)
         self.assertEqual(self._typing_calls(c0), [])
-        self.assertEqual(self._poll_timeouts(c0), [25, 25])
+        # Typing stopped; the poll is now bounded by the live-status
+        # timer refresh (5s, v3.9.5 auto-status), not the 25s idle poll.
+        self.assertEqual(self._poll_timeouts(c0), [5, 5])
 
     def test_held_messages_and_ack_none_do_not_send_typing(self):
         self.put_state(allowed_chats=[-100], owners=[])

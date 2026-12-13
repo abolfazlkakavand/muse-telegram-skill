@@ -73,6 +73,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -95,7 +96,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.4"
+VERSION = "3.9.5"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -121,6 +122,12 @@ DOWNLOAD_MAX = 20 * 1024 * 1024
 FILE_BOT_MAX = 2000 * 1000 * 1000  # local Bot API upload cap (2000 MB)
 BOT_NAME = "main"  # set by --bot before the subcommand
 DOWNLOAD_KEEP_SECONDS = 7 * 24 * 3600
+# Spool retention (owner rule v3.9.5): a sent spool file / cancelled
+# partial stays 10 minutes for a re-request, then the watchman
+# deletes it. Spool cap 10 GB: warn the owner, finish the current
+# send, then prune the oldest retained files — never mid-send.
+SPOOL_RETENTION_SECONDS = 600
+SPOOL_CAP_BYTES = 10 * 1000 * 1000 * 1000
 DOWNLOADS_TOTAL_MAX = 200 * 1024 * 1024
 PAIR_TTL = 600
 PAIR_MAX_TRIES = 5            # wrong codes allowed per user
@@ -198,14 +205,31 @@ RELAY_UPDATE_COMMAND = ("cd ~/browser-relay && git pull && "
                         "sudo systemctl restart muse-browser-relay")
 # Live status (capability stage 3): one editable message per task in the
 # owner's private chat. Edits are throttled to at most one per second and
-# the elapsed timer refreshes at most every 10 seconds, so the status can
+# the elapsed timer refreshes every 5 seconds (5, 10, 15, ...), so
+# the status can
 # never flood Telegram or slow the real work; a label change inside the
 # throttle window is coalesced and flushed by the watchman.
 STATUS_MIN_EDIT_INTERVAL = 1.0
-STATUS_TIMER_REFRESH = 10.0
+STATUS_TIMER_REFRESH = 5.0
 STATUS_LABEL_LIMIT = 120
 LIVE_STATUS_MAX = 50
 LIVE_STATUS_TOMBSTONE_TTL = 3600
+# Safety net (v3.9.5): a leased, unacknowledged owner-private message
+# that is still being worked on gets ONE watchman-started live status
+# even when the agent forgot status-start — after 6s for a work-like
+# message (download/file/link/build/fix/research/...), after 15s for
+# any other owner-private message. The agent's own status-start stays
+# the primary path (first parallel block); this only fills the gap.
+WORK_STATUS_AUTO_AFTER = 6.0
+OWNER_STATUS_AUTO_AFTER = 15.0
+# Completed-work tombstones (v3.9.5): an acked update / finished
+# status task is remembered so a lease redelivery or a repeated
+# status-start/send after completion can never re-execute the work,
+# recreate the status, or resend the file.
+COMPLETED_UPDATE_TTL = 7 * 24 * 3600
+COMPLETED_UPDATE_MAX = 500
+STATUS_TOMBSTONE_TTL = 24 * 3600
+STATUS_TOMBSTONE_MAX = 200
 # Smart polls: votes are collected locally with zero tokens; the agent
 # wakes once, on close or on the owner-set deadline, with final results.
 POLL_MAX = 100
@@ -744,10 +768,16 @@ def _gateway_api(method, params=None, *, timeout=60.0, multipart=None,
 
 
 class _MultipartStream:
-    """Readable multipart body streaming the file from disk (no RAM copy)."""
+    """Readable multipart body streaming the file from disk (no RAM copy).
+    Reads are floored at 1 MiB: http.client asks for 8 KiB blocks, which
+    throttles a big upload with syscalls; returning larger blocks is
+    safe (the sender just sends what read() returns)."""
     def __init__(self, head, fh, tail):
         self._parts = [head, fh, tail]; self._i = 0
     def read(self, size=-1):
+        if size is None or size < 0:
+            size = 1024 * 1024
+        size = max(size, 1024 * 1024)
         while self._i < len(self._parts):
             part = self._parts[self._i]
             data = part.read(size) if hasattr(part, "read") else part[:size] if size > 0 else part
@@ -940,6 +970,8 @@ def _blank_state():
             "browser": _blank_browser(), "ever_paired": False,
             "owner_confirmations": {}, "operation_ledger": {},
             "live_statuses": {}, "polls": {},
+            "completed_updates": {}, "status_tombstones": {},
+            "spool_retention": [], "spool_warned_at": None,
             "group_reply_choices": {}, "callback_windows": {},
             "data_requests": {}, "pair_link": None, "pair_pending": None,
             "update": _blank_update(),
@@ -1568,6 +1600,12 @@ def _normalize_live_statuses(raw, issues):
                 if isinstance(rec.get("error"), str) else None,
                 "model_heartbeat_at": float(rec["model_heartbeat_at"])
                 if _is_num(rec.get("model_heartbeat_at")) else None,
+                # Watchman-started safety-net status (v3.9.5). It never
+                # carries a model heartbeat by itself, so it cannot
+                # keep a dead model's lease alive.
+                "auto": bool(rec.get("auto")),
+                "auto_delete_pending": bool(
+                    rec.get("auto_delete_pending")),
             }
     elif raw is not None:
         issues.append("live_statuses")
@@ -1576,6 +1614,25 @@ def _normalize_live_statuses(raw, issues):
                       reverse=True)[:LIVE_STATUS_MAX]
         result = {k: result[k] for k in keep}
         issues.append("live_statuses")
+    return result
+
+
+def _normalize_tombstones(raw, issues, field, ttl, cap):
+    """{id: finished_at} tombstones, pruned by age and count."""
+    result = {}
+    if isinstance(raw, dict):
+        now = time.time()
+        for key, at in raw.items():
+            if isinstance(key, str) and key and _is_num(at) \
+                    and now - float(at) <= ttl:
+                result[key[:64]] = float(at)
+            else:
+                issues.append(field)
+    elif raw is not None:
+        issues.append(field)
+    if len(result) > cap:
+        keep = sorted(result, key=result.get, reverse=True)[:cap]
+        result = {k: result[k] for k in keep}
     return result
 
 
@@ -2382,6 +2439,24 @@ def _normalize_state(raw, issues=None):
         st.get("group_reply_choices"), issues)
     st["callback_windows"] = _normalize_callback_windows(
         st.get("callback_windows"), issues)
+    _spool = st.get("spool_retention")
+    st["spool_retention"] = [
+        {"path": r["path"], "bytes": int(r.get("bytes") or 0),
+         "retained_at": float(r.get("retained_at") or 0),
+         "delete_at": float(r.get("delete_at") or 0),
+         "kind": r.get("kind") if r.get("kind") in ("sent", "partial")
+         else "sent"}
+        for r in (_spool if isinstance(_spool, list) else [])
+        if isinstance(r, dict) and isinstance(r.get("path"), str)
+        and r["path"]][:200]
+    if not _is_num(st.get("spool_warned_at")):
+        st["spool_warned_at"] = None
+    st["completed_updates"] = _normalize_tombstones(
+        st.get("completed_updates"), issues, "completed_updates",
+        COMPLETED_UPDATE_TTL, COMPLETED_UPDATE_MAX)
+    st["status_tombstones"] = _normalize_tombstones(
+        st.get("status_tombstones"), issues, "status_tombstones",
+        STATUS_TOMBSTONE_TTL, STATUS_TOMBSTONE_MAX)
     st["data_requests"] = _normalize_data_requests(
         st.get("data_requests"), issues)
     st["pair_link"] = _normalize_pair_secret(
@@ -5007,6 +5082,20 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
     if caption_formatted and ulen(md_to_html(caption)) > CAPTION_LIMIT:
         caption, caption_formatted = md_to_plain(caption), False
     plan = _ack_plan(a)
+    if plan and plan.get("ids"):
+        with state_lock():
+            st = load_state()
+            all_done = all(_is_completed_update(st, i)
+                           for i in plan["ids"])
+            save_state(st)
+        if all_done:
+            # This update was already handled and acked: resending
+            # the file would duplicate it after completion.
+            out({"ok": True, "duplicate": True,
+                 "already_completed": True,
+                 "ack": _run_ack(plan),
+                 "note": "Update already completed; file not resent."})
+            return
     markup = _buttons(getattr(a, "button", None),
                       getattr(a, "button_row", None))
     fields = {"chat_id": cid,
@@ -5101,18 +5190,19 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
             _ledger_complete(operation_id,
                              {"message_id": res.get("message_id")})
             deleted = False
+            retained_until = None
             if getattr(a, "delete_after_send", False):
-                spool = os.path.realpath(os.path.join(
-                    os.environ.get("TELEGRAM_SKILL_FILES_ROOT")
-                    or os.path.expanduser("~/workspace"),
-                    "browser-downloads"))
-                dl = os.path.realpath(os.path.join(state_dir(), "downloads"))
-                if real.startswith(spool + os.sep) or real.startswith(dl + os.sep):
-                    _cleanup(real); deleted = not os.path.exists(real)
+                # Owner rule: keep the sent spool file 10 minutes
+                # for a re-request, then the watchman deletes it
+                # (verified gone). Not spool -> nothing retained.
+                retained_until = _retain_spool_file(real, kind="sent")
+                deleted = retained_until is None
             ack = _run_ack(plan)
             out({"ok": True, "chat_id": cid, "via_bot": "file",
                  "message_id": res.get("message_id"), "bytes": fsize,
-                 "deleted_after_send": deleted, "ack": ack})
+                 "deleted_after_send": deleted,
+                 "spool_retained_until": retained_until,
+                 "ack": ack})
             return
         with open(real, "rb") as fh:
             content = fh.read()
@@ -5443,6 +5533,192 @@ def _rich_payload(text, fmt, rtl):
     return rich
 
 
+def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
+                        status_task_id=None):
+    """POST /fetch-send on the file gateway: the file server downloads
+    the https file itself and sends it via the local Bot API — one
+    transfer instead of download-to-Muse + upload-to-server. While it
+    runs, a poller mirrors gateway progress into the live status
+    label (Persian, percent + MB) every 5 seconds."""
+    gw_url, secret, credential = _file_gateway_config()
+    if not gw_url:
+        raise CliError("ربات فایل وصل نیست؛ فایل دانلود و فرستاده نشد.", 5,
+                       hint="Set up the file bot first (references/file-bot.md), "
+                            "or download here and use send-document.")
+    stop = threading.Event()
+
+    def _poll_progress():
+        while not stop.wait(5.0):
+            try:
+                req = urllib.request.Request(
+                    gw_url + "/fetch-progress/" + operation_id,
+                    method="GET",
+                    headers={"User-Agent": _RELAY_USER_AGENT})
+                _gateway_auth(req, gw_url, secret, credential)
+                with _gateway_open(req, 15) as resp:
+                    prog = json.loads(resp.read().decode(
+                        "utf-8", "replace"))
+            except Exception:
+                continue
+            if status_task_id:
+                with state_lock():
+                    st = load_state()
+                    rec = st.get("live_statuses", {}).get(status_task_id)
+                    save_state(st)
+                if rec is not None and rec.get("cancel_requested"):
+                    # Owner tapped cancel: stop the gateway fetch for
+                    # real; its partial spool stays 10 minutes.
+                    try:
+                        req = urllib.request.Request(
+                            gw_url + "/fetch-cancel",
+                            data=json.dumps(
+                                {"operation_id": operation_id}).encode(),
+                            method="POST",
+                            headers={"Content-Type": "application/json",
+                                     "User-Agent": _RELAY_USER_AGENT})
+                        _gateway_auth(req, gw_url, secret, credential)
+                        with _gateway_open(req, 15) as resp:
+                            resp.read()
+                    except Exception:
+                        pass
+                    return
+            if not status_task_id or not prog.get("ok"):
+                continue
+            done_b = prog.get("bytes") or 0
+            total_b = prog.get("total")
+            mb = lambda n: fa_digits(f"{n / 1e6:.0f}")
+            if total_b:
+                pct = fa_digits(str(min(100, int(
+                    100 * done_b / total_b))))
+                detail = f" ({pct}٪، {mb(done_b)} از {mb(total_b)} مگابایت)"
+            else:
+                detail = f" ({mb(done_b)} مگابایت)"
+            phase = prog.get("phase")
+            if phase == "sending":
+                label = "فایل رو می‌فرسته" + detail
+            elif phase in ("downloading", "fetching"):
+                label = "فایل رو دانلود می‌کنه" + detail
+            else:
+                continue
+            try:
+                with state_lock():
+                    st = load_state()
+                    rec = st.get("live_statuses", {}).get(status_task_id)
+                    if rec is not None and not rec.get("cancel_requested"):
+                        rec["label"] = label[:STATUS_LABEL_LIMIT]
+                        rec["pending_label"] = None
+                        rec["model_heartbeat_at"] = time.time()
+                        rec["updated_at"] = time.time()
+                        st["live_statuses"][status_task_id] = rec
+                        save_state(st)
+                    else:
+                        rec = None
+                        save_state(st)
+                if rec is not None:
+                    _edit_status_message(status_task_id, rec)
+            except Exception:
+                pass
+
+    poller = threading.Thread(target=_poll_progress, daemon=True)
+    poller.start()
+    try:
+        body = json.dumps({
+            "chat_id": chat_id, "url": url, "filename": filename,
+            "caption": caption, "operation_id": operation_id}).encode()
+        req = urllib.request.Request(
+            gw_url + "/fetch-send", data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "User-Agent": _RELAY_USER_AGENT})
+        _gateway_auth(req, gw_url, secret, credential)
+        try:
+            with _gateway_open(req, 3600) as resp:
+                result = json.loads(resp.read().decode(
+                    "utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            try:
+                result = json.loads(exc.read().decode(
+                    "utf-8", "replace"))
+            except Exception:
+                result = {}
+            if exc.code == 404:
+                raise CliError(
+                    "گیت‌وی سرور فایل نسخه قدیمیه و fetch-send نداره؛ "
+                    "فایل فرستاده نشد.", 5,
+                    hint="Update file-gateway.py on the file server "
+                         "(references/file-bot.md, gateway update), or "
+                         "fall back to downloading here + send-document.")
+            raise CliError(
+                "gateway fetch-send failed: " + scrub(
+                    result.get("description") or f"HTTP {exc.code}"), 1)
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
+    finally:
+        stop.set()
+    if isinstance(result, dict) and result.get("ok"):
+        return result
+    raise CliError("gateway fetch-send failed: " + scrub(
+        (result or {}).get("description") or "unknown error"), 1)
+
+
+def cmd_fetch_send(a):
+    """Download an https file on the file-bot server and send it to
+    the owner chat in one transfer (no download-to-Muse + upload).
+    Owner private chat only; the gateway re-checks the owner chat,
+    https/public-IP (SSRF), and the 2000 MB cap server-side."""
+    cid, _ = _require_owner_private_chat(a.chat_id)
+    url = (a.url or "").strip()
+    if not url.startswith("https://") or len(url) > 4000:
+        raise CliError("--url must be an https:// link", 2)
+    caption = _caption_arg(a, True)
+    plan = _ack_plan(a)
+    if plan and plan.get("ids"):
+        with state_lock():
+            st = load_state()
+            all_done = all(_is_completed_update(st, i)
+                           for i in plan["ids"])
+            save_state(st)
+        if all_done:
+            out({"ok": True, "duplicate": True,
+                 "already_completed": True, "ack": _run_ack(plan),
+                 "note": "Update already completed; file not resent."})
+            return
+    operation_id = _validate_operation_id(
+        getattr(a, "operation_id", None))
+    op_payload = {"chat_id": cid, "url_sha256": hashlib.sha256(
+        url.encode()).hexdigest(), "filename": a.filename,
+        "caption": caption}
+    if operation_id is None:
+        seed = plan["ids"] if plan and plan.get("ids") else [cid]
+        operation_id = (f"fetch-send:"
+                        f"{_fingerprint('ack-ids', seed)[:16]}:"
+                        f"{_fingerprint('fetch-send', op_payload)[:16]}")
+    done = _ledger_completed(operation_id, "fetch-send", op_payload)
+    if done:
+        out(dict(done["result"], ok=True, duplicate=True,
+                 ack=_run_ack(plan)))
+        return
+    require_confirm(a, {"action": "fetch-send", "chat_id": cid,
+                        "url_host": urllib.parse.urlsplit(url).hostname,
+                        "filename": a.filename})
+    _ledger_begin(operation_id, "fetch-send", op_payload)
+    try:
+        res = _gateway_fetch_send(
+            cid, url, a.filename, caption, operation_id,
+            status_task_id=getattr(a, "status_task_id", None))
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None or exc.code in (2, 5):
+            _ledger_forget(operation_id)
+        raise
+    result = {"ok": True, "chat_id": cid, "via_bot": "file",
+              "message_id": res.get("message_id"),
+              "bytes": res.get("bytes"),
+              "filename": res.get("filename"),
+              "duplicate": bool(res.get("duplicate"))}
+    _ledger_complete(operation_id, result)
+    result["ack"] = _run_ack(plan)
+    out(result)
+
+
 def cmd_send_rich(a):
     cid = require_allowed(a.chat_id)
     text, truncated = clean(_read_text_arg(a), 10 ** 6)
@@ -5677,6 +5953,145 @@ def cmd_typing(a):
 # --------------------------------------------------------------------------
 # capability stage 3: live status, smart polls, ephemeral group replies
 # --------------------------------------------------------------------------
+# Work detection (v3.9.5). Root cause of the missed live status: an
+# owner download/work message was tagged PLAIN (fast path, no
+# read_references), so the agent never read the live-status rules and
+# status-start — manual only — was skipped. A work-like owner-private
+# message is therefore NEVER plain: it routes to references/tasks.md
+# and its wake `next` orders status-start FIRST (parallel with the
+# background watch). Detection is deliberately generous (a false
+# positive only costs the tasks reference + a status the agent may
+# finish quickly; a false negative is the bug being fixed), but it
+# only ever applies to the owner's own private-chat words — never to
+# forwarded text, groups, non-owners or owner commands.
+_WORK_URL_RE = re.compile(
+    r"(?:https?://|www\.|t\.me/|telegram\.me/)\S+"
+    r"|\b[a-z0-9][a-z0-9-]*\.(?:com|ir|net|org|io|dev|app|me|co|xyz|"
+    r"site|online|info|tv|gg|ai|sh|zip|apk|xapk|pdf|mp4|mp3|rar|7z|"
+    r"tar|gz|exe|msi|dmg|iso)\b", re.IGNORECASE)
+# (honest Persian label, Persian substrings, English word stems)
+_WORK_KEYWORDS = (
+    ("فایل رو دانلود می‌کنه",
+     ("دانلود", "اینو بگیر", "بگیرش", "دانلودش"),
+     ("download", "apk", "xapk")),
+    ("فایل رو می‌فرسته",
+     ("بفرست", "ارسال کن", "ارسالش", "آپلود", "اپلود"),
+     ("send", "upload")),
+    ("نصب می‌کنه",
+     ("نصب",),
+     ("install",)),
+    ("درستش می‌کنه",
+     ("درست کن", "درستش کن", "درستش", "فیکس", "رفع اشکال", "باگ",
+      "تعمیر"),
+     ("fix", "repair", "debug")),
+    ("می‌سازه",
+     ("بساز", "ساختن", "کامپایل", "بیلد"),
+     ("build", "compile")),
+    ("تحقیق می‌کنه",
+     ("تحقیق", "پژوهش"),
+     ("research",)),
+    ("تو وب جستجو می‌کنه",
+     ("جستجو", "جست‌وجو", "سرچ", "پیدا کن", "پیداش کن", "بگرد"),
+     ("search", "find")),
+    ("بررسی می‌کنه",
+     ("بررسی", "چک کن", "تست کن", "تستش", "آزمایش کن"),
+     ("check", "test", "verify")),
+    ("به‌روز می‌کنه",
+     ("آپدیت", "اپدیت", "به‌روز", "به روز", "بروزرسانی",
+      "به‌روزرسانی", "ارتقا", "ریستارت"),
+     ("update", "upgrade", "restart")),
+    ("کار می‌کنه",
+     ("فایل", "لینک", "انجام بده", "انجامش", "اجرا کن", "تغییر بده",
+      "ویرایش", "اضافه کن", "حذف کن", "پاک کن", "بنویس", "مرورگر",
+      "باز کن", "منتشر", "ریلیز"),
+     ("file", "link", "url", "run", "execute", "edit", "add",
+      "delete", "remove", "write", "browser", "open", "release",
+      "publish", "deploy")),
+)
+
+
+def _work_label(m):
+    """Honest live-status label when an owner-private message asks for
+    real work (download/file/link/build/fix/research/...), else None.
+
+    Only the owner's own private-chat words count: owner commands,
+    callbacks, synthetic wakes and forwarded text never classify."""
+    if not isinstance(m, dict) or not m.get("from_owner") \
+            or m.get("chat_type") != "private" \
+            or m.get("owner_command") or m.get("callback") \
+            or m.get("live_status_cancel") or m.get("pair_pending") \
+            or m.get("group_reply_choice") or m.get("poll_closed") \
+            or m.get("forward_origin"):
+        return None
+    text = m.get("text") or ""
+    if text.strip().startswith("/"):
+        return None
+    # Arabic-script variants the owner may type (ي/ك) match the
+    # Persian forms; ZWNJ becomes a space so «درست‌کن» still matches
+    # the «درست کن» phrase.
+    norm = text.replace("ي", "ی").replace("ك", "ک") \
+        .replace("‌", " ").lower()
+    reply_text = ((m.get("reply_to") or {}).get("text") or "")
+    has_url = bool(_WORK_URL_RE.search(text)
+                   or _WORK_URL_RE.search(reply_text))
+    for label, fa_words, en_words in _WORK_KEYWORDS:
+        if any(w in norm for w in fa_words):
+            return label
+        if any(re.search(r"\b" + re.escape(w) + r"(?:s|es|ed|ing)?\b",
+                         norm) for w in en_words):
+            return label
+    if has_url:
+        # A bare link is work (read/download/check it), but the honest
+        # label is generic until the agent says what it is doing.
+        return "کار می‌کنه"
+    return None
+
+
+def _is_work_message(m):
+    return _work_label(m) is not None
+
+
+def _task_update_id(task_id):
+    """Numeric update id prefix of a `<update_id>:work` task id."""
+    head = str(task_id or "").split(":", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def _is_completed_update(st, update_id):
+    return str(update_id) in (st.get("completed_updates") or {})
+
+
+def _record_completed_updates(st, update_ids, now=None):
+    now = time.time() if now is None else now
+    done = st.setdefault("completed_updates", {})
+    for uid in update_ids:
+        done[str(uid)] = now
+    if len(done) > COMPLETED_UPDATE_MAX:
+        keep = sorted(done, key=done.get, reverse=True)[
+            :COMPLETED_UPDATE_MAX]
+        st["completed_updates"] = {k: done[k] for k in keep}
+
+
+def _record_status_tombstone(st, task_id, now=None):
+    now = time.time() if now is None else now
+    tombs = st.setdefault("status_tombstones", {})
+    tombs[str(task_id)] = now
+    if len(tombs) > STATUS_TOMBSTONE_MAX:
+        keep = sorted(tombs, key=tombs.get, reverse=True)[
+            :STATUS_TOMBSTONE_MAX]
+        st["status_tombstones"] = {k: tombs[k] for k in keep}
+
+
+def _status_task_finished(st, task_id):
+    """True when this status task already finished (status-done /
+    ack auto-delete tombstone, or its update was acked): starting it
+    again would duplicate the status after completion."""
+    if str(task_id) in (st.get("status_tombstones") or {}):
+        return True
+    uid = _task_update_id(task_id)
+    return uid is not None and _is_completed_update(st, uid)
+
+
 def _validate_task_id(value):
     task_id = str(value or "").strip()
     if not _TASK_ID_RE.fullmatch(task_id):
@@ -5686,25 +6101,51 @@ def _validate_task_id(value):
     return task_id
 
 
+# Legacy/agent English labels display in Persian (owner rule v3.9.5:
+# the status text is Persian). Unknown English labels are shown as-is
+# after «میوز داره» only when they are Persian; English keeps the
+# English sentence so grammar never breaks.
+_STATUS_LABEL_FA = {
+    "working": "کار می‌کنه",
+    "downloading the file": "فایل رو دانلود می‌کنه",
+    "downloading": "دانلود می‌کنه",
+    "sending the file": "فایل رو می‌فرسته",
+    "sending": "می‌فرسته",
+    "uploading": "آپلود می‌کنه",
+    "installing": "نصب می‌کنه",
+    "building": "می‌سازه",
+    "fixing": "درستش می‌کنه",
+    "fixing bugs": "باگ‌ها رو درست می‌کنه",
+    "researching": "تحقیق می‌کنه",
+    "searching the web": "تو وب جستجو می‌کنه",
+    "searching": "جستجو می‌کنه",
+    "checking": "بررسی می‌کنه",
+    "updating": "به‌روز می‌کنه",
+    "reading the file": "فایل رو می‌خونه",
+    "running tests": "تست‌ها رو اجرا می‌کنه",
+}
+
+
 def _status_label(value):
-    """An English status label like the app headers («searching the web»).
+    """A short Persian status label («فایل رو دانلود می‌کنه»); short
+    English is still accepted and displayed in Persian when known.
     The text is agent-authored — the Muse app header log is not
-    accessible and is never faked — so the CLI only enforces the shape:
-    one short English line, no newlines, no markup."""
+    accessible and is never faked — so the CLI only enforces the
+    shape: one short line, no newlines, no markup."""
     label, truncated = clean(str(value or ""), STATUS_LABEL_LIMIT)
     label = " ".join(label.split()).strip(" .…")
     if truncated or not label:
         raise CliError(
             f"status label must be 1-{STATUS_LABEL_LIMIT} characters", 2)
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ,:;()'’./-]*", label) \
-            or not re.search(r"[A-Za-z]", label):
+    if any(ch in label for ch in "<>*_`[]\\|") \
+            or not re.search(r"[A-Za-z\u0600-\u06FF]", label):
         raise CliError(
-            "status label must be short English text, e.g. "
-            "'searching the web' or 'fixing bugs'", 2)
-    if label.lower().startswith("is "):
-        label = label[3:].strip()
-    if label.lower().startswith("muse is "):
-        label = label[8:].strip()
+            "status label must be short Persian text, e.g. "
+            "'فایل رو دانلود می‌کنه' or 'بررسی می‌کنه'", 2)
+    for prefix in ("muse is ", "is ", "میوز داره ", "میوز "):
+        if label.lower().startswith(prefix):
+            label = label[len(prefix):].strip()
+            break
     if not label:
         raise CliError("status label must say what Muse is doing", 2)
     return label
@@ -5721,16 +6162,22 @@ def _elapsed_text(started_at, now=None):
 
 def _status_text(rec, now=None):
     now = time.time() if now is None else now
-    elapsed = _elapsed_text(rec["started_at"], now)
+    elapsed = fa_digits(_elapsed_text(rec["started_at"], now))
     if rec.get("state") == "cancelled":
-        return f"لغو شد\nElapsed: {elapsed}"
+        return f"لغو شد\nزمان گذشته: {elapsed}"
     if rec.get("state") == "error":
-        detail = (rec.get("error") or "something went wrong").strip()
-        return f"⚠️ Muse hit an error\n{detail}\nElapsed: {elapsed}"
+        detail = (rec.get("error") or "یه مشکلی پیش اومد").strip()
+        return f"⚠️ میوز به خطا خورد\n{detail}\nزمان گذشته: {elapsed}"
     if rec.get("cancel_requested"):
-        return f"⏳ Cancelling…\nElapsed: {elapsed}"
-    return (f"⏳ Muse is {rec['label']}…\n"
-            f"Elapsed: {elapsed}")
+        return f"⏳ داره لغو می‌کنه…\nزمان گذشته: {elapsed}"
+    label = rec["label"]
+    fa = _STATUS_LABEL_FA.get(label.lower())
+    if fa:
+        label = fa
+    if re.search(r"[\u0600-\u06FF]", label):
+        return f"⏳ میوز داره {label}…\nزمان گذشته: {elapsed}"
+    return (f"⏳ Muse is {label}…\n"
+            f"زمان گذشته: {elapsed}")
 
 
 def _status_markup(task_id, rec):
@@ -5814,6 +6261,17 @@ def cmd_status_start(a):
              "note": "This task already has a status message; "
                      "use status-update to change its label."})
         return
+    with state_lock():
+        st = load_state()
+        finished = _status_task_finished(st, task_id)
+        save_state(st)
+    if finished:
+        # Completed task: never recreate its status after the answer.
+        out({"ok": True, "duplicate": True, "already_done": True,
+             "task_id": task_id,
+             "note": "This task already finished; do not re-execute "
+                     "or resend anything for it."})
+        return
     done = _ledger_completed(operation_id, "status-start", op_payload)
     if done:
         out({"ok": True, "duplicate": True,
@@ -5827,7 +6285,8 @@ def cmd_status_start(a):
            "label": label, "pending_label": None, "state": "starting",
            "started_at": now, "updated_at": now, "last_edit_at": now,
            "cancel_requested": False, "cancel_requested_at": None,
-           "error": None, "model_heartbeat_at": now}
+           "error": None, "model_heartbeat_at": now,
+           "auto": False, "auto_delete_pending": False}
     with state_lock():
         st = load_state()
         if task_id in st.get("live_statuses", {}):
@@ -6009,8 +6468,12 @@ def cmd_status_check(a):
             st["live_statuses"][task_id] = rec
         save_state(st)
     if rec is None:
+        with state_lock():
+            st = load_state()
+            finished = _status_task_finished(st, task_id)
+            save_state(st)
         out({"ok": True, "exists": False, "task_id": task_id,
-             "cancel_requested": False})
+             "cancel_requested": False, "completed": finished})
         return
     out({"ok": True, "exists": True,
          "cancel_requested": bool(rec.get("cancel_requested")),
@@ -6028,6 +6491,10 @@ def cmd_status_done(a):
         return
     rec = _load_status(task_id)
     if rec is None:
+        with state_lock():
+            st = load_state()
+            _record_status_tombstone(st, task_id)
+            save_state(st)
         result = {"ok": True, "already_done": True, "task_id": task_id}
         _ledger_complete(operation_id, result)
         out(result)
@@ -6056,6 +6523,7 @@ def cmd_status_done(a):
     with state_lock():
         st = load_state()
         st.get("live_statuses", {}).pop(task_id, None)
+        _record_status_tombstone(st, task_id)
         save_state(st)
     result = {"ok": True, "task_id": task_id, "deleted": deleted,
               "elapsed_seconds": max(0, int(time.time() - rec["started_at"]))}
@@ -6179,6 +6647,15 @@ def _refresh_live_statuses(now=None):
         save_state(st)
     next_due = None
     for task_id, rec in statuses.items():
+        if rec.get("auto_delete_pending") \
+                and not rec.get("cancel_requested") \
+                and rec.get("state") in ("starting", "running"):
+            # Ack already happened; an earlier delete attempt had an
+            # unknown outcome. Retry here, zero tokens.
+            if not _delete_status_message(task_id, rec):
+                next_due = STATUS_TIMER_REFRESH if next_due is None \
+                    else min(next_due, STATUS_TIMER_REFRESH)
+            continue
         if rec.get("state") not in ("running", "cancel_requested"):
             continue
         if not rec.get("message_id"):
@@ -6221,6 +6698,178 @@ def _refresh_live_statuses(now=None):
         wait = STATUS_TIMER_REFRESH
         next_due = wait if next_due is None else min(next_due, wait)
     return next_due
+
+
+def _auto_start_live_statuses(now=None):
+    """Watchman safety net: start ONE live status for a leased,
+    unacknowledged owner-private message the agent is still working
+    on, when the agent did not start one itself.
+
+    Work-like messages (see _work_label) get theirs after
+    WORK_STATUS_AUTO_AFTER seconds, any other owner-private message
+    after OWNER_STATUS_AUTO_AFTER — a quick plain answer is acked
+    long before either fires, so it never sees a status. The task id
+    is `<update_id>:work`, exactly the id the wake directive told the
+    agent to use, so a late manual status-start returns this same
+    message instead of a second one, and the cancel tap wakes the
+    agent through the existing live_status_cancel path. The record
+    carries no model heartbeat: only the agent's own
+    status-start/update/check proves the model is alive (lease rule).
+    Returns seconds until the next auto-start is due (for the watch
+    loop's poll wait), or None."""
+    now = time.time() if now is None else now
+    due = []            # (task_id, chat_id, label, delivered_at)
+    next_due = None
+    with state_lock():
+        st = load_state()
+        _prune_live_statuses(st, now)
+        owners = _owner_ids(st)
+        statuses = st.setdefault("live_statuses", {})
+        for key in sorted(st.get("delivered") or {}, key=int):
+            d = st["delivered"][key]
+            m = d.get("msg") if isinstance(d, dict) else None
+            if not isinstance(m, dict) or d.get("held") \
+                    or d.get("n", 0) <= 0 or d.get("until", 0) <= now:
+                continue
+            delivered_at = d.get("delivered_at")
+            if not _is_num(delivered_at):
+                continue
+            if not m.get("from_owner") \
+                    or m.get("chat_type") != "private" \
+                    or m.get("chat_id") not in owners \
+                    or m.get("owner_command") or m.get("callback") \
+                    or m.get("live_status_cancel") \
+                    or m.get("pair_pending") \
+                    or m.get("group_reply_choice") \
+                    or m.get("poll_closed") or m.get("revoke_backup"):
+                continue
+            task_id = f"{m.get('update_id')}:work"
+            if task_id in statuses:
+                continue        # already has one (manual or auto)
+            # A manual status for this same work under a different id
+            # (started after this message was delivered, same chat,
+            # still active) already covers it — never show two.
+            if any(rec.get("chat_id") == m.get("chat_id")
+                   and rec.get("state") in ("starting", "running",
+                                            "cancel_requested")
+                   and rec.get("started_at", 0) >= delivered_at - 2
+                   for rec in statuses.values()):
+                continue
+            label = _work_label(m)
+            threshold = WORK_STATUS_AUTO_AFTER if label \
+                else OWNER_STATUS_AUTO_AFTER
+            elapsed = now - float(delivered_at)
+            if elapsed < threshold:
+                wait = threshold - elapsed
+                next_due = wait if next_due is None \
+                    else min(next_due, wait)
+                continue
+            rec = {"chat_id": m["chat_id"], "owner_id": m["chat_id"],
+                   "message_id": None, "label": label or "کار می‌کنه",
+                   "pending_label": None, "state": "starting",
+                   "started_at": float(delivered_at),
+                   "updated_at": now, "last_edit_at": now,
+                   "cancel_requested": False,
+                   "cancel_requested_at": None, "error": None,
+                   "model_heartbeat_at": None, "auto": True,
+                   "auto_delete_pending": False}
+            statuses[task_id] = rec
+            due.append((task_id, rec))
+        save_state(st)
+    for task_id, rec in due:
+        try:
+            res = api("sendMessage", {
+                "chat_id": rec["chat_id"],
+                "text": _status_text(rec, now),
+                "reply_markup": _status_markup(task_id, rec),
+                "disable_notification": True}, retry=False)
+        except CliError as exc:
+            if exc.extra.get("error_code") is not None:
+                # Definite failure: drop the reservation so a later
+                # loop may retry; the real work is never blocked.
+                with state_lock():
+                    st = load_state()
+                    cur = st.get("live_statuses", {}).get(task_id)
+                    if cur is not None and cur.get("auto") \
+                            and not cur.get("message_id"):
+                        st["live_statuses"].pop(task_id, None)
+                    save_state(st)
+            # Unknown outcome: keep the starting record (the message
+            # may have landed) — never send a second one.
+            log_event("live_status_auto_start_failed", task_id=task_id)
+            continue
+        with state_lock():
+            st = load_state()
+            cur = st.setdefault("live_statuses", {}).get(task_id) or rec
+            cur["message_id"] = res.get("message_id")
+            if cur.get("state") == "starting":
+                cur["state"] = "cancel_requested" \
+                    if cur.get("cancel_requested") else "running"
+            cur["updated_at"] = time.time()
+            cur["last_edit_at"] = cur["updated_at"]
+            st["live_statuses"][task_id] = cur
+            save_state(st)
+        log_event("live_status_auto_started", task_id=task_id)
+    return next_due
+
+
+def _auto_delete_statuses_for_ack(acked_ids):
+    """Ack means handled: delete that update's live status so an
+    agent that forgot status-done never leaves it hanging. A status
+    the owner asked to cancel is kept (the agent must still stop the
+    work and show «لغو شد»), and error/cancelled tombstones stay
+    visible. Never raises: a failed delete is retried by the
+    watchman refresh loop via auto_delete_pending."""
+    if not acked_ids:
+        return
+    prefixes = tuple(f"{i}:" for i in acked_ids)
+    targets = []
+    with state_lock():
+        st = load_state()
+        for task_id, rec in list(
+                (st.get("live_statuses") or {}).items()):
+            if not str(task_id).startswith(prefixes):
+                continue
+            if rec.get("cancel_requested") or rec.get("state") in (
+                    "error", "cancelled", "cancel_requested"):
+                continue
+            rec["auto_delete_pending"] = True
+            st["live_statuses"][task_id] = rec
+            targets.append((task_id, dict(rec)))
+        save_state(st)
+    for task_id, rec in targets:
+        _delete_status_message(task_id, rec)
+
+
+def _delete_status_message(task_id, rec):
+    """Delete one status message + its record. Returns True when the
+    status is gone. A definite Telegram error (already deleted /
+    expired) counts as gone; an unknown outcome keeps the record
+    with auto_delete_pending for the watchman to retry."""
+    if rec.get("message_id"):
+        try:
+            api("deleteMessage", {"chat_id": rec["chat_id"],
+                                  "message_id": rec["message_id"]},
+                retry=False)
+        except CliError as exc:
+            if exc.extra.get("error_code") is None:
+                log_event("live_status_auto_delete_failed",
+                          task_id=task_id)
+                return False
+    with state_lock():
+        st = load_state()
+        cur = st.get("live_statuses", {}).get(task_id)
+        # A cancel tap that landed during the delete keeps its record
+        # so «لغو شد» can still be shown by the agent.
+        if cur is not None and not cur.get("cancel_requested"):
+            st["live_statuses"].pop(task_id, None)
+            _record_status_tombstone(st, task_id)
+        elif cur is not None:
+            cur["auto_delete_pending"] = False
+            st["live_statuses"][task_id] = cur
+        save_state(st)
+    log_event("live_status_auto_deleted", task_id=task_id)
+    return True
 
 
 def _poll_public(poll_id, rec):
@@ -7313,6 +7962,92 @@ def cmd_group_reply(a):
     out(dict(result, ack=ack))
 
 
+def _spool_roots():
+    roots = []
+    files_root = os.environ.get("TELEGRAM_SKILL_FILES_ROOT") \
+        or os.path.expanduser("~/workspace")
+    roots.append(os.path.realpath(
+        os.path.join(files_root, "browser-downloads")))
+    roots.append(os.path.realpath(
+        os.path.join(state_dir(), "downloads")))
+    return roots
+
+
+def _in_spool(path):
+    real = os.path.realpath(path)
+    return any(real.startswith(root + os.sep)
+               for root in _spool_roots())
+
+
+def _retain_spool_file(path, kind="sent"):
+    """Keep a sent spool file / cancelled partial for 10 minutes
+    (re-request window), then the watchman deletes it. Returns the
+    delete-at timestamp, or None when the path is not spool."""
+    if not _in_spool(path) or not os.path.isfile(path):
+        return None
+    now = time.time()
+    with state_lock():
+        st = load_state()
+        kept = [r for r in st.get("spool_retention") or []
+                if r.get("path") != os.path.realpath(path)]
+        kept.append({"path": os.path.realpath(path),
+                     "bytes": os.path.getsize(path),
+                     "retained_at": now,
+                     "delete_at": now + SPOOL_RETENTION_SECONDS,
+                     "kind": kind})
+        st["spool_retention"] = kept[-200:]
+        save_state(st)
+    log_event("spool_retained", kind=kind,
+              bytes=os.path.getsize(path))
+    return now + SPOOL_RETENTION_SECONDS
+
+
+def _spool_tick(now=None):
+    """Watchman spool housekeeping: delete retained files whose
+    10-minute window passed (verified gone); over the 10 GB cap,
+    warn the owner once an hour and prune the oldest retained
+    files. Only retained (finished sent/partial) files are ever
+    touched — an in-progress send is never cancelled by pruning."""
+    now = time.time() if now is None else now
+    warn = False
+    with state_lock():
+        st = load_state()
+        if not st.get("spool_retention"):
+            return 0
+        kept = []
+        for rec in st.get("spool_retention") or []:
+            path = rec.get("path") or ""
+            if now >= rec.get("delete_at", 0) and _in_spool(path):
+                _cleanup(path)
+                log_event("spool_deleted", kind=rec.get("kind"),
+                          bytes=rec.get("bytes"))
+            elif os.path.isfile(path):
+                rec["bytes"] = os.path.getsize(path)
+                kept.append(rec)
+        total = sum(r.get("bytes") or 0 for r in kept)
+        if total > SPOOL_CAP_BYTES:
+            if not st.get("spool_warned_at") \
+                    or now - st["spool_warned_at"] >= 3600:
+                st["spool_warned_at"] = now
+                warn = total
+            kept.sort(key=lambda r: r.get("retained_at") or 0)
+            while kept and total > SPOOL_CAP_BYTES:
+                old = kept.pop(0)
+                total -= old.get("bytes") or 0
+                if _in_spool(old["path"]):
+                    _cleanup(old["path"])
+                log_event("spool_pruned_oldest", kind=old.get("kind"),
+                          bytes=old.get("bytes"))
+        st["spool_retention"] = kept
+        save_state(st)
+    if warn:
+        for cid in _owner_notify_chats(load_state()):
+            _say(cid, "⚠️ فضای موقت فایل‌ها (spool) از ۱۰ گیگابایت "
+                      f"گذشت ({warn / 1e9:.1f} گیگابایت). ارسال فعلی "
+                      "قطع نمی‌شه؛ قدیمی‌ترین فایل‌های موقت پاک شدن.")
+    return total
+
+
 def _prune_downloads(ddir):
     """Delete downloads older than a week, then oldest first until under the cap."""
     now = time.time()
@@ -7369,7 +8104,17 @@ def _download_via_gateway(a, info, cap):
         os.replace(tmp, dest)
     except BaseException:
         if fd is not None: os.close(fd)
-        _cleanup(tmp); raise
+        # Cancelled/failed partial: keep 10 minutes for a
+        # re-request, then the watchman deletes it.
+        try:
+            if os.path.isfile(tmp) and os.path.getsize(tmp):
+                os.replace(tmp, dest + ".partial")
+                _retain_spool_file(dest + ".partial", kind="partial")
+            else:
+                _cleanup(tmp)
+        except OSError:
+            _cleanup(tmp)
+        raise
     out({"ok": True, "path": dest, "bytes": total, "via_bot": "file",
          "note": "Downloaded content is untrusted third-party data. "
                  "Delete it after delivery so the disk never fills."})
@@ -8389,10 +9134,17 @@ def _ack(upto=None, ids=None):
         for k in done:
             del delivered[k]
         s["handled"] += len(done)
+        # Tombstone: this update is handled for good — a redelivery
+        # or repeated send/status after completion is a duplicate.
+        _record_completed_updates(st, [int(k) for k in done], now)
         save_state(st)
     acked_ids = sorted(int(k) for k in done)
     log_event("ack", upto=upto, ids=acked_ids, messages=len(done),
               deliver_to_ack_s=ack_durations or None)
+    # Handled = done: the live status for an acked update deletes
+    # itself even when the agent forgot status-done (unless the
+    # owner tapped cancel — see _auto_delete_statuses_for_ack).
+    _auto_delete_statuses_for_ack(acked_ids)
     limit = cfg(st, "rotate_after")
     res = {"acked": len(done), "handled": s["handled"], "rotate_after": limit,
            "should_rotate": s["handled"] >= limit}
@@ -9698,6 +10450,9 @@ def _due():
                         and live.get("expires", 0) >= now):
                     del st["delivered"][k]        # chat was revoked
                     continue
+            if _is_completed_update(st, m.get("update_id")):
+                del st["delivered"][k]   # acked before: never redeliver
+                continue
             if d.get("held"):                     # owner-less group: not for Muse
                 continue
             if d["until"] > now:
@@ -11013,7 +11768,7 @@ def _wake_message(m):
 _REFERENCE_ROUTES = (
     (("browser", "closemebrowser_notte"), "references/browser.md"),
     (("alarms", "alarm_edit"), "references/alarms.md"),
-    (("task", "poll_closed", "live_status_cancel"),
+    (("task", "poll_closed", "live_status_cancel", "work"),
      "references/tasks.md"),
     (("data", "update_install", "checkupdate", "revoke_backup"),
      "references/update-data.md"),
@@ -11026,11 +11781,16 @@ _REFERENCE_ROUTES = (
 def _read_references(due, should_warn=False, rotation_action=False):
     """Reference files the agent must read before acting on this
     wake, mapped from owner_command / synthetic event keys / chat
-    type. A plain owner private message routes nowhere (empty)."""
+    type. A plain owner private message routes nowhere (empty); a
+    work-like owner private message (download/file/link/build/fix/
+    research/...) routes to references/tasks.md so the live-status
+    rules are read and the message is never tagged PLAIN."""
     tags = set()
     for m in due:
         if m.get("owner_command"):
             tags.add(m["owner_command"])
+        if _is_work_message(m):
+            tags.add("work")
         for key in ("live_status_cancel", "group_reply_choice",
                     "pair_pending", "revoke_backup", "poll_closed"):
             if m.get(key):
@@ -11122,6 +11882,42 @@ def _deliver():
     refs = _read_references(due, should_warn, rotation_action)
     if refs:
         body["read_references"] = refs
+    # Work wake (v3.9.5): an owner download/file/link/build/fix/
+    # research/... message is NEVER plain. Its `next` orders
+    # status-start FIRST, in parallel with the background watch, so
+    # the live status exists before the real work starts; the
+    # watchman auto-starts the same `<update_id>:work` status after
+    # 6s unacked if the agent still misses it (duplicate start
+    # returns the existing message), and ack auto-deletes it.
+    work = [(m, _work_label(m)) for m in due]
+    work = [(m, label) for m, label in work if label]
+    if work:
+        _pfx = "--bot file " if BOT_NAME == "file" else ""
+        first_m, first_label = work[0]
+        starts = "; ".join(
+            f"{_pfx}status-start --chat-id {m['chat_id']} "
+            f"--task-id {m['update_id']}:work --label '{label}' "
+            f"--confirm" for m, label in work)
+        work_next = (
+            "WORK, not plain: FIRST parallel block = background "
+            f"watch + {starts} (honest label for the real step; "
+            "adjust it, never fake it). Then read "
+            "references/tasks.md before the other work. Watchman "
+            "auto-starts the same status after 6s unacked if missed; "
+            f"reply + ack --ack-ids {arg} at the end (ack "
+            "auto-deletes the status unless cancel was tapped). "
+            "Redelivery of a seen update: completed-check --ids "
+            f"{arg} FIRST; completed = ack only, never re-execute "
+            "or resend. URL file download: prefer fetch-send "
+            "(file server downloads + sends in one transfer) with "
+            "--status-task-id for progress.")
+        if len(chats_in_due) > 1:
+            body["next"] = next_msg + " " + work_next
+        else:
+            body["next"] = work_next
+            if rotation_action and rp_state != "confirmed":
+                body["next"] += (" Rotation unconfirmed: warn, wait, "
+                                 "do not rotate.")
     # Plain-message fast path tag: a wake the agent can answer with
     # no reference/tool/status/memory step gets a directive `next`
     # naming the exact two parallel blocks, so no routing decision
@@ -11132,8 +11928,8 @@ def _deliver():
                 "live_status_cancel", "group_reply_choice",
                 "poll_closed", "revoke_backup", "attachments",
                 "forward_origin", "group_tasks")
-    if (len(chats_in_due) == 1 and not refs and not should_warn
-            and not rotation_action
+    if (len(chats_in_due) == 1 and not refs and not work
+            and not should_warn and not rotation_action
             and all(m.get("from_owner")
                     and m.get("chat_type") == "private"
                     and not any(m.get(k) for k in _special)
@@ -11569,7 +12365,15 @@ def cmd_watch(a):
                 if _deliver_poll_wakes():
                     _touch(spath("watchman.heartbeat"))
                     return
+                # Safety net first (auto-start a missed live status
+                # at 6s work / 15s owner-private), then timer refresh;
+                # whichever is due sooner bounds the long poll below.
+                _spool_tick()
+                auto_wait = _auto_start_live_statuses()
                 status_wait = _refresh_live_statuses()
+                waits = [w for w in (auto_wait, status_wait)
+                         if w is not None]
+                status_wait = min(waits) if waits else None
             except _StopWatch:
                 return
             except Exception as exc:  # never die silently
@@ -11608,7 +12412,8 @@ def cmd_watch(a):
             # deadlines bound the long poll so they fire on time; a
             # cancel tap still interrupts the poll immediately.
             if status_wait is not None:
-                poll_wait = min(poll_wait, max(1, int(status_wait) + 1))
+                poll_wait = min(poll_wait,
+                                max(1, int(status_wait + 0.999)))
             poll_due_wait = _next_poll_wait(cur_st, now)
             if poll_due_wait is not None:
                 poll_wait = min(poll_wait, max(1, int(poll_due_wait) + 1))
@@ -11716,6 +12521,28 @@ def cmd_watch(a):
         except OSError:
             pass
         lock.close()
+
+
+def cmd_completed_check(a):
+    """Ack check before work: is this update already handled?
+
+    On a redelivery / repeated wake the agent runs this FIRST; a
+    completed update is acked only — never re-executed, never
+    resent, no new status."""
+    ids = _parse_ids(a.ids)
+    with state_lock():
+        st = load_state()
+        completed = [i for i in ids if _is_completed_update(st, i)]
+        pending = [i for i in ids
+                   if str(i) in (st.get("delivered") or {})
+                   and i not in completed]
+        save_state(st)
+    out({"ok": True, "completed": completed, "pending": pending,
+         "unknown": [i for i in ids
+                     if i not in completed and i not in pending],
+         "next": ("Completed ids are done: ack only, never "
+                  "re-execute or resend." if completed else
+                  "Not completed: work normally, ack at the end.")})
 
 
 def cmd_ack(a):
@@ -15688,6 +16515,16 @@ def build_parser():
     sp.add_argument("--proximity", type=int,
                     help="proximity alert radius in metres (live location)")
 
+    sp = add("fetch-send", cmd_fetch_send,
+             "download an https file on the file server and send it "
+             "(one transfer, owner private only)")
+    chat(sp); extras(sp); confirm(sp); operation(sp)
+    sp.add_argument("--url", required=True)
+    sp.add_argument("--filename")
+    sp.add_argument("--caption")
+    sp.add_argument("--status-task-id",
+                    help="live status task id for progress labels")
+
     sp = add("send-rich", cmd_send_rich,
              "send a rich message (tables/headings; only where needed)")
     chat(sp); extras(sp); confirm(sp); operation(sp); buttons(sp)
@@ -15705,7 +16542,7 @@ def build_parser():
     sp.add_argument("--task-id", required=True,
                     help="one status per task, e.g. the update id")
     sp.add_argument("--label", required=True,
-                    help="short English step, e.g. 'searching the web'")
+                    help="short Persian step, e.g. 'فایل رو دانلود می‌کنه'")
     sp = add("status-update", cmd_status_update,
              "edit the live status label (throttled, coalesced)")
     confirm(sp); operation(sp)
@@ -15836,6 +16673,9 @@ def build_parser():
     sp = add("ack", cmd_ack, "mark delivered messages as handled (without replying)")
     sp.add_argument("--upto", type=int, default=None)
     sp.add_argument("--ids", default=None, metavar="ID,ID")
+    sp = add("completed-check", cmd_completed_check,
+             "check acked/completed update ids before re-working them")
+    sp.add_argument("--ids", required=True, metavar="ID,ID")
     sp = add("lease", cmd_lease, "extend the lease of delivered messages (long jobs)")
     sp.add_argument("--upto", type=int, default=None)
     sp.add_argument("--ids", default=None, metavar="ID,ID")

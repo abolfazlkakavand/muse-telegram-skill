@@ -34,11 +34,21 @@ via the main bot (same numeric chat id, different conversation).
   with a clear error. Result records `via_bot: file`.
 - >50 MB and file bot not configured/paired: visible Persian error in
   chat — never silent, never split without asking.
-- `--delete-after-send`: deletes the spool file (browser-downloads/ or
-  downloads/) only after Telegram confirms; failure keeps the file.
-  Gateway deletes downloaded files after streaming them to Muse, and a
-  daily prune removes undelivered leftovers. Disk never fills.
+- **Spool retention (10 minutes, then deleted — verified):** a sent
+  spool file (`--delete-after-send`, browser-downloads/ or downloads/,
+  and the gateway's fetch spool on the file server) stays **10 minutes**
+  after the confirmed send so a re-request resends/resumes from spool
+  without re-downloading; then the watchman/gateway prune deletes it
+  from disk. A cancelled/failed **partial** file likewise stays
+  10 minutes (re-request resumes it with a Range request when the
+  origin supports it), then is deleted. **Spool cap 10 GB:** over the
+  cap the owner is warned in Telegram, the current send always
+  finishes first (pruning never cancels a send mid-transfer), and only
+  then are the oldest finished spool files pruned until under the cap.
+  Gateway also deletes downloaded files after streaming them to Muse.
+  Disk never fills.
 - Download: main bot 20 MB cloud cap; file bot up to 2000 MB via gateway.
+- **Fastest path for a URL file — `fetch-send`:** `fetch-send --chat-id <owner private> --url https://… --ack-ids <update_id> --status-task-id <update_id>:work --confirm` makes the FILE SERVER download the file itself and send it via the local Bot API in ONE transfer (streamed in 1 MiB chunks through the retention spool above), instead of download-to-Muse + upload-to-server (the old double transfer: ~56s + ~65s for 128 MB). Progress (percent + MB, Persian) is mirrored into the live status every 5 seconds. Gateway guards: owner chat only (`OWNER_CHAT_ID` must be set on the server), https port 443 only, every resolved IP must be public and the connection goes to the validated IP (SSRF/DNS-rebinding safe), redirects re-validated, 2000 MB cap. A completed `--ack-ids` update is refused as duplicate — the file is never resent. If the gateway is an older version without `/fetch-send`, the command fails with a clear Persian error: update the gateway on the server (below), or fall back to downloading here + `send-document`.
 
 ## Setup (owner, phone-friendly)
 1. BotFather: `/newbot`, name + username, then open the bot and press
@@ -80,7 +90,7 @@ Bot-to-bot communication mode is NOT needed: coordination is in Muse,
 the bots never message each other. Do not enable it (loop surface).
 
 ## Updating the gateway on the server (owner)
-When a release changes `bin/file-gateway.py` (e.g. v3.9.4 added the
+When a release changes `bin/file-gateway.py` (e.g. v3.9.5 added `/fetch-send` + progress; v3.9.4 added the
 missing `deleteMyCommands`, `editMessageReplyMarkup` and `leaveChat`
 methods to its allowlist — without them the file bot's menu sync fails
 with `set_commands_failed`), update the copy on the file-bot server;
