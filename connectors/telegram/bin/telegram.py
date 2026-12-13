@@ -95,7 +95,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.2"
+VERSION = "3.9.3"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -655,20 +655,53 @@ def _multipart_files(fields, files):
 # --------------------------------------------------------------------------
 # file bot gateway transport (Sweden local Bot API behind secret gateway)
 # --------------------------------------------------------------------------
+_GATEWAY_CREDENTIAL_RE = re.compile(r"custom\.[a-z0-9][a-z0-9-]{0,63}\Z")
+
+
 def _file_gateway_config():
-    """(url, secret) from the file bot's own state config, or (None, None).
-    The secret is read here and sent as a Bearer header; never printed."""
+    """(url, secret, credential) from the file bot's own state config.
+
+    Preferred auth is a vault credential name (e.g. custom.file-gateway):
+    requests carry a surrogate Bearer header that Muse swaps for the
+    real gateway secret on approved egress, so the raw secret is never
+    stored in state, printed, or seen by this process. A legacy raw
+    secret in state still works for installs set up that way.
+    Returns (None, None, None) when unconfigured."""
     path = os.path.join(primary_state_dir(), "bots", "file", "state.json")
     try:
         with open(path) as fh:
             st = json.load(fh)
         c = st.get("config") or {}
-        url, secret = c.get("file_gateway_url"), c.get("file_gateway_secret")
-        if _valid_relay_url(url) and isinstance(secret, str) and secret:
-            return url.rstrip("/"), secret
+        url = c.get("file_gateway_url")
+        secret = c.get("file_gateway_secret")
+        credential = c.get("file_gateway_credential")
+        if not _valid_relay_url(url):
+            return None, None, None
+        if isinstance(credential, str) and _GATEWAY_CREDENTIAL_RE.match(credential):
+            return url.rstrip("/"), None, credential
+        if isinstance(secret, str) and secret:
+            return url.rstrip("/"), secret, None
     except Exception:
         pass
-    return None, None
+    return None, None, None
+
+
+def _gateway_auth(req, url, secret, credential):
+    """Attach gateway auth: vault surrogate if a credential is configured
+    (swapped on egress to the endpoint host only), else legacy raw secret."""
+    if credential:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        try:
+            helper().add_surrogate_to_request(
+                req, credential, allowed_hosts=[host])
+        except CliError:
+            raise
+        except Exception as exc:
+            raise CliError(f"gateway credential problem: {scrub(exc)}", 5,
+                           hint="Reconnect the gateway secret in the "
+                                "secure form (never in chat).")
+    elif secret:
+        req.add_header("Authorization", "Bearer " + secret)
 
 
 def _gateway_open(req, timeout):
@@ -678,7 +711,7 @@ def _gateway_open(req, timeout):
 
 def _gateway_api(method, params=None, *, timeout=60.0, multipart=None,
                  multipart_files=None):
-    url, secret = _file_gateway_config()
+    url, secret, credential = _file_gateway_config()
     if not url:
         raise CliError("ربات فایل وصل نیست؛ اول راه‌اندازی‌اش کن.", 5,
                        hint="Run: telegram.py --bot file file-bot setup")
@@ -691,8 +724,8 @@ def _gateway_api(method, params=None, *, timeout=60.0, multipart=None,
     req = urllib.request.Request(
         url + "/api/" + method, data=data, method="POST",
         headers={"Content-Type": ctype,
-                 "Authorization": "Bearer " + secret,
                  "User-Agent": _RELAY_USER_AGENT})
+    _gateway_auth(req, url, secret, credential)
     try:
         with _gateway_open(req, timeout) as resp:
             result = json.loads(resp.read().decode("utf-8", "replace"))
@@ -730,7 +763,7 @@ class _MultipartStream:
 
 
 def _gateway_send_file(method, fields, field, path, filename, timeout=3600.0):
-    url, secret = _file_gateway_config()
+    url, secret, credential = _file_gateway_config()
     if not url:
         raise CliError("ربات فایل وصل نیست؛ فایل بزرگ فرستاده نشد.", 5)
     boundary = "----muse-" + uuid.uuid4().hex
@@ -752,8 +785,8 @@ def _gateway_send_file(method, fields, field, path, filename, timeout=3600.0):
             url + "/api/" + method, data=body, method="POST",
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
                      "Content-Length": str(len(head) + size + len(tail)),
-                     "Authorization": "Bearer " + secret,
                      "User-Agent": _RELAY_USER_AGENT})
+        _gateway_auth(req, url, secret, credential)
         try:
             with _gateway_open(req, timeout) as resp:
                 result = json.loads(resp.read().decode("utf-8", "replace"))
@@ -1307,6 +1340,12 @@ def _normalize_config(raw_cfg, issues):
                 clean_cfg[k] = v.strip()
             else:
                 issues.append("config.file_gateway_url")
+        elif k == "file_gateway_credential":
+            if v is None or (isinstance(v, str)
+                             and _GATEWAY_CREDENTIAL_RE.match(v)):
+                clean_cfg[k] = v
+            else:
+                issues.append("config.file_gateway_credential")
         elif k == "file_gateway_secret":
             if v is None or (isinstance(v, str) and 16 <= len(v) <= 512):
                 clean_cfg[k] = v
@@ -5003,7 +5042,7 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
         fsize = os.path.getsize(real)
         if fsize > max_bytes:
             # Large file: exact routing, never silent.
-            url, _sec = _file_gateway_config()
+            url, _sec, _cred = _file_gateway_config()
             if method != "sendDocument":
                 raise CliError(
                     "این فایل بالای ۵۰ مگابایت است و فقط به‌صورت سند "
@@ -7304,7 +7343,7 @@ def _prune_downloads(ddir):
 
 
 def _download_via_gateway(a, info, cap):
-    url, secret = _file_gateway_config()
+    url, secret, credential = _file_gateway_config()
     if not url:
         raise CliError("ربات فایل وصل نیست.", 5)
     ddir = _ensure_private_dir(os.path.join(state_dir(), "downloads"))
@@ -7313,8 +7352,8 @@ def _download_via_gateway(a, info, cap):
     dest = os.path.join(ddir, f"{int(time.time())}_{secrets.token_hex(4)}_{base}")
     req = urllib.request.Request(
         url + "/file/" + urllib.parse.quote(a.file_id, safe=""),
-        method="GET", headers={"Authorization": "Bearer " + secret,
-                               "User-Agent": _RELAY_USER_AGENT})
+        method="GET", headers={"User-Agent": _RELAY_USER_AGENT})
+    _gateway_auth(req, url, secret, credential)
     total = 0
     fd, tmp = tempfile.mkstemp(dir=ddir, prefix=".dl.", suffix=".tmp")
     try:
@@ -7516,24 +7555,37 @@ def _relay_health(relay):
 
 
 def cmd_file_bot(a):
-    """File bot gateway setup/status. Secret via stdin only, never argv."""
+    """File bot gateway setup/status.
+
+    Preferred: --credential custom.<name> (vault Bearer secret, swapped
+    on egress; only the credential NAME is stored, never the secret).
+    Legacy: raw gateway secret on stdin only, never argv."""
     if BOT_NAME != "file":
         raise CliError("use: telegram.py --bot file file-bot ...", 2)
     if a.action == "setup":
         if not _valid_relay_url(a.endpoint or ""):
             raise CliError("--endpoint must be https://host[:port]", 2)
-        secret = sys.stdin.read().strip()
-        if not (16 <= len(secret) <= 512):
-            raise CliError("gateway secret on stdin (16-512 chars)", 2)
+        credential = getattr(a, "credential", None)
+        if credential:
+            if not _GATEWAY_CREDENTIAL_RE.match(credential):
+                raise CliError("--credential must look like custom.file-gateway", 2)
+            secret = None
+        else:
+            secret = sys.stdin.read().strip()
+            if not (16 <= len(secret) <= 512):
+                raise CliError("gateway secret on stdin (16-512 chars), "
+                               "or use --credential custom.<name>", 2)
         with state_lock():
             st = load_state()
-            st.setdefault("config", {})["file_gateway_url"] = a.endpoint.strip()
-            st["config"]["file_gateway_secret"] = secret
+            cfgd = st.setdefault("config", {})
+            cfgd["file_gateway_url"] = a.endpoint.strip()
+            cfgd["file_gateway_secret"] = secret
+            cfgd["file_gateway_credential"] = credential
             save_state(st)
         out({"ok": True, "bot": "file", "endpoint": a.endpoint.strip(),
-             "secret_stored": True})
+             "credential": credential, "secret_stored": bool(secret)})
         return
-    url, secret = _file_gateway_config()
+    url, secret, credential = _file_gateway_config()
     health = None
     if url:
         try:
@@ -7547,9 +7599,9 @@ def cmd_file_bot(a):
         st = load_state()
     out({"ok": bool(url and health and health.get("ok")), "bot": "file",
          "endpoint": url, "secret_stored": bool(secret),
+         "credential": credential,
          "paired_chats": len(st.get("allowed_chats") or []),
          "health": health})
-
 
 
 def cmd_doctor(a):
@@ -7574,8 +7626,10 @@ def cmd_doctor(a):
     except (CliError, OSError) as exc:
         add("skill files", False, str(exc))
     if BOT_NAME == "file":
-        _u, _sec = _file_gateway_config()
-        add("file gateway", bool(_u), _u or "not configured")
+        _u, _sec, _cred = _file_gateway_config()
+        add("file gateway", bool(_u),
+            (_u + (" via " + _cred if _cred else " via stored secret"))
+            if _u else "not configured")
     try:
         if BOT_NAME == "file":
             raise CliError("gateway transport; no cloud credential")
@@ -7647,7 +7701,8 @@ DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 0,
                   "group_rate_per_group": 40, "rotation_warning": True,
                   "relay_url": None, "relays": None,
                   "notte_configured": False,
-                  "file_gateway_url": None, "file_gateway_secret": None}
+                  "file_gateway_url": None, "file_gateway_secret": None,
+                  "file_gateway_credential": None}
 CONFIG_RULES = {"rotate_after": (10, 500), "batch_wait": (0, 10),
                 "batch_wait_text": (0, 10), "batch_wait_media": (0, 10),
                 "lease_seconds": (60, 1800), "max_errors": (0, 100),
@@ -15472,7 +15527,11 @@ def build_parser():
     sp = add("file-bot", cmd_file_bot, "file bot gateway setup/status")
     sp.add_argument("action", choices=["setup", "status"])
     sp.add_argument("--endpoint", default=None,
-                    help="https://file.example.com:2096 (secret on stdin)")
+                    help="https://file.example.com:2096")
+    sp.add_argument("--credential", default=None,
+                    help="vault credential name, e.g. custom.file-gateway "
+                         "(preferred; no raw secret stored). Without it, "
+                         "the gateway secret is read from stdin.")
     add("doctor", cmd_doctor, "diagnose credential, connection, state")
     sp = add("pair", cmd_pair, "create a one-time pairing code (owner only)")
     approval(sp); operation(sp)
