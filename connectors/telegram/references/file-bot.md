@@ -9,9 +9,9 @@ via the main bot (same numeric chat id, different conversation).
 ## Architecture
 - Main bot: cloud `api.telegram.org`, state `telegram-state/`.
 - File bot: local Bot API server (`--local`, 2000 MB upload, unlimited
-  download) on the owner's Sweden server, bound to 127.0.0.1:8081 —
+  download) on the owner's file-bot server, bound to 127.0.0.1:8081 —
   never world-open. A secret gateway (`bin/file-gateway.py`) holds the
-  bot token server-side (0600 env) and exposes HTTPS :2053 (nginx TLS,
+  bot token server-side (0600 env) and exposes HTTPS on `$PORT` (default 2053, nginx TLS,
   domain DNS-only, never proxied — proxy upload caps break big files).
   Muse authenticates with a Bearer secret; the token never reaches
   Muse, chat, or logs. State: `telegram-state/bots/file/` (own pairing,
@@ -20,10 +20,10 @@ via the main bot (same numeric chat id, different conversation).
   usage alerts run on the MAIN bot only, so nothing double-fires.
   `/stop` in the file chat stops only the file bot.
 - Browser/panel on the second bot: run a SECOND relay instance on the
-  Sweden server (own origin/subdomain, secret, Chrome profile, panel) —
+  file-bot server (own origin/subdomain, secret, Chrome profile, panel) —
   never share the main relay (panel/initData would mix) and never add a
-  second Chrome to the main server (pressure). Downloads on Sweden send
-  directly; downloads on the main browser transfer main → Sweden → file
+  second Chrome to the main server (pressure). Downloads there send
+  directly; downloads on the main browser transfer main → file-bot server → file
   bot, then delete from both after confirmed send.
 
 ## Routing (exact)
@@ -41,16 +41,22 @@ via the main bot (same numeric chat id, different conversation).
 
 ## Setup (owner, phone-friendly)
 1. BotFather: `/newbot`, name + username, then open the bot and press
-   Start once. Token goes ONLY into the Sweden setup prompt — never chat.
-2. Cloudflare: A record for the domain → Sweden IP, DNS-only (grey).
-3. On Sweden (SSH): run `hooks/file-bot-setup.sh`; it asks api_id,
-   api_hash, bot token, gateway secret, owner chat id interactively.
+   Start once. Token goes ONLY into the server setup prompt — never chat.
+2. Cloudflare: A record for the domain → file-bot server IP, DNS-only (grey).
+   Open the public HTTPS port (default 2053) AND port 80 (certificate)
+   in the provider panel firewall.
+3. On the file-bot server (SSH), from the repo checkout:
+   `DOMAIN=file.example.com PORT=2096 sudo -E bash hooks/file-bot-setup.sh`
+   (`PORT` defaults to 2053). It prechecks DNS/ports/RAM+swap and gets
+   the TLS certificate BEFORE the heavy build, failing clearly if DNS
+   or port 80 is wrong; then it asks api_id, api_hash, bot token,
+   gateway secret, owner chat id interactively.
 4. Before first local login, `logOut` the file bot on the cloud (the
    gateway allowlists it once running; a fresh bot that never polled
    cloud still needs logOut before local use). After logOut it cannot
    return to cloud for 10 minutes. Never poll cloud + local together.
 5. In Muse: `telegram.py --bot file file-bot setup --endpoint
-   https://abolmsrp.cv:2053` with the gateway secret on stdin, then
+   https://file.example.com:2096` (your domain and `$PORT`) with the gateway secret on stdin, then
    `--bot file doctor`, `--bot file pair`, pair the owner chat, then
    start the second watchman: `--bot file watch` (background). Both
    watchmen run at once; the watchdog hook must check both state dirs.

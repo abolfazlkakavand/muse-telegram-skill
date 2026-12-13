@@ -89,6 +89,20 @@ class FileBot(unittest.TestCase):
             self.assertIn(name, manifest)
             self.assertTrue(os.path.isfile(os.path.join(ROOT, name)))
 
+    def test_setup_script_port_and_precheck(self):
+        with open(os.path.join(ROOT, "hooks", "file-bot-setup.sh")) as fh:
+            sh = fh.read()
+        self.assertIn('PORT="${PORT:-2053}"', sh)
+        self.assertIn("listen $PORT ssl;", sh)
+        self.assertIn('ufw allow "$PORT"/tcp', sh)
+        self.assertIn("https://$DOMAIN:$PORT/health", sh)
+        # Certificate (hard fail) comes before the heavy source build.
+        self.assertLess(sh.index("certbot certonly"),
+                        sh.index("cmake --build"))
+        self.assertNotIn("--register-unsafely-without-email || true", sh)
+        # Prechecks run before secret prompts.
+        self.assertLess(sh.index("Precheck:"), sh.index('read -rp "api_id'))
+
 
 if __name__ == "__main__":
     unittest.main()

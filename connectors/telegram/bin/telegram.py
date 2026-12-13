@@ -95,7 +95,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.0"
+VERSION = "3.9.1"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -15472,7 +15472,7 @@ def build_parser():
     sp = add("file-bot", cmd_file_bot, "file bot gateway setup/status")
     sp.add_argument("action", choices=["setup", "status"])
     sp.add_argument("--endpoint", default=None,
-                    help="https://abolmsrp.cv:2053 (secret on stdin)")
+                    help="https://file.example.com:2096 (secret on stdin)")
     add("doctor", cmd_doctor, "diagnose credential, connection, state")
     sp = add("pair", cmd_pair, "create a one-time pairing code (owner only)")
     approval(sp); operation(sp)
