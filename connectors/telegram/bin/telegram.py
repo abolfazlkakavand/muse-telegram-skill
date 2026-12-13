@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.7"
+VERSION = "3.9.8"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -6713,6 +6713,73 @@ def _refresh_live_statuses(now=None):
     return next_due
 
 
+def _start_work_status_now(work, now=None):
+    """Create the live status at delivery time, before the wake.
+
+    The watch loop exits as soon as _deliver prints the wake, so a
+    status left to the 6s auto-start safety net only appeared when
+    the watchman next restarted — often after the work was done,
+    with a huge elapsed timer. Work-like owner messages therefore
+    get their status synchronously here, started_at = delivery."""
+    now = time.time() if now is None else now
+    due = []
+    with state_lock():
+        st = load_state()
+        _prune_live_statuses(st, now)
+        statuses = st.setdefault("live_statuses", {})
+        for m, label in work:
+            task_id = f"{m['update_id']}:work"
+            if task_id in statuses or _status_task_finished(st, task_id):
+                continue
+            rec = {"chat_id": m["chat_id"], "owner_id": m["chat_id"],
+                   "message_id": None, "label": label,
+                   "pending_label": None, "state": "starting",
+                   "started_at": now, "updated_at": now,
+                   "last_edit_at": now, "cancel_requested": False,
+                   "cancel_requested_at": None, "error": None,
+                   "model_heartbeat_at": None, "auto": True,
+                   "auto_delete_pending": False}
+            statuses[task_id] = rec
+            due.append((task_id, rec))
+        save_state(st)
+    for task_id, rec in due:
+        try:
+            res = api("sendMessage", {
+                "chat_id": rec["chat_id"],
+                "text": _status_text(rec, now),
+                "reply_markup": _status_markup(task_id, rec),
+                "disable_notification": True}, retry=False)
+        except CliError as exc:
+            if exc.extra.get("error_code") is not None:
+                with state_lock():
+                    st = load_state()
+                    cur = st.get("live_statuses", {}).get(task_id)
+                    if cur is not None and cur.get("auto") \
+                            and not cur.get("message_id"):
+                        st["live_statuses"].pop(task_id, None)
+                    save_state(st)
+            log_event("live_status_start_failed", task_id=task_id)
+            continue
+        with state_lock():
+            st = load_state()
+            cur = st.setdefault("live_statuses", {}).get(task_id)
+            if cur is None or _status_task_finished(st, task_id):
+                # Finished/acked while sending: delete, never orphan.
+                save_state(st)
+                orphan = dict(rec, message_id=res.get("message_id"))
+                _delete_status_message(task_id, orphan)
+                continue
+            cur["message_id"] = res.get("message_id")
+            if cur.get("state") == "starting":
+                cur["state"] = "cancel_requested" \
+                    if cur.get("cancel_requested") else "running"
+            cur["updated_at"] = time.time()
+            cur["last_edit_at"] = cur["updated_at"]
+            st["live_statuses"][task_id] = cur
+            save_state(st)
+        log_event("live_status_started_at_delivery", task_id=task_id)
+
+
 def _auto_start_live_statuses(now=None):
     """Watchman safety net: start ONE live status for a leased,
     unacknowledged owner-private message the agent is still working
@@ -6783,7 +6850,10 @@ def _auto_start_live_statuses(now=None):
             rec = {"chat_id": m["chat_id"], "owner_id": m["chat_id"],
                    "message_id": None, "label": label or "کار می‌کنه",
                    "pending_label": None, "state": "starting",
-                   "started_at": float(delivered_at),
+                   # Late safety-net start (watchman was down): never
+                   # show an ancient timer for a status born now.
+                   "started_at": max(float(delivered_at),
+                                     now - threshold - 60),
                    "updated_at": now, "last_edit_at": now,
                    "cancel_requested": False,
                    "cancel_requested_at": None, "error": None,
@@ -11957,6 +12027,7 @@ def _deliver():
     work = [(m, _work_label(m)) for m in due]
     work = [(m, label) for m, label in work if label]
     if work:
+        _start_work_status_now(work, now)
         _pfx = "--bot file " if BOT_NAME == "file" else ""
         first_m, first_label = work[0]
         starts = "; ".join(
