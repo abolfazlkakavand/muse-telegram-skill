@@ -333,19 +333,13 @@ class TestLeaseHeartbeat(W):
         self.assertEqual(d["n"], 1)
         self.assertGreater(d["until"], time.time())
 
-    def test_stale_heartbeat_running_status_still_extends(self):
-        # v3.9.6: a running live status extends the lease even with
-        # a stale (or absent) model heartbeat — long silent work
-        # must not be redelivered mid-job. The 2h cap still applies
-        # (test_two_hour_cap_blocks_extension below).
+    def test_stale_heartbeat_redelivers_early(self):
+        # v3.9.10: stale heartbeat = cancelled/crashed turn.
         uid = self._deliver_one()
         self._set_status(f"{uid}:work", time.time() - 10000)
         self._expire_lease()
         due, dropped = tg._due()
-        self.assertEqual((due, dropped), ([], []))
-        d = list(tg.load_state()["delivered"].values())[0]
-        self.assertEqual(d["n"], 1)
-        self.assertGreater(d["until"], time.time())
+        self.assertEqual(len(due), 1)
 
     def test_two_hour_cap_blocks_extension(self):
         uid = self._deliver_one()

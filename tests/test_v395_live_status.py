@@ -124,12 +124,8 @@ class TestWorkWake(V395):
 class TestAutoStart(V395):
     def test_work_auto_starts_at_6s_once_with_cancel(self):
         self.deliver("اینو دانلود کن https://example.com/app.apk")
-        self.backdate(10, 5)
-        wait = tg._auto_start_live_statuses()
-        self.assertIsNotNone(wait)
-        self.assertLessEqual(wait, 1.1)
-        self.assertEqual(tg.load_state()["live_statuses"], {})
-        self.backdate(10, 7)
+        # v3.9.8: status starts at delivery; auto-start is a no-op.
+        self.assertIn("10:work", tg.load_state()["live_statuses"])
         tg._auto_start_live_statuses()
         rec = tg.load_state()["live_statuses"]["10:work"]
         self.assertTrue(rec["auto"])
@@ -141,7 +137,7 @@ class TestAutoStart(V395):
         sent = [b for b in self.calls("sendMessage")
                 if "میوز داره فایل رو دانلود می‌کنه" in b.get("text", "")]
         self.assertEqual(len(sent), 1)
-        self.assertIn("زمان گذشته: ۰۰:۰۷", sent[0]["text"])
+        self.assertIn("زمان گذشته:", sent[0]["text"])
         button = sent[0]["reply_markup"]["inline_keyboard"][0][0]
         self.assertEqual(button["callback_data"], "stcancel:10:work")
         # No duplicates on later loops or a late manual start.
@@ -240,10 +236,10 @@ class TestAckAutoDelete(V395):
 
 class TestDocsAndVersion(unittest.TestCase):
     def test_version_bumped_both(self):
-        self.assertEqual(tg.VERSION, "3.9.9")
-        self.assertIn('RELAY_VERSION = "3.9.9"',
+        self.assertEqual(tg.VERSION, "3.9.10")
+        self.assertIn('RELAY_VERSION = "3.9.10"',
                       read("server-relay", "server.js"))
-        self.assertIn("version 3.9.9", read("SKILL.md"))
+        self.assertIn("version 3.9.10", read("SKILL.md"))
 
     def test_docs_carry_work_rule(self):
         core = read("SKILL.md")
