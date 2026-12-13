@@ -4,7 +4,12 @@
 # PORT is the public HTTPS port (default 2053); open it AND port 80 in the
 # provider panel firewall first (80 is needed for the TLS certificate).
 # Asks for api_id/api_hash/bot token/gateway secret interactively;
-# nothing is printed back and secrets land in 0600 files only.
+# api_hash, the bot token and the gateway secret are typed HIDDEN
+# (nothing shows on screen) — type/paste, then press Enter.
+# Nothing is printed back and secrets land in 0600 files only.
+# On Ubuntu 24.04 x86_64 the local Bot API server is downloaded
+# prebuilt from this repo's GitHub release (SHA256-verified, no
+# hours-long compile); other OS/arch falls back to a source build.
 # Layout: telegram-bot-api --local on 127.0.0.1:8081 (never public),
 # file-gateway.py on 127.0.0.1:2054, nginx TLS on :$PORT in front.
 set -euo pipefail
@@ -40,7 +45,12 @@ fi
 # Ports: 80 (certificate), $PORT (gateway), 2054/8081 (loopback services).
 # An already-running own service on rerun is fine; anything else is not.
 port_owner() { ss -tlnp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$" {print}' | head -1; }
-for p in 80 "$PORT" 2054 8081; do
+CERT_FILE="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
+PORTS_TO_CHECK="$PORT 2054 8081"
+# Port 80 is only needed to ISSUE the certificate. If the cert already
+# exists, whatever holds 80 (e.g. x-ui/xray) may keep running.
+[ -f "$CERT_FILE" ] || PORTS_TO_CHECK="80 $PORTS_TO_CHECK"
+for p in $PORTS_TO_CHECK; do
   line="$(port_owner "$p" || true)"
   [ -z "$line" ] && continue
   case "$p:$line" in
@@ -48,14 +58,18 @@ for p in 80 "$PORT" 2054 8081; do
     "$PORT":*nginx*) ;;                  # rerun of this setup
     2054:*python*) ;;                    # rerun: gateway already running
     8081:*telegram-bot-api*) ;;          # rerun: local Bot API running
-    *) die "Port $p is already in use: $line — free it or pick another PORT, then rerun." ;;
+    *) die "Port $p is already in use: $line — free it (for port 80, temporarily stop x-ui/xray, e.g. 'sudo systemctl stop x-ui', and start it again after setup) or pick another PORT, then rerun." ;;
   esac
 done
-echo "Precheck: ports 80/$PORT free (panel firewall must also allow both)"
+echo "Precheck: needed ports free (panel firewall must also allow 80 and $PORT)"
 
 # RAM/swap: building telegram-bot-api is RAM-heavy. If available memory +
 # swap is under ~2.5 GB and the binary is not built yet, add a swapfile.
-if [ ! -x /usr/local/bin/telegram-bot-api ]; then
+PREBUILT_OK=0
+if [ "$(uname -m)" = "x86_64" ] && grep -qs '^VERSION_ID="24.04"' /etc/os-release; then
+  PREBUILT_OK=1
+fi
+if [ ! -x /usr/local/bin/telegram-bot-api ] && [ "$PREBUILT_OK" != 1 ]; then
   AVAIL_KB="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
   SWAP_KB="$(awk '/^SwapFree:/{print $2}' /proc/meminfo)"
   TOTAL_KB=$(( ${AVAIL_KB:-0} + ${SWAP_KB:-0} ))
@@ -71,23 +85,28 @@ fi
 
 # --- Packages, then the certificate BEFORE the heavy build. ---
 apt-get update
-apt-get install -y git cmake g++ gperf libssl-dev zlib1g-dev nginx \
-  certbot python3 ufw curl iproute2
+apt-get install -y nginx certbot python3 ufw curl iproute2 \
+  ca-certificates tar libssl3 zlib1g
+if [ "$PREBUILT_OK" != 1 ] && [ ! -x /usr/local/bin/telegram-bot-api ]; then
+  apt-get install -y git cmake g++ gperf libssl-dev zlib1g-dev
+fi
 ufw allow 80/tcp || true
 ufw allow "$PORT"/tcp || true
 ufw deny 8081/tcp || true   # local Bot API: loopback only, never public
-if [ ! -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]; then
+if [ ! -f "$CERT_FILE" ]; then
   # certbot standalone needs port 80 free; nginx default site may hold it.
   systemctl stop nginx 2>/dev/null || true
   certbot certonly --standalone -d "$DOMAIN" --non-interactive --agree-tos \
     --register-unsafely-without-email || \
     die "Certificate failed for $DOMAIN. Check: DNS-only A record points here, port 80 open in the provider panel firewall. Nothing heavy was built; fix and rerun."
 fi
-[ -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ] || \
+[ -f "$CERT_FILE" ] || \
   die "Certificate files missing for $DOMAIN after certbot; not continuing."
 echo "Certificate OK for $DOMAIN"
 
 # --- Secrets (only after every cheap check passed). ---
+echo "Note: api_hash, bot token and gateway secret are typed HIDDEN —"
+echo "nothing appears on screen while typing/pasting; press Enter after each."
 read -rp "api_id: " API_ID
 read -rsp "api_hash: " API_HASH; echo
 read -rsp "file bot token (BotFather): " BOT_TOKEN; echo
@@ -97,12 +116,32 @@ read -rp "owner chat id (numeric): " OWNER_CHAT_ID
   [ -n "$GATEWAY_SECRET" ] && [ -n "$OWNER_CHAT_ID" ] || \
   die "All five values are required; rerun."
 
-# --- Heavy part: build the local Bot API server. ---
+# --- Local Bot API server: prebuilt download, source-build fallback. ---
+PREBUILT_URL="https://github.com/abolfazlkakavand/muse-telegram-skill/releases/download/v3.9.2/telegram-bot-api-ubuntu24.04-x86_64.tar.gz"
+PREBUILT_SHA256="e60a9dfc4680ad6414cace52b12b56f51911db678b68f46d3d4bbe9da4d6764f"
 if [ ! -x /usr/local/bin/telegram-bot-api ]; then
-  git clone --recursive https://github.com/tdlib/telegram-bot-api.git /opt/telegram-bot-api
-  cmake -S /opt/telegram-bot-api -B /opt/telegram-bot-api/build \
-    -DCMAKE_BUILD_TYPE=Release
-  cmake --build /opt/telegram-bot-api/build --target install -j"$(nproc)"
+  if [ "$PREBUILT_OK" = 1 ]; then
+    echo "Downloading prebuilt telegram-bot-api (Ubuntu 24.04 x86_64)..."
+    TMP_TAR="$(mktemp /tmp/telegram-bot-api.XXXXXX.tar.gz)"
+    trap 'rm -f "$TMP_TAR"' EXIT
+    curl -fsSL --retry 3 -o "$TMP_TAR" "$PREBUILT_URL" || \
+      die "Prebuilt download failed from $PREBUILT_URL — check network and rerun."
+    echo "$PREBUILT_SHA256  $TMP_TAR" | sha256sum -c - >/dev/null || \
+      die "Prebuilt checksum mismatch; refusing to install. Rerun, or report this."
+    tar -xzf "$TMP_TAR" -C /usr/local/bin telegram-bot-api
+    chmod 755 /usr/local/bin/telegram-bot-api
+    rm -f "$TMP_TAR"; trap - EXIT
+    /usr/local/bin/telegram-bot-api --help >/dev/null 2>&1 || \
+      die "Prebuilt telegram-bot-api does not run on this server."
+    echo "Prebuilt telegram-bot-api installed and verified."
+  else
+    echo "No prebuilt for this OS/arch; building from source (slow)..."
+    [ -d /opt/telegram-bot-api/.git ] || \
+      git clone --recursive https://github.com/tdlib/telegram-bot-api.git /opt/telegram-bot-api
+    cmake -S /opt/telegram-bot-api -B /opt/telegram-bot-api/build \
+      -DCMAKE_BUILD_TYPE=Release
+    cmake --build /opt/telegram-bot-api/build --target install -j"$(nproc)"
+  fi
 fi
 id -u botapi >/dev/null 2>&1 || useradd --system --home /var/lib/telegram-bot-api botapi
 install -d -o botapi -g botapi -m 700 /var/lib/telegram-bot-api /etc/muse-file-bot

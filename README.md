@@ -51,6 +51,16 @@ Follow the skill's Auth section: open the secure credential form for my bot toke
 
 **Main chat or side chat?** If you want the main chat to stay clean, open a dedicated side chat and connect the bot there (step 5). If you want all your work — in the app and in Telegram — to reach each other and be one, connect the bot to the main chat instead.
 
+## Large files (second bot, optional)
+
+Files over 50 MB (up to 2 GB) can go through a second, full bot backed by a local Telegram Bot API server on your own server. Setup is one script on that server, from a repo checkout:
+
+```
+DOMAIN=file.example.com PORT=2096 sudo -E bash connectors/telegram/hooks/file-bot-setup.sh
+```
+
+Open the chosen port (default 2053) and port 80 (certificate) in the provider panel firewall, and point a DNS-only (grey cloud) A record at the server. If x-ui/xray holds port 80, stop it temporarily (`sudo systemctl stop x-ui`) and start it again after setup. On Ubuntu 24.04 x86_64 the script downloads the prebuilt local Bot API server from this repo's GitHub release and verifies its SHA256, so there is no hours-long compile; other OS/arch falls back to building from source. The script then asks for api_id, api_hash, the second bot's token, a gateway secret and your numeric chat id. **api_hash, the bot token and the gateway secret are typed hidden: nothing appears on screen while typing or pasting — press Enter after each.** Secrets stay on that server in a 0600 file, never in chat.
+
 ## Browsers
 
 Three browsers can sit side by side; `/browser` asks which one to open and only offers the ones you configured:

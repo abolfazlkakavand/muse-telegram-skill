@@ -96,9 +96,17 @@ class FileBot(unittest.TestCase):
         self.assertIn("listen $PORT ssl;", sh)
         self.assertIn('ufw allow "$PORT"/tcp', sh)
         self.assertIn("https://$DOMAIN:$PORT/health", sh)
-        # Certificate (hard fail) comes before the heavy source build.
+        # Certificate (hard fail) comes before installing the server.
         self.assertLess(sh.index("certbot certonly"),
-                        sh.index("cmake --build"))
+                        sh.index("Downloading prebuilt"))
+        # Prebuilt download is checksum-verified; source build is fallback.
+        self.assertIn("releases/download/v3.9.2/telegram-bot-api-ubuntu24.04-x86_64.tar.gz", sh)
+        self.assertIn("sha256sum -c", sh)
+        self.assertIn("No prebuilt for this OS/arch", sh)
+        # Hidden-input note for api_hash/token/gateway secret.
+        self.assertIn("typed HIDDEN", sh)
+        # Existing cert: port 80 (x-ui/xray) need not be freed.
+        self.assertIn('[ -f "$CERT_FILE" ] || PORTS_TO_CHECK="80', sh)
         self.assertNotIn("--register-unsafely-without-email || true", sh)
         # Prechecks run before secret prompts.
         self.assertLess(sh.index("Precheck:"), sh.index('read -rp "api_id'))
