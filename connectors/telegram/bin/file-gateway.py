@@ -37,11 +37,51 @@ MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
 CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
-GATEWAY_VERSION = "3.9.11"
+GATEWAY_VERSION = "3.9.12"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
 _PROGRESS_TTL = 3600
+# Queue/concurrency (v3.9.12): the file server is small, so only ONE
+# large transfer (fetch-send download+send, chunked-upload send, or a
+# >50MB multipart proxy) runs at a time; the rest wait in queue
+# (progress phase "queued") instead of crushing RAM/bandwidth.
+_LARGE_SEND_SEM = threading.BoundedSemaphore(1)
+LARGE_QUEUE_TIMEOUT = 3600
+UPLOAD_CHUNK_MAX = 16 * 1024 * 1024
+VIDEO_EXTS = (".mp4", ".mov", ".m4v")
+VIDEO_CTYPES = ("video/mp4", "video/quicktime", "video/x-m4v")
+
+
+def _is_video(filename, ctype):
+    name = (filename or "").lower()
+    return name.endswith(VIDEO_EXTS) or (ctype or "").lower() in VIDEO_CTYPES
+
+
+class _LargeSlot:
+    """One large transfer at a time; queued waiters report phase
+    "queued" and honour cancel while waiting."""
+    def __init__(self, op_id=None):
+        self.op_id = op_id
+        self.held = False
+    def __enter__(self):
+        deadline = time.time() + LARGE_QUEUE_TIMEOUT
+        while True:
+            if _LARGE_SEND_SEM.acquire(timeout=2.0):
+                self.held = True
+                return self
+            if self.op_id:
+                if (_progress_get(self.op_id) or {}).get("cancel_requested"):
+                    raise FetchError(499, "cancelled while queued")
+                _progress_set(self.op_id, phase="queued")
+            if time.time() > deadline:
+                raise FetchError(503, "large-send queue timeout; "
+                                      "try again later")
+    def __exit__(self, *exc):
+        if self.held:
+            _LARGE_SEND_SEM.release()
+            self.held = False
+        return False
 
 ALLOWED_METHODS = {
     "getMe", "getUpdates", "sendMessage", "editMessageText",
@@ -327,22 +367,30 @@ def _safe_filename(name, url, content_disposition=""):
 
 
 def _send_document_stream(chat_id, caption, filename, ctype, total,
-                          chunks, op_id, phase):
-    """Multipart sendDocument to the local Bot API, streaming chunks
-    straight through (1 MiB), counting bytes for progress and the
-    size cap. `total` is the exact file size (multipart needs it)."""
+                          chunks, op_id, phase, method="sendDocument",
+                          field="document", extra_fields=None):
+    """Multipart sendDocument/sendVideo to the local Bot API, streaming
+    chunks straight through (1 MiB), counting bytes for progress and
+    the size cap. `total` is the exact file size (multipart needs it).
+    A definite Telegram rejection of sendVideo raises FetchError with
+    code 422 so the caller can honestly fall back to sendDocument."""
     boundary = "----muse-" + uuid.uuid4().hex
     head = (f"--{boundary}\r\nContent-Disposition: form-data; "
             f'name="chat_id"\r\n\r\n{chat_id}\r\n').encode()
     if caption:
         head += (f"--{boundary}\r\nContent-Disposition: form-data; "
                  f'name="caption"\r\n\r\n{caption}\r\n').encode()
+    for k, v in (extra_fields or {}).items():
+        if v is None:
+            continue
+        head += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f'name="{k}"\r\n\r\n{v}\r\n').encode()
     head += (f"--{boundary}\r\nContent-Disposition: form-data; "
-             f'name="document"; filename="{filename}"\r\n'
+             f'name="{field}"; filename="{filename}"\r\n'
              f"Content-Type: {ctype}\r\n\r\n").encode()
     tail = f"\r\n--{boundary}--\r\n".encode()
     conn = _local_conn()
-    conn.putrequest("POST", f"/bot{TOKEN}/sendDocument")
+    conn.putrequest("POST", f"/bot{TOKEN}/{method}")
     conn.putheader("Content-Type",
                    f"multipart/form-data; boundary={boundary}")
     conn.putheader("Content-Length",
@@ -378,9 +426,45 @@ def _send_document_stream(chat_id, caption, filename, ctype, total,
     except ValueError:
         raise FetchError(502, "local Bot API returned non-JSON")
     if not result.get("ok"):
-        raise FetchError(502, "telegram error: " + str(
-            result.get("description") or "send failed")[:200])
+        desc = str(result.get("description") or "send failed")[:200]
+        # Definite rejection (we got a Telegram answer): video callers
+        # may fall back to document without risking a duplicate.
+        raise FetchError(422 if method == "sendVideo" else 502,
+                         "telegram error: " + desc)
     return result.get("result") or {}, sent
+
+
+def _send_media_stream(chat_id, caption, filename, ctype, total,
+                       chunk_factory, op_id, phase, want_video=None):
+    """Send as video when the file is a video (v3.9.12), else document.
+    `chunk_factory` is a callable returning a FRESH chunk iterator, so
+    a definite sendVideo rejection can honestly retry as sendDocument
+    from the same spool without re-downloading. Returns
+    (result, sent, sent_as, fallback_reason)."""
+    if want_video is None:
+        want_video = _is_video(filename, ctype)
+    if want_video:
+        try:
+            result, sent = _send_document_stream(
+                chat_id, caption, filename, ctype, total,
+                chunk_factory(), op_id, phase, method="sendVideo",
+                field="video",
+                extra_fields={"supports_streaming": "true"})
+            return result, sent, "video", None
+        except FetchError as exc:
+            if exc.code != 422:
+                raise
+            reason = exc.description
+            note = "⚠️ به‌صورت سند فرستاده شد (تلگرام ویدیو رو قبول نکرد)."
+            cap2 = ((caption + "\n" + note) if caption else note)[:1024]
+            result, sent = _send_document_stream(
+                chat_id, cap2, filename, ctype, total,
+                chunk_factory(), op_id, phase)
+            return result, sent, "document", reason
+    result, sent = _send_document_stream(
+        chat_id, caption, filename, ctype, total, chunk_factory(),
+        op_id, phase)
+    return result, sent, "document", None
 
 
 def _fetch_probe(body):
@@ -414,7 +498,7 @@ def _fetch_probe(body):
             "split_feasible": feasible, "limit_bytes": MAX_FETCH}
 
 
-def _fetch_send(body):
+def _fetch_send_inner(body):
     """Download an https file ON this server and send it to the
     owner's chat via the local Bot API — one transfer instead of
     download-to-Muse + upload-to-server. Owner chat only, SSRF-
@@ -452,6 +536,7 @@ def _fetch_send(body):
             "expires_at": None, "bytes": 0, "total": None,
             "filename": None, "ctype": "application/octet-stream"}
     spool_path, _ = _spool_paths(op_id)
+    sent_as, fallback_reason = "document", None
     os.makedirs(SPOOL_DIR, mode=0o700, exist_ok=True)
     reusable = None if body.get("force_refetch") else \
         _spool_find(url_sha, chat_id)
@@ -469,11 +554,14 @@ def _fetch_send(body):
             _spool_write_meta(op_id, meta)
             _progress_set(op_id, phase="sending", bytes=0, total=total,
                           cancel_requested=False)
-            with open(src_path, "rb") as fh:
-                result, sent = _send_document_stream(
-                    chat_id, caption, meta["filename"], meta["ctype"],
-                    total, iter(lambda: fh.read(CHUNK), b""), op_id,
-                    "sending")
+            def _spool_chunks(path=src_path):
+                with open(path, "rb") as fh:
+                    yield from iter(lambda: fh.read(CHUNK), b"")
+            result, sent, sent_as, fallback_reason = _send_media_stream(
+                chat_id, caption, meta["filename"], meta["ctype"],
+                total, _spool_chunks, op_id, "sending",
+                want_video=bool(body.get("as_video"))
+                or _is_video(meta["filename"], meta["ctype"]))
             if reusable["operation_id"] != op_id:
                 # Keep one retained copy (the original), extend it.
                 reusable["expires_at"] = time.time() \
@@ -564,10 +652,24 @@ def _fetch_send(body):
                                 yield chunk
                         finally:
                             spool_fh.close()
+                    tee_used = [False]
+                    def _tee_or_spool():
+                        if not tee_used[0]:
+                            tee_used[0] = True
+                            yield from tee()
+                        else:
+                            # Video rejected after tee: spool is
+                            # complete, resend as document from it.
+                            with open(spool_path, "rb") as fh:
+                                yield from iter(
+                                    lambda: fh.read(CHUNK), b"")
                     try:
-                        result, sent = _send_document_stream(
-                            chat_id, caption, filename, ctype, total,
-                            tee(), op_id, "fetching")
+                        result, sent, sent_as, fallback_reason = \
+                            _send_media_stream(
+                                chat_id, caption, filename, ctype,
+                                total, _tee_or_spool, op_id, "fetching",
+                                want_video=bool(body.get("as_video"))
+                                or _is_video(filename, ctype))
                     except BaseException:
                         meta["bytes"] = got[0]
                         raise
@@ -633,11 +735,16 @@ def _fetch_send(body):
                                   "message_ids": message_ids, "parts": nparts}
                         sent = got
                     else:
-                        with open(spool_path, "rb") as fh:
-                            result, sent = _send_document_stream(
+                        def _got_chunks():
+                            with open(spool_path, "rb") as fh:
+                                yield from iter(
+                                    lambda: fh.read(CHUNK), b"")
+                        result, sent, sent_as, fallback_reason = \
+                            _send_media_stream(
                                 chat_id, caption, filename, ctype, got,
-                                iter(lambda: fh.read(CHUNK), b""), op_id,
-                                "sending")
+                                _got_chunks, op_id, "sending",
+                                want_video=bool(body.get("as_video"))
+                                or _is_video(filename, ctype))
                     total = got
             finally:
                 conn.close()
@@ -693,11 +800,220 @@ def _fetch_send(body):
            "parts": result.get("parts"),
            "bytes": sent, "filename": filename, "via_bot": "file",
            "operation_id": op_id, "from_spool": from_spool,
+           "sent_as": sent_as, "video_fallback_reason": fallback_reason,
            "spool_retained_seconds": SPOOL_RETENTION_SECONDS}
     _progress_set(op_id, phase="done", bytes=sent, total=sent,
                   result=out)
     _spool_prune(protect_op=op_id)
     return out
+
+
+def _fetch_send(body):
+    """Queue wrapper: one large transfer at a time (v3.9.12)."""
+    op_id = str(body.get("operation_id") or "")
+    existing = _progress_get(op_id) if op_id else None
+    if existing and existing.get("phase") == "done" \
+            and not body.get("resend"):
+        return dict(existing["result"], duplicate=True,
+                    operation_id=op_id)
+    with _LargeSlot(op_id or None):
+        return _fetch_send_inner(body)
+
+
+# --- chunked/resumable upload (v3.9.12) ---------------------------------
+# Muse uploads a large local file to the gateway spool in chunks;
+# a dropped connection resumes from the server-side offset (status
+# query), never from zero and never re-downloading. The final
+# gateway->Telegram send is still ONE multipart request (the Bot API
+# has no resumable upload), but it retries from this spool without
+# re-uploading. Spool kept 10 minutes after send/failure, then pruned.
+def _upload_paths(upload_id):
+    safe = re.sub(r"[^A-Za-z0-9_.:-]+", "_", upload_id)[:128]
+    d = os.path.join(SPOOL_DIR, "uploads")
+    return (os.path.join(d, safe + ".bin"),
+            os.path.join(d, safe + ".json"))
+
+
+def _upload_meta(upload_id):
+    _, mp = _upload_paths(upload_id)
+    try:
+        with open(mp, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        return meta if isinstance(meta, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _upload_write_meta(meta):
+    dp, mp = _upload_paths(meta["upload_id"])
+    os.makedirs(os.path.dirname(dp), mode=0o700, exist_ok=True)
+    tmp = mp + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh)
+    os.replace(tmp, mp)
+
+
+def _upload_prune(now=None):
+    now = time.time() if now is None else now
+    d = os.path.join(SPOOL_DIR, "uploads")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        exp = meta.get("expires_at")
+        if meta.get("state") in ("sent", "failed", "complete") \
+                and isinstance(exp, (int, float)) and now >= exp:
+            for path in _upload_paths(meta["upload_id"]):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
+def _upload_init(body):
+    if not OWNER_CHAT_ID:
+        raise FetchError(403, "OWNER_CHAT_ID is not configured")
+    if str(body.get("chat_id") or "") != OWNER_CHAT_ID:
+        raise FetchError(403, "chat not allowed")
+    upload_id = str(body.get("upload_id") or "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", upload_id):
+        raise FetchError(400, "bad upload_id")
+    total = body.get("total")
+    if not isinstance(total, int) or not 0 < total <= MAX_FETCH:
+        raise FetchError(413, "file is over the 2000 MB cap")
+    method = body.get("method") or "sendDocument"
+    if method not in ("sendDocument", "sendVideo"):
+        raise FetchError(400, "method not allowed for upload")
+    _upload_prune()
+    _spool_prune()
+    existing = _upload_meta(upload_id)
+    if existing and existing.get("total") == total \
+            and str(existing.get("chat_id")) == OWNER_CHAT_ID:
+        dp, _ = _upload_paths(upload_id)
+        offset = os.path.getsize(dp) if os.path.isfile(dp) else 0
+        return {"ok": True, "upload_id": upload_id, "offset": offset,
+                "total": total, "state": existing.get("state"),
+                "message_id": existing.get("message_id"),
+                "sent_as": existing.get("sent_as"), "resumed": offset > 0}
+    filename = _safe_filename(str(body.get("filename") or ""), "")
+    meta = {"upload_id": upload_id, "chat_id": OWNER_CHAT_ID,
+            "total": total, "filename": filename,
+            "ctype": str(body.get("ctype")
+                         or "application/octet-stream")[:100],
+            "caption": str(body.get("caption") or "")[:1024],
+            "method": method, "state": "uploading",
+            "created_at": time.time(), "expires_at": None,
+            "message_id": None, "sent_as": None}
+    dp, _ = _upload_paths(upload_id)
+    os.makedirs(os.path.dirname(dp), mode=0o700, exist_ok=True)
+    with open(dp, "wb"):
+        pass
+    _upload_write_meta(meta)
+    return {"ok": True, "upload_id": upload_id, "offset": 0,
+            "total": total, "state": "uploading", "resumed": False}
+
+
+def _upload_status(upload_id):
+    meta = _upload_meta(upload_id)
+    if not meta:
+        raise FetchError(404, "unknown upload")
+    dp, _ = _upload_paths(upload_id)
+    offset = os.path.getsize(dp) if os.path.isfile(dp) else 0
+    return {"ok": True, "upload_id": upload_id, "offset": offset,
+            "total": meta.get("total"), "state": meta.get("state"),
+            "message_id": meta.get("message_id"),
+            "sent_as": meta.get("sent_as")}
+
+
+def _upload_chunk(upload_id, offset, data):
+    meta = _upload_meta(upload_id)
+    if not meta or meta.get("state") not in ("uploading", "complete",
+                                             "failed"):
+        raise FetchError(404, "unknown or finished upload")
+    if len(data) > UPLOAD_CHUNK_MAX:
+        raise FetchError(413, "chunk too large")
+    dp, _ = _upload_paths(upload_id)
+    current = os.path.getsize(dp) if os.path.isfile(dp) else 0
+    if offset < current:
+        # Retry of a chunk whose response was lost: already stored.
+        return {"ok": True, "upload_id": upload_id,
+                "offset": current, "duplicate_chunk": True}
+    if offset != current:
+        raise FetchError(409, f"offset mismatch: server has {current}")
+    if current + len(data) > meta["total"]:
+        raise FetchError(413, "chunk exceeds declared total")
+    with open(dp, "ab") as fh:
+        fh.write(data)
+    meta["state"] = "complete" if current + len(data) == meta["total"] \
+        else "uploading"
+    meta["expires_at"] = time.time() + SPOOL_RETENTION_SECONDS
+    _upload_write_meta(meta)
+    return {"ok": True, "upload_id": upload_id,
+            "offset": current + len(data), "total": meta["total"]}
+
+
+def _upload_send(body):
+    """Send a fully uploaded spool file to Telegram (queued, one at a
+    time). Retrying this after a failure resends from spool — no
+    re-upload, no re-download. Already-sent uploads return the same
+    message_id (no duplicate)."""
+    if not OWNER_CHAT_ID or str(body.get("chat_id") or "") \
+            != OWNER_CHAT_ID:
+        raise FetchError(403, "chat not allowed")
+    upload_id = str(body.get("upload_id") or "")
+    meta = _upload_meta(upload_id)
+    if not meta:
+        raise FetchError(404, "unknown upload")
+    if meta.get("state") == "sent" and meta.get("message_id"):
+        return {"ok": True, "upload_id": upload_id, "duplicate": True,
+                "message_id": meta["message_id"],
+                "sent_as": meta.get("sent_as"),
+                "bytes": meta["total"], "via_bot": "file"}
+    dp, _ = _upload_paths(upload_id)
+    size = os.path.getsize(dp) if os.path.isfile(dp) else 0
+    if size != meta["total"]:
+        raise FetchError(409, f"upload incomplete: {size} of "
+                              f"{meta['total']} bytes")
+    op_id = "upload:" + upload_id
+    with _LargeSlot(op_id):
+        _progress_set(op_id, phase="sending", bytes=0,
+                      total=meta["total"], cancel_requested=False)
+        def chunks():
+            with open(dp, "rb") as fh:
+                yield from iter(lambda: fh.read(CHUNK), b"")
+        try:
+            result, sent, sent_as, reason = _send_media_stream(
+                OWNER_CHAT_ID, meta.get("caption"), meta["filename"],
+                meta.get("ctype"), meta["total"], chunks, op_id,
+                "sending",
+                want_video=(meta.get("method") == "sendVideo"
+                            or _is_video(meta["filename"],
+                                         meta.get("ctype"))))
+        except FetchError:
+            meta.update(state="failed",
+                        expires_at=time.time()
+                        + SPOOL_RETENTION_SECONDS)
+            _upload_write_meta(meta)
+            raise
+    meta.update(state="sent", message_id=result.get("message_id"),
+                sent_as=sent_as,
+                expires_at=time.time() + SPOOL_RETENTION_SECONDS)
+    _upload_write_meta(meta)
+    _progress_set(op_id, phase="done", bytes=sent, total=sent)
+    _upload_prune()
+    return {"ok": True, "upload_id": upload_id,
+            "message_id": result.get("message_id"),
+            "sent_as": sent_as, "video_fallback_reason": reason,
+            "bytes": sent, "via_bot": "file",
+            "spool_retained_seconds": SPOOL_RETENTION_SECONDS}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -723,7 +1039,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self._json(200, {"ok": True, "service": "file-gateway",
                                     "version": GATEWAY_VERSION,
-                                    "fetch_send": True, "spool_retention_seconds": SPOOL_RETENTION_SECONDS,
+                                    "fetch_send": True, "chunked_upload": True,
+                                    "large_send_queue": 1, "video_send": True,
+                                    "spool_retention_seconds": SPOOL_RETENTION_SECONDS,
                                     "local_api": bool(TOKEN)})
         if not self._auth():
             return self._json(401, {"ok": False, "description": "unauthorized"})
@@ -736,6 +1054,14 @@ class Handler(BaseHTTPRequestHandler):
                                         "description": "unknown operation"})
             rec.pop("result", None)
             return self._json(200, dict(rec, ok=True))
+        um = re.fullmatch(r"/upload-status/([A-Za-z0-9_.:-]{1,128})",
+                          self.path)
+        if um:
+            try:
+                return self._json(200, _upload_status(um.group(1)))
+            except FetchError as exc:
+                return self._json(exc.code, {"ok": False,
+                                             "description": exc.description})
         m = re.fullmatch(r"/file/([A-Za-z0-9_-]{1,256})", self.path)
         if not m:
             return self._json(404, {"ok": False, "description": "not found"})
@@ -810,6 +1136,40 @@ class Handler(BaseHTTPRequestHandler):
             except FetchError as exc:
                 return self._json(exc.code, {"ok": False,
                                              "description": exc.description})
+        if self.path in ("/upload-init", "/upload-send"):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 65536:
+                return self._json(413, {"ok": False,
+                                        "description": "too large"})
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                return self._json(400, {"ok": False,
+                                        "description": "bad json"})
+            try:
+                fn = _upload_init if self.path == "/upload-init" \
+                    else _upload_send
+                return self._json(200, fn(body))
+            except FetchError as exc:
+                return self._json(exc.code, {"ok": False,
+                                             "description": exc.description})
+        if self.path == "/upload-chunk":
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > UPLOAD_CHUNK_MAX:
+                return self._json(413, {"ok": False,
+                                        "description": "chunk too large"})
+            upload_id = self.headers.get("X-Upload-Id", "")
+            try:
+                offset = int(self.headers.get("X-Offset", "-1"))
+            except ValueError:
+                offset = -1
+            data = self.rfile.read(length) if length else b""
+            try:
+                return self._json(200, _upload_chunk(
+                    upload_id, offset, data))
+            except FetchError as exc:
+                return self._json(exc.code, {"ok": False,
+                                             "description": exc.description})
         m = re.fullmatch(r"/api/([A-Za-z]+)", self.path)
         if not m or m.group(1) not in ALLOWED_METHODS:
             return self._json(403, {"ok": False,
@@ -833,30 +1193,42 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"ok": False,
                                         "description": "chat not allowed"})
             length = 0
-        conn = _local_conn()
-        conn.putrequest("POST", f"/bot{TOKEN}/{method}")
-        conn.putheader("Content-Type", ctype)
-        conn.putheader("Content-Length",
-                       str(len(head) + length))
-        conn.endheaders()
-        if head:
-            conn.send(head)
-        remaining = length
-        while remaining > 0:
-            chunk = self.rfile.read(min(CHUNK, remaining))
-            if not chunk:
-                break
-            conn.send(chunk)
-            remaining -= len(chunk)
-        resp = conn.getresponse()
-        data = resp.read()
-        conn.close()
-        self.send_response(resp.status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        # >50MB multipart sends join the one-at-a-time large queue.
+        slot = _LargeSlot() if length > 50 * 1024 * 1024 else None
+        if slot is not None:
+            try:
+                slot.__enter__()
+            except FetchError as exc:
+                return self._json(exc.code, {"ok": False,
+                                             "description": exc.description})
+        try:
+            conn = _local_conn()
+            conn.putrequest("POST", f"/bot{TOKEN}/{method}")
+            conn.putheader("Content-Type", ctype)
+            conn.putheader("Content-Length",
+                           str(len(head) + length))
+            conn.endheaders()
+            if head:
+                conn.send(head)
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(CHUNK, remaining))
+                if not chunk:
+                    break
+                conn.send(chunk)
+                remaining -= len(chunk)
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            self.send_response(resp.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
+        finally:
+            if slot is not None:
+                slot.__exit__()
 
 if __name__ == "__main__":
     if not TOKEN or not SECRET:
