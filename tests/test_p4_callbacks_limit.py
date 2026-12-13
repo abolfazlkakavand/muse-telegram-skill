@@ -86,7 +86,7 @@ class TestTaskAlarmsFlow(W):
         self.fake.updates.append(
             cb_update(10, 111, f"task:{LONG_UUID}", buttons=kb, cb_id="cq-task"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         self.assertEqual(res["messages"][0]["callback"]["data"],
                          f"task:{LONG_UUID}")
 
@@ -97,7 +97,7 @@ class TestTaskAlarmsFlow(W):
         self.fake.updates.append(
             cb_update(10, 111, f"log:{LONG_UUID}:2", buttons=kb, cb_id="cq-log"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         self.assertEqual(res["messages"][0]["callback"]["data"],
                          f"log:{LONG_UUID}:2")
 
@@ -109,7 +109,7 @@ class TestTaskAlarmsFlow(W):
         self.fake.updates.append(
             cb_update(10, 111, "alarm_edit:gemini", buttons=kb, cb_id="cq-edit"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         m = res["messages"][0]
         self.assertTrue(m["from_owner"])
         self.assertEqual(m["callback"]["data"], "alarm_edit:gemini")

@@ -5,8 +5,10 @@ import pathlib
 import re
 import unittest
 
+from test_telegram import skill_docs_text
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SKILL = (ROOT / "connectors/telegram/SKILL.md").read_text()
+SKILL = skill_docs_text()
 SERVER = (ROOT / "connectors/telegram/server-relay/server.js").read_text()
 TELEGRAM = (ROOT / "connectors/telegram/bin/telegram.py").read_text()
 

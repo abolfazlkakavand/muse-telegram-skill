@@ -6,7 +6,7 @@ import time
 import zipfile
 from unittest import mock
 
-from test_telegram import tg, msg, Base
+from test_telegram import tg, msg, Base, skill_docs_text
 from test_c1_callbacks_menu import cb_update
 
 OWNER = 111
@@ -791,6 +791,8 @@ class TestUpdateStateNormalization(Stage5):
 
 class TestStage5Docs(Stage5):
     def _read(self, *parts):
+        if parts[-1:] == ("SKILL.md",):
+            return skill_docs_text()
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
         with open(os.path.join(root, *parts), encoding="utf-8") as fh:
             return fh.read()

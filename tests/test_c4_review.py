@@ -5,10 +5,14 @@ import os
 import re
 import unittest
 
+from test_telegram import skill_docs_text
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
 
 def read(*parts):
+    if parts[-1:] == ("SKILL.md",):
+        return skill_docs_text()
     with open(os.path.join(ROOT, *parts), encoding="utf-8") as fh:
         return fh.read()
 

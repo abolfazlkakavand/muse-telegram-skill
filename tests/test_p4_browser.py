@@ -5,7 +5,7 @@ import os
 import time
 import unittest
 
-from test_telegram import tg, msg
+from test_telegram import tg, msg, skill_docs_text
 from test_watch import W
 from test_c1_callbacks_menu import cb_update
 
@@ -13,6 +13,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def read(*parts):
+    if parts[-1:] == ("SKILL.md",):
+        return skill_docs_text()
     with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
         return f.read()
 
@@ -60,7 +62,7 @@ class TestBrowserCommand(W):
         self.assertIsNone(st["browser"]["task_id"])
         self.fake.updates.append(msg(10, 111, "/browser"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         self.assertEqual(res["messages"][0]["owner_command"], "browser")
         self.assertTrue(res["messages"][0]["from_owner"])
 
@@ -143,7 +145,7 @@ class TestBrowserCallbacks(W):
         self.fake.updates.append(
             cb_update(10, 111, "brw:1", buttons=kb, cb_id="cq-brw"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         m = res["messages"][0]
         self.assertTrue(m["from_owner"])
         self.assertEqual(m["callback"]["data"], "brw:1")

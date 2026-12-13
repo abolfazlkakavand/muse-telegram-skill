@@ -36,7 +36,7 @@ class TestReplyForwardAlbum(W):                            # Feature 3
         )
         self.fake.updates += [u1, u2, u3]
         code, res, _ = self.watch()
-        self.assertEqual((code, res["count"]), (0, 3))
+        self.assertEqual((code, len(res["messages"])), (0, 3))
         m0, m1, m2 = res["messages"]
         self.assertEqual(m0["reply_to"]["message_id"], 5)
         self.assertEqual(m0["reply_to"]["from"]["name"], "Sara")

@@ -19,6 +19,22 @@ tg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tg)
 
 
+def skill_docs_text():
+    """The full agent-facing skill docs: core SKILL.md plus every
+    references/*.md concatenated (the skill was split; needle tests
+    must search the whole surface, not just the core)."""
+    skill_dir = os.path.join(HERE, "..", "connectors", "telegram")
+    parts = []
+    with open(os.path.join(skill_dir, "SKILL.md"), encoding="utf-8") as fh:
+        parts.append(fh.read())
+    refs = os.path.join(skill_dir, "references")
+    for name in sorted(os.listdir(refs)):
+        if name.endswith(".md"):
+            with open(os.path.join(refs, name), encoding="utf-8") as fh:
+                parts.append(fh.read())
+    return "\n".join(parts)
+
+
 class Resp(io.BytesIO):
     def __enter__(self):
         return self

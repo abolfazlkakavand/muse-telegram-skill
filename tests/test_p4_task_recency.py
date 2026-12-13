@@ -19,6 +19,8 @@ import sqlite3
 import unittest
 from datetime import datetime, timedelta, timezone
 
+from test_telegram import skill_docs_text
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Fixed "now" so the fixtures are deterministic, not time-of-run dependent.
@@ -149,9 +151,7 @@ class TestTaskRecencyFilter(unittest.TestCase):
 
 class TestTaskRecencyRuleDocumented(unittest.TestCase):
     def test_skill_documents_recency_rule(self):
-        with open(os.path.join(ROOT, "connectors", "telegram", "SKILL.md"),
-                  encoding="utf-8") as fh:
-            skill = fh.read()
+        skill = skill_docs_text()
         for needle in (
                 "Recency rule",
                 "within the last 8 hours (28800 seconds)",

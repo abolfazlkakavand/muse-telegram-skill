@@ -6,7 +6,7 @@ from datetime import datetime
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-from test_telegram import tg, msg
+from test_telegram import tg, msg, skill_docs_text
 from test_watch import W
 
 
@@ -15,10 +15,10 @@ class TestAlarmsCommand(W):
         self.pair()
         self.fake.updates.append(msg(10, 111, "/alarms"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         self.assertEqual(res["messages"][0]["owner_command"], "alarms")
         self.assertTrue(res["messages"][0]["from_owner"])
-        self.assertFalse(res["session"]["should_rotate"])
+        self.assertFalse(res["session"].get("should_rotate", False))
 
     def test_alarms_is_ignored_in_groups_and_for_non_owners(self):
         self.pair(chat=111, uid=1)
@@ -118,7 +118,7 @@ class TestAlarmsFlow(W):
         self.fake.updates.append(
             cb_update(10, 111, "alarm:gemini", buttons=kb, cb_id="cq-alarm"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         m = res["messages"][0]
         self.assertTrue(m["from_owner"])
         self.assertEqual(m["callback"]["data"], "alarm:gemini")
@@ -139,7 +139,7 @@ class TestAlarmsFlow(W):
         self.fake.updates.append(
             cb_update(11, 111, "alarm_del:gemini", buttons=kb2, cb_id="cq-del"))
         code2, res2, _ = self.watch()
-        self.assertEqual((code2, res2["event"], res2["count"]), (0, "messages", 1))
+        self.assertEqual((code2, res2["event"], len(res2["messages"])), (0, "messages", 1))
         self.assertEqual(res2["messages"][0]["callback"]["data"],
                          "alarm_del:gemini")
 
@@ -224,10 +224,7 @@ class TestWakeDeliversToTelegram(W):
 
 class TestWakeTelegramRuleDocs(unittest.TestCase):
     def test_skill_states_app_only_default_for_wake_reminders(self):
-        here = os.path.dirname(os.path.abspath(__file__))
-        path = os.path.join(here, "..", "connectors", "telegram", "SKILL.md")
-        with open(path, encoding="utf-8") as fh:
-            skill = fh.read()
+        skill = skill_docs_text()
         rule = re.search(r"(?m)^3\. Carry out the scheduled task.*$", skill).group(0)
         self.assertIn("send --chat-id", rule)
         self.assertIn("telegram_delivery", rule)
@@ -345,17 +342,22 @@ class TestSkillAlarmDetailToggle(W):
                 [{"text": "❌ حذف", "callback_data": f"sa_del:{sid}"}],
                 [{"text": "✏️ تغییر", "callback_data": f"sa_edit:{sid}"}]]
 
-    def test_skill_alarm_tap_is_delivered_with_the_schedule_id(self):
+    def test_skill_alarm_tap_is_native_detail_no_wake(self):
         from test_c1_callbacks_menu import cb_update
         sid = self._add_future_wake()
         kb = [[{"text": "🔔 یادآوری", "callback_data": f"sa:{sid}"}]]
         self.fake.updates.append(
             cb_update(10, 111, f"sa:{sid}", buttons=kb, cb_id="cq-sa"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
-        m = res["messages"][0]
-        self.assertTrue(m["from_owner"])
-        self.assertEqual(m["callback"]["data"], f"sa:{sid}")
+        self.assertEqual((code, res["event"]), (0, "idle"))
+        detail = [s for s in self.fake.sent
+                  if "آلارم اسکیل" in (s.get("text") or "")]
+        self.assertEqual(len(detail), 1)
+        datas = [b["callback_data"]
+                 for row in detail[0]["reply_markup"]["inline_keyboard"]
+                 for b in row]
+        self.assertEqual(datas, [f"tgf:{sid}", f"sa_del:{sid}",
+                                 f"sa_edit:{sid}"])
 
     def test_detail_view_send_has_toggle_delete_and_change_buttons(self):
         sid = self._add_future_wake()
@@ -440,21 +442,23 @@ class TestSkillAlarmDetailToggle(W):
         self.assertEqual(self.watch()[1]["event"], "idle")
         self.assertIsNone(self._flag(sid))
 
-    def test_delete_tap_is_delivered_with_the_schedule_id(self):
+    def test_delete_tap_is_native_delete_and_confirm_no_wake(self):
         from test_c1_callbacks_menu import cb_update
         sid = self._add_future_wake()
         kb = self._detail_keyboard(sid, False)
         self.fake.updates.append(
             cb_update(10, 111, f"sa_del:{sid}", buttons=kb, cb_id="cq-sa-del"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
-        self.assertEqual(res["messages"][0]["callback"]["data"], f"sa_del:{sid}")
+        self.assertEqual((code, res["event"]), (0, "idle"))
+        self.assertEqual(tg.load_state()["schedules"], [])
+        self.assertIn("آلارم حذف شد.",
+                      [s.get("text") for s in self.fake.sent])
 
 
 class TestSkillAlarmEdit(W):
     """The «تغییر» button on a skill alarm's detail view: the tap is
-    delivered to the agent (which asks «تغییراتت را بنویس»), the watchman
-    records the pending edit, and the owner's next message is tagged as
+    handled natively (watchman asks «تغییراتت را بنویس», no wake), the
+    watchman records the pending edit, and the owner's next message is tagged as
     the change. Applying the change removes the old alarm and adds a new
     one; the Telegram question is asked again for the new alarm (its flag
     starts unset, i.e. app-only)."""
@@ -499,13 +503,12 @@ class TestSkillAlarmEdit(W):
         self.assertEqual(kb[2][0]["callback_data"], f"sa_edit:{sid}")
         self.assertEqual(kb[2][0]["text"], "✏️ تغییر")
 
-    def test_change_tap_is_delivered_and_records_the_pending_edit(self):
+    def test_change_tap_is_native_ask_and_records_the_pending_edit(self):
         sid = self._add_future_wake()
         code, res, _ = self._tap_change(sid)
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
-        m = res["messages"][0]
-        self.assertTrue(m["from_owner"])
-        self.assertEqual(m["callback"]["data"], f"sa_edit:{sid}")
+        self.assertEqual((code, res["event"]), (0, "idle"))
+        self.assertIn("تغییراتت را بنویس",
+                      [s.get("text") for s in self.fake.sent])
         pending = self._pending()
         self.assertEqual(pending["schedule_id"], sid)
         self.assertEqual(pending["chat_id"], 111)
@@ -516,7 +519,7 @@ class TestSkillAlarmEdit(W):
         self._tap_change(sid)
         self.fake.updates.append(msg(11, 111, "ساعت ۹ صبح"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         m = res["messages"][0]
         self.assertEqual(m["text"], "ساعت ۹ صبح")
         self.assertEqual(m["owner_command"], "alarm_edit")
@@ -587,7 +590,7 @@ class TestSkillAlarmEdit(W):
             "since": tg.time.time() - 700})
         self.fake.updates.append(msg(11, 111, "ساعت ۹ صبح"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         m = res["messages"][0]
         self.assertNotIn("alarm_edit", m)
         self.assertNotEqual(m.get("owner_command"), "alarm_edit")
@@ -630,10 +633,7 @@ class TestSkillAlarmEdit(W):
 
 class TestSkillAlarmDetailDocs(unittest.TestCase):
     def test_skill_states_the_detail_toggle(self):
-        here = os.path.dirname(os.path.abspath(__file__))
-        path = os.path.join(here, "..", "connectors", "telegram", "SKILL.md")
-        with open(path, encoding="utf-8") as fh:
-            skill = fh.read()
+        skill = skill_docs_text()
         self.assertIn("Skill-alarm detail", skill)
         self.assertIn("sa:<schedule-id>", skill)
         self.assertIn("sa_del:<schedule-id>", skill)
@@ -642,10 +642,7 @@ class TestSkillAlarmDetailDocs(unittest.TestCase):
         self.assertIn("📵 فقط اپ", skill)
 
     def test_skill_states_the_detail_change_flow(self):
-        here = os.path.dirname(os.path.abspath(__file__))
-        path = os.path.join(here, "..", "connectors", "telegram", "SKILL.md")
-        with open(path, encoding="utf-8") as fh:
-            skill = fh.read()
+        skill = skill_docs_text()
         self.assertIn("Changing a skill alarm", skill)
         self.assertIn("sa_edit:<schedule-id>", skill)
         self.assertIn("تغییراتت را بنویس", skill)
@@ -658,10 +655,7 @@ class TestSkillAlarmDetailDocs(unittest.TestCase):
 
 class TestTelegramDeliveryDocs(unittest.TestCase):
     def test_skill_asks_the_telegram_question_after_creating_an_alarm(self):
-        here = os.path.dirname(os.path.abspath(__file__))
-        path = os.path.join(here, "..", "connectors", "telegram", "SKILL.md")
-        with open(path, encoding="utf-8") as fh:
-            skill = fh.read()
+        skill = skill_docs_text()
         self.assertIn("می‌خواهی این آلارم در تلگرام هم فرستاده شود؟", skill)
         self.assertIn("بله، در تلگرام هم فرستاده شود|cb:tg:<schedule-id>:yes", skill)
         self.assertIn("خیر، فقط در اپ فرستاده شود|cb:tg:<schedule-id>:no", skill)

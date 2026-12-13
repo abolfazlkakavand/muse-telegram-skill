@@ -11,13 +11,15 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from test_telegram import tg, msg
+from test_telegram import tg, msg, skill_docs_text
 from test_watch import W
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def read(*parts):
+    if parts[-1:] == ("SKILL.md",):
+        return skill_docs_text()
     with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
         return f.read()
 

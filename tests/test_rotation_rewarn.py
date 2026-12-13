@@ -36,7 +36,7 @@ class TestRotationRewarn(W):
     def _deliver(self, uid):
         self.fake.updates.append(msg(uid, 111, "hello"))
         _, res, _ = self.watch()
-        return res["session"]["should_warn"]
+        return res["session"].get("should_warn", False)
 
     def test_warned_rewarns_after_interval_not_before(self):
         self.pair()

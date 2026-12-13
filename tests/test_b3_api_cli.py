@@ -55,7 +55,7 @@ class TestNetworkAndBotAPI(W):                             # item 16
         with mock.patch.object(tg.time, "monotonic", side_effect=lambda: now[0]):
             _, res2, _ = self.watch()
         self.assertEqual(res2["event"], "messages")
-        self.assertLessEqual(res2["count"], 4)
+        self.assertLessEqual(len(res2["messages"]), 4)
 
     def test_no_typing_or_react_when_batch_contains_stop(self):
         self.pair()

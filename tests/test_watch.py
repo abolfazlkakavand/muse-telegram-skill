@@ -48,7 +48,7 @@ class TestWatch(W):
         self.fake.updates += [msg(10, 111, "hello"), msg(11, 222, "spam")]
         code, res, _ = self.watch(3)
         self.assertEqual(code, 0)
-        self.assertEqual((res["event"], res["count"], res["ack_upto"]), ("messages", 1, 10))
+        self.assertEqual((res["event"], len(res["messages"]), res["ack_ids"]), ("messages", 1, [10]))
         self.assertNotIn("spam", json.dumps(res))
         self.assertTrue(os.path.exists(tg.spath("watchman.heartbeat")))
         st = tg.load_state()
@@ -91,7 +91,7 @@ class TestWatch(W):
         self.fake.updates.append(msg(10, 111, "q"))
         _, res, _ = self.watch()
         code, out, _ = self.run_cli("send", "--chat-id", "111", "--text", "a",
-                                    "--ack-upto", str(res["ack_upto"]), "--confirm")
+                                    "--ack-upto", str(res["ack_ids"][-1]), "--confirm")
         self.assertEqual((code, out["ack"]["acked"]), (0, 1))
         self.assertEqual(tg.load_state()["offset"], 11)
         self.fake.updates.append(msg(12, 111, "q2"))
@@ -108,7 +108,7 @@ class TestWatch(W):
         self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [[msg(10, 111, "one")], [msg(11, 111, "two")]]
         _, res, _ = self.watch()
-        self.assertEqual((res["count"], res["ack_upto"]), (2, 11))
+        self.assertEqual(len(res["messages"]), 2)
         self.assertEqual(res["ack_ids"], [10, 11])
         self.assertEqual(tg.load_state()["offset"], 12)
 
@@ -144,7 +144,7 @@ class TestWatch(W):
         self.assertEqual(tg.load_state()["offset"], 12)
         self.fake.updates.append(msg(12, -100, "/muse hello from the owner", sender=42))
         _, res, _ = self.watch()
-        self.assertEqual((res["event"], res["count"]), ("messages", 1))
+        self.assertEqual((res["event"], len(res["messages"])), ("messages", 1))
         self.assertTrue(res["messages"][0]["from_owner"])
         self.fake.updates.append(msg(13, -100, "/stop", sender=42))
         self.assertEqual(self.watch(3)[1]["event"], "stopped")
