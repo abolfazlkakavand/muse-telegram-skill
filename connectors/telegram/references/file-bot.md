@@ -13,8 +13,9 @@ via the main bot (same numeric chat id, different conversation).
   never world-open. A secret gateway (`bin/file-gateway.py`) holds the
   bot token server-side (0600 env) and exposes HTTPS on `$PORT` (default 2053, nginx TLS,
   domain DNS-only, never proxied — proxy upload caps break big files).
-  Muse authenticates with a Bearer secret; the token never reaches
-  Muse, chat, or logs. State: `telegram-state/bots/file/` (own pairing,
+  Muse authenticates with a Bearer secret held in the vault
+  (surrogate swapped on egress); neither secret nor token reaches
+  Muse, chat, state files, or logs. State: `telegram-state/bots/file/` (own pairing,
   inbox, menus, ledger). Memory is shared with the main bot.
 - Role gates: schedules/alarms, update check/notify, panel tick and
   usage alerts run on the MAIN bot only, so nothing double-fires.
@@ -62,8 +63,13 @@ via the main bot (same numeric chat id, different conversation).
    gateway allowlists it once running; a fresh bot that never polled
    cloud still needs logOut before local use). After logOut it cannot
    return to cloud for 10 minutes. Never poll cloud + local together.
-5. In Muse: `telegram.py --bot file file-bot setup --endpoint
-   https://file.example.com:2096` (your domain and `$PORT`) with the gateway secret on stdin, then
+5. In Muse, connect the gateway secret through the secure credential
+   form (Bearer header, host = your gateway domain; never in chat), then
+   `telegram.py --bot file file-bot setup --endpoint
+   https://file.example.com:2096 --credential custom.file-gateway`
+   (your domain and `$PORT`). Only the credential name is stored; the
+   raw secret stays in the vault and is swapped in on egress. (Legacy:
+   omit `--credential` and pass the secret on stdin instead.) Then
    `--bot file doctor`, `--bot file pair`, pair the owner chat, then
    start the second watchman: `--bot file watch` (background). Both
    watchmen run at once; the watchdog hook must check both state dirs.

@@ -75,11 +75,51 @@ class FileBot(unittest.TestCase):
 
     def test_gateway_config_secret_not_in_public(self):
         self._file_state()
-        url, secret = tg._file_gateway_config()
+        url, secret, credential = tg._file_gateway_config()
         self.assertEqual(url, "https://abolmsrp.cv:2053")
+        self.assertIsNone(credential)
         pub = tg._public_config({"config": {
             "file_gateway_url": url, "file_gateway_secret": secret}})
         self.assertIs(pub["file_gateway_secret"], True)
+
+    def test_gateway_credential_config_and_surrogate_auth(self):
+        # Vault credential mode: only the name is stored, no raw secret,
+        # and requests carry a surrogate via the credential helper.
+        d = os.path.join(self.tmp, "state", "bots", "file")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "state.json"), "w") as fh:
+            json.dump({"allowed_chats": [42], "config": {
+                "file_gateway_url": "https://file.example.com:2096",
+                "file_gateway_secret": None,
+                "file_gateway_credential": "custom.file-gateway"}}, fh)
+        url, secret, credential = tg._file_gateway_config()
+        self.assertEqual(url, "https://file.example.com:2096")
+        self.assertIsNone(secret)
+        self.assertEqual(credential, "custom.file-gateway")
+        req = tg.urllib.request.Request(url + "/api/getMe", method="POST")
+        fake = mock.Mock()
+        def add_surrogate(r, name, allowed_hosts):
+            r.add_header("Authorization", "Bearer hsurr:test")
+        fake.add_surrogate_to_request.side_effect = add_surrogate
+        with mock.patch.object(tg, "helper", return_value=fake):
+            tg._gateway_auth(req, url, secret, credential)
+        fake.add_surrogate_to_request.assert_called_once_with(
+            req, "custom.file-gateway", allowed_hosts=["file.example.com"])
+        self.assertEqual(req.get_header("Authorization"), "Bearer hsurr:test")
+
+    def test_file_bot_setup_credential_stores_no_secret(self):
+        tg.BOT_NAME = "file"
+        a = mock.Mock(action="setup",
+                      endpoint="https://file.example.com:2096",
+                      credential="custom.file-gateway")
+        with mock.patch.object(tg, "out") as out:
+            tg.cmd_file_bot(a)
+        self.assertEqual(out.call_args[0][0]["credential"],
+                         "custom.file-gateway")
+        self.assertFalse(out.call_args[0][0]["secret_stored"])
+        url, secret, credential = tg._file_gateway_config()
+        self.assertIsNone(secret)
+        self.assertEqual(credential, "custom.file-gateway")
 
     def test_manifest_includes_file_bot(self):
         with open(os.path.join(ROOT, "SKILL.md")) as fh:
