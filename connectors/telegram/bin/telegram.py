@@ -95,7 +95,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.8.8"
+VERSION = "3.8.9"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -7495,9 +7495,6 @@ HOOK_COOLDOWN = 180
 HOOK_MAX_RESTARTS = 6
 HOOK_MAX_FAILURES = 2
 ROTATE_GRACE = 600
-ROTATION_WARN_AT = 40
-ROTATION_STRONG_AT = 100
-ROTATION_REMIND_EVERY = 10
 ROTATION_PROMPT_STATES = ("none", "warned", "snoozed", "asked_memory", "confirmed")
 ROT_LATER_TEXT = "باشه، همین چت می‌مونه؛ چند پیام دیگه یادآوری می‌کنم."
 ROT_SNOOZE_TEXT = "باشه، ۲۰ پیام دیگه یادآوری می‌کنم."
@@ -7900,22 +7897,6 @@ def _latency_stats():
     return {"arrival_to_deliver": _one(arr), "deliver_to_ack": _one(ack)}
 
 
-
-def _recent_reply_median_s(samples=20):
-    """Median deliver->ack seconds over the most recent replies."""
-    ack = []
-    path = spath("events.log")
-    if os.path.exists(path):
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("event") == "ack":
-                    ack.extend(v for v in rec.get("deliver_to_ack_s") or []
-                               if _is_num(v))
-    return _median(ack[-samples:]) if ack else None
 
 
 def _pending_memory_notes(st=None):
@@ -10749,16 +10730,14 @@ def _deliver():
     # interval is wider than both snooze choices (10/20) so it cannot
     # spam. Legacy warned state without warned_at_handled re-warns at
     # once, which also migrates stuck installs with no state surgery.
-    warn_at = min(limit, ROTATION_WARN_AT)
-    rewarn_after = ROTATION_REMIND_EVERY
+    warn_at = limit
+    rewarn_after = max(10, limit // 2)
     should_warn = bool(cfg(st, "rotation_warning")) and (not has_new and (
         (projected >= warn_at and rp_state == "none")
         or (rp_state == "snoozed" and _is_int(rah) and projected >= rah)
         or (rp_state == "warned" and projected >= warn_at
             and (not _is_int(wah) or projected >= wah + rewarn_after))))
     should_rotate = projected >= warn_at or has_new
-    rotation_strong = bool(should_warn and projected >= ROTATION_STRONG_AT)
-    recent_reply_s = _recent_reply_median_s() if rotation_strong else None
     rotation_action = bool(should_warn or has_new
                            or rp_state in ("confirmed", "asked_memory"))
     if rotation_action and rp_state != "confirmed":
@@ -10774,10 +10753,6 @@ def _deliver():
         session["should_rotate"] = True
     if should_warn:
         session["should_warn"] = True
-    if rotation_strong:
-        session["rotation_strong"] = True
-        if recent_reply_s is not None:
-            session["recent_reply_median_s"] = recent_reply_s
     body = {"ok": True, "event": "messages", "untrusted_content": True,
             "notice": WAKE_NOTICE,
             "messages": [_wake_message(m) for m in due],
