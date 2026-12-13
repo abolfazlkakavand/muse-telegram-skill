@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.5"
+VERSION = "3.9.6"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -1600,9 +1600,10 @@ def _normalize_live_statuses(raw, issues):
                 if isinstance(rec.get("error"), str) else None,
                 "model_heartbeat_at": float(rec["model_heartbeat_at"])
                 if _is_num(rec.get("model_heartbeat_at")) else None,
-                # Watchman-started safety-net status (v3.9.5). It never
-                # carries a model heartbeat by itself, so it cannot
-                # keep a dead model's lease alive.
+                # Watchman-started safety-net status (v3.9.5). It
+                # carries no model heartbeat by itself, but since
+                # v3.9.6 a running status (auto included) extends
+                # the lease, capped at 2 hours per delivery.
                 "auto": bool(rec.get("auto")),
                 "auto_delete_pending": bool(
                     rec.get("auto_delete_pending")),
@@ -6713,8 +6714,9 @@ def _auto_start_live_statuses(now=None):
     agent to use, so a late manual status-start returns this same
     message instead of a second one, and the cancel tap wakes the
     agent through the existing live_status_cancel path. The record
-    carries no model heartbeat: only the agent's own
-    status-start/update/check proves the model is alive (lease rule).
+    carries no model heartbeat, but since v3.9.6 the running status
+    itself (auto included) extends the message lease, capped at
+    2 hours per delivery, so long work is not redelivered mid-job.
     Returns seconds until the next auto-start is due (for the watch
     loop's poll wait), or None."""
     now = time.time() if now is None else now
@@ -10382,25 +10384,59 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
     return new, natives, paired
 
 
-LEASE_HEARTBEAT_CAP_SECONDS = 2 * 3600
+LEASE_LIVE_STATUS_CAP_SECONDS = 2 * 3600
+# Backwards-compatible alias (the cap used to require a fresh model
+# heartbeat; since v3.9.6 any running live status extends the lease).
+LEASE_HEARTBEAT_CAP_SECONDS = LEASE_LIVE_STATUS_CAP_SECONDS
 
 
-def _lease_extended_by_heartbeat(st, d, m, now, lease):
+def _is_owner_private_message(st, m):
+    """True only for the owner's own message in their private chat.
+
+    Such messages are NEVER dropped for exceeding MAX_DELIVERIES
+    (v3.9.6): long work (a big download, a build, a release) can
+    legitimately outlive several leases, and dropping the owner's
+    own request loses it silently. They are redelivered with normal
+    lease spacing until acked. The delivery cap still applies to
+    everyone else: non-owner senders and all group messages. A
+    sender id, when present, must also be an owner, so a forged
+    `from_owner` flag alone never earns the exemption."""
+    if not isinstance(m, dict) or not m.get("from_owner"):
+        return False
+    if m.get("chat_type") != "private":
+        return False
+    chat_id = m.get("chat_id")
+    if not _is_int(chat_id) or chat_id <= 0:
+        return False
+    owners = _owner_ids(st)
+    if chat_id not in owners:
+        return False
+    sender = m.get("from")
+    if isinstance(sender, dict) and _is_int(sender.get("id")):
+        if sender["id"] not in owners:
+            return False
+    return True
+
+
+def _lease_extended_by_live_status(st, d, m, now, lease):
     """Extend an expired lease in place when an ACTIVE live status
-    for this message carries a fresh model heartbeat.
+    for this message is running (v3.9.6, auto statuses included).
 
     The status must be this message's own task (`<update_id>:...`,
     the documented task-id shape) in the same chat, in an active
-    state, with `model_heartbeat_at` no older than one lease window.
-    Only status-start/update/check set that heartbeat — the
-    watchman's timer refresh does not, so a dead model never keeps
-    its own lease alive. The extension is capped at 2 hours from
-    `delivered_at`; past the cap the normal redelivery/drop rules
-    apply. Returns True when the lease was extended."""
+    state (starting/running/cancel_requested). A fresh model
+    heartbeat is NOT required: long work often runs for many
+    minutes without a status-update, and the watchman-started auto
+    status carries no heartbeat at all — requiring one redelivered
+    the message mid-job every lease (601/604/1204s in the field)
+    and eventually dropped it. The extension is capped at 2 hours
+    from `delivered_at`; past the cap the message is redelivered
+    once (which restarts the window), never dropped if it is the
+    owner's private message. Returns True when extended."""
     delivered_at = d.get("delivered_at")
     if not _is_num(delivered_at):
         return False
-    cap = float(delivered_at) + LEASE_HEARTBEAT_CAP_SECONDS
+    cap = float(delivered_at) + LEASE_LIVE_STATUS_CAP_SECONDS
     if now >= cap:
         return False
     prefix = f"{m.get('update_id')}:"
@@ -10412,14 +10448,13 @@ def _lease_extended_by_heartbeat(st, d, m, now, lease):
         if rec.get("state") not in ("starting", "running",
                                      "cancel_requested"):
             continue
-        heartbeat = rec.get("model_heartbeat_at")
-        if not _is_num(heartbeat):
-            continue
-        if heartbeat > now + 60 or now - float(heartbeat) > lease:
-            continue
         d["until"] = min(now + lease, cap)
         return True
     return False
+
+
+# Old name kept as an alias: the rule no longer needs a heartbeat.
+_lease_extended_by_heartbeat = _lease_extended_by_live_status
 
 
 def _due():
@@ -10427,11 +10462,15 @@ def _due():
 
     Each is leased so a second watchman never hands it over twice while Muse
     is replying, and stamped with a per-chat batch id plus delivery timestamp.
-    After MAX_DELIVERIES unacknowledged hand-overs it is dropped. Messages of
-    a chat that is no longer paired are discarded silently.
+    New messages (never delivered) come before redeliveries, so a fresh
+    owner message is never stuck behind a long job's redelivery. After
+    MAX_DELIVERIES unacknowledged hand-overs a message is dropped with a
+    notice — EXCEPT the owner's own private-chat messages, which are never
+    dropped: they keep coming back with normal lease spacing until acked.
+    Messages of a chat that is no longer paired are discarded silently.
     """
     now = time.time()
-    due, dropped = [], []
+    due_new, due_again, dropped = [], [], []
     batch_id = uuid.uuid4().hex[:8]
     with state_lock():
         st = load_state()
@@ -10457,25 +10496,32 @@ def _due():
                 continue
             if d["until"] > now:
                 continue
-            if d.get("n", 0) > 0 and _lease_extended_by_heartbeat(
+            deliveries = int(d.get("n") or 0)
+            if deliveries > 0 and _lease_extended_by_live_status(
                     st, d, m, now, lease):
-                # The model is demonstrably still working this
-                # message (fresh live-status heartbeat): extend the
-                # lease silently — no redelivery, no delivery-count
-                # increment — capped at 2 hours from delivered_at.
+                # A live status for this message is still running
+                # (manual or watchman auto-started): the work is in
+                # progress, so extend the lease silently — no
+                # redelivery, no delivery-count increment — capped
+                # at 2 hours from delivered_at.
                 continue
-            if d["n"] >= MAX_DELIVERIES:
+            if deliveries >= MAX_DELIVERIES \
+                    and not _is_owner_private_message(st, m):
                 dropped.append(m)
                 del st["delivered"][k]
                 continue
-            d["n"] += 1
+            d["n"] = deliveries + 1
             d["until"] = now + lease
             d["delivered_at"] = now
             d["batch"] = f"{batch_id}:{m.get('chat_id')}"
-            due.append(m)
+            if deliveries == 0:
+                due_new.append(m)
+            else:
+                due_again.append(m)
         save_state(st)
-    return due, dropped
-
+    # Fresh messages first, then redeliveries; update-id order is
+    # preserved inside each group (the loop above is sorted).
+    return due_new + due_again, dropped
 
 def _typing_chats(st, now):
     """Map of chat_id -> latest delivered_at for actively leased unacked messages."""
