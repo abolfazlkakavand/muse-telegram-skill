@@ -28,7 +28,7 @@ class TestNotNow(W):
         self._set_handled(58)
         self.fake.updates.append(msg(11, 111, "hi"))
         _, res, _ = self.watch()
-        self.assertFalse(res["session"]["should_warn"])
+        self.assertFalse(res["session"].get("should_warn", False))
         # 60 messages: the warning comes again, exactly here
         self._set_handled(59)
         self.fake.updates.append(msg(12, 111, "hi"))

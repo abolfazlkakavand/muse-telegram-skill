@@ -6,7 +6,7 @@ import os
 import time
 import unittest
 
-from test_telegram import tg, msg
+from test_telegram import tg, msg, skill_docs_text
 from test_watch import W
 from test_c3_groups_followups import member_update
 
@@ -226,9 +226,7 @@ class TestGroupRole(W):
         self.assertEqual(tg._blank_state()["group_role"], {})
 
     def test_docs_describe_group_role_and_reserved_gr_prefix(self):
-        skill = open(os.path.join(os.path.dirname(__file__), "..",
-                                  "connectors", "telegram", "SKILL.md"),
-                     encoding="utf-8").read()
+        skill = skill_docs_text()
         self.assertIn("`gr:qa`", skill)
         self.assertIn("`gr:control`", skill)
         self.assertIn("`gr:`", skill)

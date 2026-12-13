@@ -30,7 +30,7 @@ class TestSnooze(W):
         self._set_handled(68)
         self.fake.updates.append(msg(11, 111, "hi"))
         _, res, _ = self.watch()
-        self.assertFalse(res["session"]["should_warn"])
+        self.assertFalse(res["session"].get("should_warn", False))
         # 70 messages: the warning comes again, exactly here
         self._set_handled(69)
         self.fake.updates.append(msg(12, 111, "hi"))
@@ -46,7 +46,7 @@ class TestSnooze(W):
         self._set_handled(88)
         self.fake.updates.append(msg(12, 111, "hi"))
         _, res, _ = self.watch()
-        self.assertFalse(res["session"]["should_warn"])
+        self.assertFalse(res["session"].get("should_warn", False))
         # 90 messages: the warning comes again
         self._set_handled(89)
         self.fake.updates.append(msg(13, 111, "hi"))

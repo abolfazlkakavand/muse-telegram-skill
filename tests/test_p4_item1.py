@@ -69,8 +69,8 @@ class TestRotationWarning(W):
         self._set_handled(48)
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
-        self.assertFalse(res["session"]["should_rotate"])
-        self.assertFalse(res["session"]["should_warn"])
+        self.assertFalse(res["session"].get("should_rotate", False))
+        self.assertFalse(res["session"].get("should_warn", False))
 
     def test_should_warn_false_while_warned(self):
         self.pair()
@@ -78,7 +78,7 @@ class TestRotationWarning(W):
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
         self.assertTrue(res["session"]["should_rotate"])
-        self.assertFalse(res["session"]["should_warn"])
+        self.assertFalse(res["session"].get("should_warn", False))
 
     def test_should_warn_false_for_new_command(self):
         self.pair()
@@ -86,7 +86,7 @@ class TestRotationWarning(W):
         self.fake.updates.append(msg(10, 111, "/new"))
         _, res, _ = self.watch()
         self.assertTrue(res["session"]["should_rotate"])
-        self.assertFalse(res["session"]["should_warn"])
+        self.assertFalse(res["session"].get("should_warn", False))
 
     def test_should_warn_true_again_after_snooze_threshold(self):
         self.pair()
@@ -106,7 +106,7 @@ class TestRotationWarning(W):
         self.assertEqual(code, 0)
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
-        self.assertFalse(res["session"]["should_warn"])
+        self.assertFalse(res["session"].get("should_warn", False))
 
     def test_set_rotation_prompt_warned_returns_unique_prompt_id(self):
         self.pair()
@@ -198,7 +198,7 @@ class TestRotationWarning(W):
         self.fake.updates.append(cb_update(
             10, 111, f"rot:change:{pid}", buttons=_rot_buttons(pid)))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         self.assertEqual(res["messages"][0]["callback"]["data"],
                          f"rot:change:{pid}")
         st = tg.load_state()

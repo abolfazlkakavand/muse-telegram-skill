@@ -248,7 +248,7 @@ class TestDataCommand(Stage4):
         m = res["messages"][0]
         self.assertEqual(m["owner_command"], "data")
         self.assertEqual(m["data_request"]["id"], rid)
-        self.assertIn("data-bundle", m["text"])
+        self.assertEqual(m["callback"]["data"], f"datareq:yes:{rid}")
         self.assertEqual(
             tg.load_state()["data_requests"][rid]["status"], "approved")
 

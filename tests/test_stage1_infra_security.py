@@ -22,7 +22,7 @@ class TestVersion(W):
         m = re.search(r'RELAY_VERSION = "([^"]+)"', relay)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), tg.VERSION)
-        self.assertEqual(tg.VERSION, "3.8.4")
+        self.assertEqual(tg.VERSION, "3.8.5")
 
     def test_doctor_shows_skill_and_relay_version(self):
         self.pair()
@@ -340,7 +340,10 @@ class TestIdempotency(W):
         self.assertLessEqual(len(st["operation_ledger"]), tg.LEDGER_MAX + 1)
         self.assertIn("started-old", st["operation_ledger"])
 
-    def test_schedule_remove_with_owner_delete_tap_proof(self):
+    def test_skill_alarm_delete_tap_is_native_no_agent_remove(self):
+        # v3.8.5: sa_del: deletes in the watchman handler itself
+        # (ledger-keyed by update id) and confirms natively; the
+        # agent never wakes and never runs schedule remove for it.
         self.pair()
         self.run_cli("config", "set", "timezone", "Asia/Tehran")
         _, res, _ = self.run_cli("schedule", "add", "--daily", "08:00",
@@ -348,19 +351,13 @@ class TestIdempotency(W):
         sid = res["schedule"]["id"]
         self.fake.updates.append(cb_update(10, 111, f"sa_del:{sid}"))
         code, watch_res, _ = self.watch()
-        self.assertEqual(watch_res["messages"][0]["callback"]["data"],
-                         f"sa_del:{sid}")
-        sent = len(self.fake.sent)
-        code, res2, _ = self.run_cli(
-            "schedule", "remove", "--id", sid,
-            "--owner-tap-update-id", "10",
-            "--operation-id", "10:schedule-remove",
-            auto_owner_approve=False)
-        self.assertEqual(code, 0, res2)
-        self.assertEqual(len(self.fake.sent), sent)
-        code, res3, _ = self.run_cli(
-            "schedule", "remove", "--id", sid,
-            "--owner-tap-update-id", "10",
-            "--operation-id", "10:schedule-remove",
-            auto_owner_approve=False)
-        self.assertTrue(res3["duplicate"])
+        self.assertEqual((code, watch_res["event"]), (0, "idle"))
+        self.assertEqual(tg.load_state()["schedules"], [])
+        self.assertIn("آلارم حذف شد.",
+                      [s.get("text") for s in self.fake.sent])
+        # A redelivered same tap neither deletes nor confirms again.
+        self.fake.updates.append(cb_update(10, 111, f"sa_del:{sid}"))
+        self.watch()
+        self.assertEqual(
+            [s.get("text") for s in self.fake.sent].count(
+                "آلارم حذف شد."), 1)

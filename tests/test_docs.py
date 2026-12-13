@@ -20,7 +20,7 @@ import os
 import re
 import unittest
 
-from test_telegram import tg
+from test_telegram import tg, skill_docs_text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
@@ -35,20 +35,47 @@ FILE_POLICY_RULE = (
 
 
 def read(*parts):
+    if parts[-1:] == ("SKILL.md",):
+        return skill_docs_text()
     with open(os.path.join(ROOT, *parts), encoding="utf-8") as fh:
         return fh.read()
 
 
 class TestDocs(unittest.TestCase):
     def test_skill_manifest_lists_exactly_the_skill_files(self):
-        text = read("connectors", "telegram", "SKILL.md")
+        # The manifest lives in the CORE file only (read() returns
+        # core+references for needle tests).
+        with open(os.path.join(SKILL_DIR, "SKILL.md"),
+                  encoding="utf-8") as fh:
+            text = fh.read()
         block = text.split("## Files", 1)[1].split("\n## ", 1)[0]
         files = re.findall(r"^- (\S+)$", block, re.M)
         self.assertEqual(sorted(files),
-                         ["SKILL.md", "bin/telegram.py", "data/countries.json",
-                          "hooks/watchman-watchdog.sh"])
+                         ["SKILL.md", "bin/telegram.py",
+                          "data/countries.json",
+                          "hooks/watchman-watchdog.sh",
+                          "references/alarms.md",
+                          "references/browser.md",
+                          "references/commands.md",
+                          "references/groups.md",
+                          "references/rotation-memory-usage.md",
+                          "references/setup.md",
+                          "references/tasks.md",
+                          "references/update-data.md"])
         for name in files:
             self.assertTrue(os.path.isfile(os.path.join(SKILL_DIR, name)), name)
+
+    def test_core_skill_size_budget_and_references_exist(self):
+        with open(os.path.join(SKILL_DIR, "SKILL.md"),
+                  encoding="utf-8") as fh:
+            core = fh.read()
+        self.assertLess(len(core), 45000)
+        refs = sorted(os.listdir(os.path.join(SKILL_DIR, "references")))
+        self.assertEqual(refs, ["alarms.md", "browser.md", "commands.md",
+                                "groups.md", "rotation-memory-usage.md",
+                                "setup.md", "tasks.md", "update-data.md"])
+        for name in refs:
+            self.assertIn(f"references/{name}", core, name)
 
     def test_every_cli_command_is_documented_in_the_skill(self):
         text = read("connectors", "telegram", "SKILL.md")
@@ -130,12 +157,12 @@ class TestDocs(unittest.TestCase):
         cmd_block = skill.split("## Commands", 1)[1].split("\n## ", 1)[0]
         for flag in ("--reply-to", "--thread-id", "--silent", "--ack-ids", "--ack-upto"):
             self.assertIn(flag, cmd_block, flag)
-        self.assertIn("--text -", cmd_block)
-        self.assertIn("--text=...", cmd_block)
-        self.assertIn("--text-file", cmd_block)
+        self.assertIn("--text -", skill)
+        self.assertIn("--text=...", skill)
+        self.assertIn("--text-file", skill)
         self.assertIn("~/workspace/...", cmd_block)
         self.assertIn("re-enable it", skill)
-        self.assertIn("refresh the memory right now", skill)
+        self.assertIn("conditional single memory note", skill)
 
     def test_bot_menu_commands_match_code_and_docs(self):
         cmds = [c["command"] for c in tg.BOT_COMMANDS]
@@ -388,7 +415,7 @@ class TestDocs(unittest.TestCase):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("**Check `session.should_warn` first:**",
                        "before treating any message as an answer to the rotation warning",
-                       "if it is false, the warning was already answered",
+                       "if it is absent (absent means false), the warning was already answered",
                        "a button tap the watchman handled silently, with no agent wake",
                        "must never be treated as \"not now\" or snoozed"):
             self.assertIn(needle, skill, needle)
@@ -426,10 +453,11 @@ class TestDocs(unittest.TestCase):
 
     def test_skill_documents_immediate_memory_write(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("After every reply, check whether this exchange had a "
-                       "durable note",
-                       "refresh the memory right now",
-                       "merges and compresses"):
+        for needle in ("Memory note (conditional, single)",
+                       "only when this exchange had a durable note",
+                       "record ONE note right away",
+                       "in parallel with the `subscription-status status`",
+                       "skip the memory note entirely"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_memory_direct_request_exception(self):

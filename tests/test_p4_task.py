@@ -1,5 +1,5 @@
 """Phase 4 /task: /task owner command recognition and the alarms message."""
-from test_telegram import tg, msg
+from test_telegram import tg, msg, skill_docs_text
 from test_watch import W
 
 
@@ -8,10 +8,10 @@ class TestTaskCommand(W):
         self.pair()
         self.fake.updates.append(msg(10, 111, "/task"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         self.assertEqual(res["messages"][0]["owner_command"], "task")
         self.assertTrue(res["messages"][0]["from_owner"])
-        self.assertFalse(res["session"]["should_rotate"])
+        self.assertFalse(res["session"].get("should_rotate", False))
 
     def test_task_is_ignored_in_groups_and_for_non_owners(self):
         self.pair(chat=111, uid=1)
@@ -84,14 +84,11 @@ class TestTaskCommand(W):
         import os
         here = os.path.dirname(os.path.abspath(__file__))
         root = os.path.join(here, "..")
-        for rel in ("connectors/telegram/SKILL.md",
-                    "connectors/telegram/bin/telegram.py"):
-            with open(os.path.join(root, rel), encoding="utf-8") as fh:
-                text = fh.read()
-            self.assertNotIn("tasks_day", text, rel)
-        with open(os.path.join(root, "connectors/telegram/SKILL.md"),
+        self.assertNotIn("tasks_day", skill_docs_text())
+        with open(os.path.join(root, "connectors/telegram/bin/telegram.py"),
                   encoding="utf-8") as fh:
-            self.assertNotIn("Day paging", fh.read())
+            self.assertNotIn("tasks_day", fh.read())
+        self.assertNotIn("Day paging", skill_docs_text())
 
     def test_cancel_callback_is_delivered_to_the_agent(self):
         from test_c1_callbacks_menu import cb_update
@@ -100,10 +97,11 @@ class TestTaskCommand(W):
         self.fake.updates.append(
             cb_update(10, 111, "cancel", buttons=kb, cb_id="cq-cancel"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         m = res["messages"][0]
         self.assertTrue(m["from_owner"])
         self.assertEqual(m["callback"]["data"], "cancel")
-        self.assertEqual(m["callback"]["message_id"], 50)
+        self.assertEqual(m["message_id"], 50)
+        self.assertNotIn("message_id", m["callback"])
         ans = [b for meth, b, _ in self.fake.calls if meth == "answerCallbackQuery"]
         self.assertTrue(any(a["callback_query_id"] == "cq-cancel" for a in ans))

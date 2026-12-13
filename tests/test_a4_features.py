@@ -23,7 +23,7 @@ class TestEditedMessagesLive(W):                           # item 34
             [edited_msg(11, 10, 111, "final text")],
         ]
         _, res, _ = self.watch()
-        self.assertEqual((res["event"], res["count"]), ("messages", 1))
+        self.assertEqual((res["event"], len(res["messages"])), ("messages", 1))
         self.assertEqual(res["messages"][0]["text"], "final text")
         self.assertTrue(res["messages"][0]["edited"])
         self.assertEqual(list(tg.load_state()["delivered"]), ["10"])

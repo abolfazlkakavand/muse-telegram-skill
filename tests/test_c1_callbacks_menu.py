@@ -70,12 +70,13 @@ class TestCallbackButtons(W):                              # Feature 1
         kb = [[{"text": "Option A", "callback_data": "pick_a"}]]
         self.fake.updates.append(cb_update(10, 111, "pick_a", buttons=kb, cb_id="cq-10"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         m = res["messages"][0]
         self.assertTrue(m["from_owner"])
-        self.assertEqual(m["text"], "User clicked: Option A")
+        self.assertEqual(m["text"], "Option A")
+        self.assertEqual(m["message_id"], 50)
         self.assertEqual(m["callback"], {
-            "id": "cq-10", "data": "pick_a", "label": "Option A", "message_id": 50})
+            "id": "cq-10", "data": "pick_a", "label": "Option A"})
         ans = [b for meth, b, _ in self.fake.calls if meth == "answerCallbackQuery"]
         self.assertTrue(any(a["callback_query_id"] == "cq-10" for a in ans))
 
@@ -194,10 +195,10 @@ class TestUsedCommand(W):                                  # Feature 6
         self.pair()
         self.fake.updates.append(msg(10, 111, "/used"))
         code, res, _ = self.watch()
-        self.assertEqual((code, res["event"], res["count"]), (0, "messages", 1))
+        self.assertEqual((code, res["event"], len(res["messages"])), (0, "messages", 1))
         self.assertEqual(res["messages"][0]["owner_command"], "used")
         self.assertTrue(res["messages"][0]["from_owner"])
-        self.assertFalse(res["session"]["should_rotate"])
+        self.assertFalse(res["session"].get("should_rotate", False))
 
     def test_used_is_ignored_in_groups_and_for_non_owners(self):
         self.pair(chat=111, uid=1)

@@ -180,7 +180,7 @@ class TestMultiChatAckUpto(W):                             # item 18
         ]
         _, res, _ = self.watch()
         self.assertEqual(res["ack_ids"], [10, 11, 12])
-        self.assertIn("separately", res["next"])
+        self.assertIn("ack only its ids", res["next"])
 
         code, out, _ = self.run_cli("ack", "--upto", "12")
         self.assertEqual((code, out["acked"]), (0, 2))

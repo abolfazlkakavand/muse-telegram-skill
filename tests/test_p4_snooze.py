@@ -85,7 +85,7 @@ class TestSnoozeNeverShortensRemind(W):
         self._set_handled(59)
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
-        self.assertFalse(res["session"]["should_warn"])
+        self.assertFalse(res["session"].get("should_warn", False))
         self._set_handled(69)
         self.fake.updates.append(msg(11, 111, "hello again"))
         _, res, _ = self.watch()

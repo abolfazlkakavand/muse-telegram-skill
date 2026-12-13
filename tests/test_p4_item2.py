@@ -140,8 +140,8 @@ class TestRotationGuard(W):
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
         self.assertTrue(res["session"]["should_rotate"])
-        self.assertIn("not confirmed", res["next"])
-        self.assertIn("rotate-begin", res["next"])
+        self.assertIn("Rotation unconfirmed", res["next"])
+        self.assertIn("do not rotate", res["next"])
 
     def test_deliver_next_silent_when_rotation_confirmed(self):
         self.pair()
@@ -151,4 +151,4 @@ class TestRotationGuard(W):
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
         self.assertTrue(res["session"]["should_rotate"])
-        self.assertNotIn("not confirmed", res["next"])
+        self.assertNotIn("unconfirmed", res["next"])

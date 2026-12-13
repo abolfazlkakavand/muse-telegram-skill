@@ -6,7 +6,7 @@ anything. After the same owner re-pairs, pair-wait/pair-confirm carry
 the offer flag; restoring needs the explicit yes (--confirm) plus the
 owner tap, merges without duplicating alarms, and skips+reports
 one-time alarms whose moment passed. /checkupdate is a private owner
-command: native zero-token ack, wake with owner_command checkupdate;
+command: fully native zero-token (ack + check + honest result, no wake);
 in a group it is ignored. `update-check --explicit` notifies even a
 declined/snoozed/already-notified version, without duplicating a
 pending notify flow.
@@ -301,16 +301,21 @@ class TestCheckUpdate(RevokeBase):
                  if c["command"] in tg.GROUP_COMMAND_NAMES]
         self.assertNotIn("checkupdate", group)
 
-    def test_owner_private_tap_acks_and_wakes(self):
+    def test_owner_private_tap_is_native_no_wake(self):
         self.pair(OWNER)
         new, natives, _paired = self.apply(
             [msg(self.uid(), OWNER, "/checkupdate")])
-        self.assertEqual(len(new), 1)
-        self.assertEqual(new[0]["owner_command"], "checkupdate")
-        self.assertTrue(new[0]["from_owner"])
-        self.assertIn(("checkupdate_ack", {"chat_id": OWNER}), natives)
-        tg._effects(new, natives, [], [], "none")
+        self.assertEqual(new, [])
+        self.assertIn(("checkupdate", {"chat_id": OWNER}), natives)
+        release = {"version": tg.VERSION, "tag": "v" + tg.VERSION,
+                   "notes": "", "zipball_url": "https://x",
+                   "html_url": None}
+        with mock.patch.object(tg, "_fetch_latest_release",
+                               return_value=release):
+            tg._effects(new, natives, [], [], "none")
         self.assertTrue(any("دارم بررسی می‌کنم" in s["text"]
+                            for s in self.fake.sent))
+        self.assertTrue(any("آخرین نسخه نصبه" in s["text"]
                             for s in self.fake.sent))
 
     def test_group_checkupdate_ignored(self):
@@ -321,7 +326,7 @@ class TestCheckUpdate(RevokeBase):
         new, natives, _ = self.apply(
             [msg(self.uid(), GROUP, "/checkupdate", sender=OWNER)])
         self.assertEqual(new, [])
-        self.assertNotIn("checkupdate_ack", [k for k, _ in natives])
+        self.assertNotIn("checkupdate", [k for k, _ in natives])
 
     def test_explicit_check_notifies_despite_suppression(self):
         self.pair(OWNER)
@@ -363,7 +368,7 @@ class TestCheckUpdate(RevokeBase):
                                   b["rich_message"]["markdown"]]), 1)
 
     def test_version_is_370(self):
-        self.assertEqual(tg.VERSION, "3.8.4")
+        self.assertEqual(tg.VERSION, "3.8.5")
 
 
 class TestRecoveryRepair(RevokeBase):

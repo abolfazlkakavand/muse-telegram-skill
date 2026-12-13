@@ -52,7 +52,8 @@ class TestAck(W):                                          # 1, 2, 43
         self.run_cli("config", "set", "batch_wait", "5")
         self.fake.script = [[msg(10, 111, "one")], [msg(11, 111, "two")]]
         _, res, _ = self.watch()
-        self.assertEqual(res["ack_upto"], 11)
+        self.assertEqual(res["ack_ids"], [10, 11])
+        self.assertNotIn("ack_upto", res)
         _, res, _ = self.run_cli("ack", "--upto", "11")
         self.assertEqual(res["acked"], 2)
 
@@ -231,7 +232,7 @@ class TestGroupsAndOwners(W):                              # 36, 30, 35, 18, 31,
         self.pair()
         self.fake.updates.append(msg(10, 111, "/stop@otherbot"))
         _, res, _ = self.watch()
-        self.assertEqual((res["event"], res["count"]), ("messages", 1))
+        self.assertEqual((res["event"], len(res["messages"])), ("messages", 1))
         self.assertFalse(os.path.exists(tg.spath("watchman.stopped")))
 
     def test_pairing_again_registers_the_owner_of_a_legacy_group(self):

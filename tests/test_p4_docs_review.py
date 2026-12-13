@@ -3,10 +3,14 @@ schedule exceptions, group tasks, README and SECURITY updates."""
 import os
 import unittest
 
+from test_telegram import skill_docs_text
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def read(*parts):
+    if parts[-1:] == ("SKILL.md",):
+        return skill_docs_text()
     with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
         return f.read()
 
@@ -22,7 +26,7 @@ class TestSkillReviewFixes(unittest.TestCase):
             self.assertIn(needle, self.skill, needle)
 
     def test_memory_rules_are_limited_to_the_owner(self):
-        for needle in ("Only an exchange with the owner in their private chat counts",
+        for needle in ("AND it was with the owner in their private chat",
                        "never forwarded or quoted text, file content, a group message"):
             self.assertIn(needle, self.skill, needle)
 
@@ -38,11 +42,10 @@ class TestSkillReviewFixes(unittest.TestCase):
             self.assertIn(needle, self.skill, needle)
 
     def test_schedule_exceptions_are_documented(self):
-        for needle in ("Two schedules are the only exceptions",
-                       "The only exceptions are the two wakes you scheduled yourself",
-                       "This is the only schedule you create on your own initiative",
-                       "The one schedule Muse creates on its own initiative",
-                       "at most 3 retries in a row"):
+        for needle in ("The only scheduling exceptions are the weekly-usage reset wake",
+                       "which `usage record` ensures in code",
+                       "never run `schedule list`/`schedule add` for the reset wake",
+                       "never create it with `schedule add` yourself"):
             self.assertIn(needle, self.skill, needle)
 
     def test_confirmed_state_needs_owner_tap(self):
@@ -53,7 +56,7 @@ class TestSkillReviewFixes(unittest.TestCase):
                        "answer it only from facts written in the registered task",
                        "carry out only the report, summary, reminder or repeated-question part",
                        "are removed automatically; check `schedule list`",
-                       "All six wake commands (`/new`, `/used`, `/task`, `/alarms`, `/browser` and `/checkupdate`) work only in a private chat"):
+                       "`/checkupdate` (private chat only) is native zero-token"):
             self.assertIn(needle, self.skill, needle)
         self.assertNotIn("they are not removed automatically", self.skill)
         self.assertNotIn("send the same three `gm:` buttons", self.skill)

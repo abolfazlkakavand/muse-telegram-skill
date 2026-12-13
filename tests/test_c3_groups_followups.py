@@ -141,7 +141,7 @@ class TestGroupControl(W):                                 # Feature 7
 
         self.fake.updates.append(msg(12, -100, "hey /MUSE@mybot help", sender=42))
         _, r, _ = self.watch()
-        self.assertEqual((r["event"], r["count"]), ("messages", 1))
+        self.assertEqual((r["event"], len(r["messages"])), ("messages", 1))
         self.assertTrue(r["messages"][0]["from_owner"])
 
         # 2. Album keeps sibling photos without /muse in same batch
@@ -221,12 +221,12 @@ class TestGroupControl(W):                                 # Feature 7
         # The released message is delivered exactly once, and a new
         # group message from the owner is accepted, not held.
         _, r, _ = self.watch()
-        self.assertEqual((r["event"], r["count"]), ("messages", 1))
+        self.assertEqual((r["event"], len(r["messages"])), ("messages", 1))
         self.assertEqual(r["messages"][0]["update_id"], 10)
         self.assertTrue(r["messages"][0]["from_owner"])
         self.fake.updates.append(msg(30, -100500, "/muse again", sender=42))
         _, r2, _ = self.watch()
-        self.assertEqual((r2["event"], r2["count"]), ("messages", 1))
+        self.assertEqual((r2["event"], len(r2["messages"])), ("messages", 1))
         self.assertEqual(r2["messages"][0]["update_id"], 30)
         self.assertTrue(r2["messages"][0]["from_owner"])
 

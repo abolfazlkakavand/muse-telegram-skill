@@ -4,7 +4,7 @@ import io
 import unittest
 from unittest import mock
 
-from test_telegram import Base, tg, msg
+from test_telegram import Base, tg, msg, skill_docs_text
 from test_watch import W
 
 
@@ -122,7 +122,7 @@ class TestAdaptiveBatching(W):
             [msg(11, 111, "b", media_group_id="g9")],
         ]
         _, res, _ = self.watch()
-        self.assertEqual((res["count"], res["ack_upto"]), (2, 11))
+        self.assertEqual(len(res["messages"]), 2)
         self.assertEqual(res["ack_ids"], [10, 11])
 
     def test_long_split_text_is_delivered_together(self):
@@ -133,13 +133,12 @@ class TestAdaptiveBatching(W):
             [msg(11, 111, "y" * 3600)],
         ]
         _, res, _ = self.watch()
-        self.assertEqual((res["count"], res["ack_upto"]), (2, 11))
+        self.assertEqual(len(res["messages"]), 2)
 
 
 class TestAdaptiveBatchingDocs(Base):
     def test_skill_and_readme_document_adaptive_batching(self):
-        with open("connectors/telegram/SKILL.md", encoding="utf-8") as fh:
-            skill = fh.read()
+        skill = skill_docs_text()
         self.assertIn("batch_wait_text", skill)
         self.assertIn("batch_wait_media", skill)
         with open("README.md", encoding="utf-8") as fh:
