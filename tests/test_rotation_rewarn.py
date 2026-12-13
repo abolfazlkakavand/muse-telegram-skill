@@ -40,11 +40,11 @@ class TestRotationRewarn(W):
 
     def test_warned_rewarns_after_interval_not_before(self):
         self.pair()
-        # Warned at handled 50; interval is 25 (half of rotate_after=50).
-        self._set(73, self._warned(50))
-        self.assertFalse(self._deliver(10))   # projected 74 < 75
-        self._set(74, self._warned(50))
-        self.assertTrue(self._deliver(11))    # projected 75 >= 75
+        # Warned at handled 50; reminder interval is 10.
+        self._set(58, self._warned(50))
+        self.assertFalse(self._deliver(10))   # projected 59 < 60
+        self._set(59, self._warned(50))
+        self.assertTrue(self._deliver(11))    # projected 60 >= 60
 
     def test_set_warned_records_warned_at_handled(self):
         self.pair()

@@ -66,7 +66,7 @@ class TestRotationWarning(W):
 
     def test_should_warn_false_below_threshold(self):
         self.pair()
-        self._set_handled(48)
+        self._set_handled(38)
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
         self.assertFalse(res["session"].get("should_rotate", False))

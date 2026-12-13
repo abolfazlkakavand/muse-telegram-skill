@@ -38,11 +38,11 @@ class TestMemoryOptions(W):
         self.assertIn("main Muse memory", text)
         self.assertNotIn("Full summary", text)
 
-    def test_handoff_without_answer_defaults_to_main_memory(self):
+    def test_handoff_without_answer_defaults_to_summary(self):
         self.pair()
         text = self._handoff()
         self.assertIn("main Muse memory", text)
-        self.assertNotIn("Full summary", text)
+        self.assertIn("Full summary", text)
 
     def test_no_answer_flow_rotates_with_main_memory_default(self):
         self.pair()
