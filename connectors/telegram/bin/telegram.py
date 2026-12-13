@@ -71,6 +71,7 @@ import re
 import secrets
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -96,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.11"
+VERSION = "3.9.12"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -120,6 +121,10 @@ RICH_MAX_CHARS = 32768       # UTF-8 characters, Telegram rich-message limit
 RICH_MAX_BLOCKS = 500        # including nested blocks/list items/table rows
 DOWNLOAD_MAX = 20 * 1024 * 1024
 FILE_BOT_MAX = 2000 * 1000 * 1000  # local Bot API upload cap (2000 MB)
+SPLIT_MAX = 10 * 1000 * 1000 * 1000  # >2GB split ceiling (spool cap)
+SPLIT_PART_SIZE = 1900 * 1000 * 1000  # each split part stays under cap
+UPLOAD_CHUNK = 8 * 1024 * 1024  # resumable gateway upload chunk
+VIDEO_EXTS = (".mp4", ".mov", ".m4v")
 BOT_NAME = "main"  # set by --bot before the subcommand
 DOWNLOAD_KEEP_SECONDS = 7 * 24 * 3600
 # Spool retention (owner rule v3.9.5): a sent spool file / cancelled
@@ -772,8 +777,10 @@ class _MultipartStream:
     Reads are floored at 1 MiB: http.client asks for 8 KiB blocks, which
     throttles a big upload with syscalls; returning larger blocks is
     safe (the sender just sends what read() returns)."""
-    def __init__(self, head, fh, tail):
+    def __init__(self, head, fh, tail, progress_cb=None, total=0):
         self._parts = [head, fh, tail]; self._i = 0
+        self._cb = progress_cb; self._total = total; self._sent = 0
+        self._last_cb = 0.0
     def read(self, size=-1):
         if size is None or size < 0:
             size = 1024 * 1024
@@ -782,7 +789,14 @@ class _MultipartStream:
             part = self._parts[self._i]
             data = part.read(size) if hasattr(part, "read") else part[:size] if size > 0 else part
             if hasattr(part, "read"):
-                if data: return data
+                if data:
+                    self._sent += len(data)
+                    now = time.time()
+                    if self._cb and now - self._last_cb >= 2.0:
+                        self._last_cb = now
+                        try: self._cb(self._sent, self._total, "uploading")
+                        except Exception: pass
+                    return data
             else:
                 if size > 0 and len(part) > size:
                     self._parts[self._i] = part[size:]; return data
@@ -792,7 +806,230 @@ class _MultipartStream:
         return b""
 
 
-def _gateway_send_file(method, fields, field, path, filename, timeout=3600.0):
+def _version_tuple(text):
+    try:
+        return tuple(int(x) for x in str(text).split("-")[0].split("."))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _gateway_health():
+    """(health_dict_or_None, lag_bool). Lag = gateway older than skill."""
+    url, secret, credential = _file_gateway_config()
+    if not url:
+        return None, False
+    try:
+        req = urllib.request.Request(
+            url + "/health", method="GET",
+            headers={"User-Agent": _RELAY_USER_AGENT})
+        with _gateway_open(req, 10) as resp:
+            health = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None, False
+    if not isinstance(health, dict):
+        return None, False
+    gw = _version_tuple(health.get("version"))
+    mine = _version_tuple(VERSION)
+    lag = bool(gw and mine and gw < mine)
+    return health, lag
+
+
+def _gateway_lag_warning_fa(health):
+    gw = (health or {}).get("version") or "نامشخص"
+    return ("⚠️ گیت‌وی سرور فایل نسخهٔ قدیمی‌تری داره "
+            f"(گیت‌وی {_ltr(gw)}، اسکیل {_ltr(VERSION)}). بعضی قابلیت‌های "
+            "جدید فایل (آپلود قابل‌ادامه، صف ارسال، ویدیو) تا وقتی "
+            "گیت‌وی روی سرور آپدیت نشه فعال نیستن. دستور آپدیت در "
+            "references/file-bot.md هست.")
+
+
+def _maybe_warn_gateway_lag(cid):
+    """Persian owner warning when the gateway lags the skill — at most
+    once per gateway version per 7 days (no spam). Best-effort."""
+    try:
+        health, lag = _gateway_health()
+        if not lag or not cid:
+            return False
+        now = time.time()
+        with state_lock():
+            st = load_state()
+            warned = st.get("gateway_lag_warned") or {}
+            if warned.get("version") == health.get("version") \
+                    and now - (warned.get("at") or 0) < 7 * 24 * 3600:
+                save_state(st)
+                return False
+            st["gateway_lag_warned"] = {
+                "version": health.get("version"), "at": now}
+            save_state(st)
+        api("sendMessage", {"chat_id": cid,
+                            "text": _gateway_lag_warning_fa(health)},
+            retry=False)
+        return True
+    except Exception:
+        return False
+
+
+class _SliceReader:
+    """File slice [offset, offset+length) as a readable stream."""
+    def __init__(self, path, offset, length):
+        self._fh = open(path, "rb")
+        self._fh.seek(offset)
+        self._left = length
+    def read(self, size=-1):
+        if self._left <= 0:
+            return b""
+        if size is None or size < 0:
+            size = 1024 * 1024
+        data = self._fh.read(min(size, self._left))
+        self._left -= len(data)
+        return data
+    def close(self):
+        self._fh.close()
+
+
+def _gateway_json(path, body, timeout=60.0):
+    url, secret, credential = _file_gateway_config()
+    if not url:
+        raise CliError("ربات فایل وصل نیست؛ فایل بزرگ فرستاده نشد.", 5)
+    req = urllib.request.Request(
+        url + path, data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json",
+                 "User-Agent": _RELAY_USER_AGENT})
+    _gateway_auth(req, url, secret, credential)
+    try:
+        with _gateway_open(req, timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        try:
+            result = json.loads(exc.read().decode("utf-8", "replace"))
+        except Exception:
+            result = {}
+        raise CliError(
+            "gateway error: " + scrub(
+                result.get("description") or f"HTTP {exc.code}"), 1,
+            extra={"error_code": exc.code, "gateway_http": exc.code})
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
+
+
+def _gateway_chunked_send(method, fields, path, filename, size,
+                          offset, upload_id, progress_cb=None):
+    """Resumable chunked upload to the gateway spool (v3.9.12), then
+    gateway sends from spool. A dropped connection resumes from the
+    server offset; the final send retries from spool without
+    re-uploading. Raises CliError(gateway_http 403/404) when the
+    gateway is too old, so the caller can fall back to direct."""
+    ctype = mimetypes.guess_type(filename)[0] \
+        or "application/octet-stream"
+    init = _gateway_json("/upload-init", {
+        "chat_id": fields.get("chat_id"), "upload_id": upload_id,
+        "total": size, "filename": _clean_filename(filename),
+        "ctype": ctype, "caption": fields.get("caption"),
+        "method": method})
+    if not init.get("ok"):
+        raise CliError("gateway upload-init failed", 1)
+    if init.get("state") == "sent" and init.get("message_id"):
+        return {"message_id": init["message_id"],
+                "sent_as": init.get("sent_as"), "duplicate": True}
+    url, secret, credential = _file_gateway_config()
+    sent = int(init.get("offset") or 0)
+    failures = 0
+    with open(path, "rb") as fh:
+        while sent < size:
+            fh.seek(offset + sent)
+            chunk = fh.read(min(UPLOAD_CHUNK, size - sent))
+            if not chunk:
+                raise CliError("local file shrank during upload", 1)
+            req = urllib.request.Request(
+                url + "/upload-chunk", data=chunk, method="POST",
+                headers={"Content-Type": "application/octet-stream",
+                         "Content-Length": str(len(chunk)),
+                         "X-Upload-Id": upload_id,
+                         "X-Offset": str(sent),
+                         "User-Agent": _RELAY_USER_AGENT})
+            _gateway_auth(req, url, secret, credential)
+            try:
+                with _gateway_open(req, 600) as resp:
+                    res = json.loads(resp.read().decode(
+                        "utf-8", "replace"))
+                sent = int(res.get("offset", sent + len(chunk)))
+                failures = 0
+            except Exception as exc:
+                failures += 1
+                if failures > 3:
+                    raise CliError(
+                        "آپلود فایل بزرگ قطع شد؛ با همون دستور دوباره "
+                        "تلاش کن تا از ادامه‌اش (نه از اول) آپلود بشه. "
+                        f"({scrub(exc)})", 1,
+                        hint="Retry the exact same send: the chunked "
+                             "upload resumes from the gateway offset.")
+                time.sleep(2 * failures)
+                try:
+                    st_req = urllib.request.Request(
+                        url + "/upload-status/" + upload_id,
+                        method="GET",
+                        headers={"User-Agent": _RELAY_USER_AGENT})
+                    _gateway_auth(st_req, url, secret, credential)
+                    with _gateway_open(st_req, 30) as resp:
+                        st = json.loads(resp.read().decode(
+                            "utf-8", "replace"))
+                    sent = int(st.get("offset") or sent)
+                except Exception:
+                    pass
+                continue
+            if progress_cb:
+                try: progress_cb(sent, size, "uploading")
+                except Exception: pass
+    # Gateway -> Telegram from spool; retry-from-spool on transient
+    # failure (gateway dedupes an already-sent upload).
+    stop = threading.Event()
+    def _poll_send():
+        while not stop.wait(5.0):
+            try:
+                req = urllib.request.Request(
+                    url + "/fetch-progress/upload:" + upload_id,
+                    method="GET",
+                    headers={"User-Agent": _RELAY_USER_AGENT})
+                _gateway_auth(req, url, secret, credential)
+                with _gateway_open(req, 15) as resp:
+                    prog = json.loads(resp.read().decode(
+                        "utf-8", "replace"))
+                if progress_cb and prog.get("ok"):
+                    progress_cb(prog.get("bytes") or 0,
+                                prog.get("total") or size, "sending")
+            except Exception:
+                continue
+    poller = threading.Thread(target=_poll_send, daemon=True)
+    poller.start()
+    try:
+        last = None
+        for attempt in range(3):
+            try:
+                res = _gateway_json("/upload-send", {
+                    "chat_id": fields.get("chat_id"),
+                    "upload_id": upload_id}, timeout=3600)
+                if res.get("ok"):
+                    return {"message_id": res.get("message_id"),
+                            "sent_as": res.get("sent_as"),
+                            "video_fallback_reason":
+                                res.get("video_fallback_reason"),
+                            "duplicate": bool(res.get("duplicate"))}
+                last = CliError("gateway upload-send failed", 1)
+            except CliError as exc:
+                last = exc
+                if exc.extra.get("gateway_http") in (400, 403, 404, 409,
+                                                     413):
+                    raise
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+        raise last
+    finally:
+        stop.set()
+
+
+def _gateway_send_file_direct(method, fields, field, path, filename,
+                              timeout=3600.0, progress_cb=None,
+                              offset=0, length=None):
     url, secret, credential = _file_gateway_config()
     if not url:
         raise CliError("ربات فایل وصل نیست؛ فایل بزرگ فرستاده نشد.", 5)
@@ -808,9 +1045,12 @@ def _gateway_send_file(method, fields, field, path, filename, timeout=3600.0):
              f'name="{field}"; filename="{safe}"\r\n'
              f"Content-Type: {ctype}\r\n\r\n").encode()
     tail = f"\r\n--{boundary}--\r\n".encode()
-    size = os.path.getsize(path)
-    with open(path, "rb") as fh:
-        body = _MultipartStream(head, fh, tail)
+    size = length if length is not None \
+        else os.path.getsize(path) - offset
+    fh = _SliceReader(path, offset, size)
+    try:
+        body = _MultipartStream(head, fh, tail,
+                                progress_cb=progress_cb, total=size)
         req = urllib.request.Request(
             url + "/api/" + method, data=body, method="POST",
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
@@ -825,12 +1065,40 @@ def _gateway_send_file(method, fields, field, path, filename, timeout=3600.0):
             except Exception: raise CliError(f"gateway HTTP {exc.code}", 1)
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
             raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
+    finally:
+        fh.close()
     if isinstance(result, dict) and result.get("ok"):
         return result.get("result")
     desc = scrub((result or {}).get("description", "gateway error"))
     raise CliError(f"telegram error {(result or {}).get('error_code')}: {desc}",
                    1, extra={"error_code": (result or {}).get("error_code")})
 
+
+def _gateway_send_file(method, fields, field, path, filename,
+                       timeout=3600.0, progress_cb=None, upload_id=None,
+                       offset=0, length=None):
+    """Large file via file bot. Default: resumable chunked upload to
+    the gateway spool + send-from-spool (v3.9.12). An old gateway
+    (no /upload-init) falls back to the direct multipart stream and
+    the lag warning tells the owner to update it."""
+    size = length if length is not None \
+        else os.path.getsize(path) - offset
+    if method in ("sendDocument", "sendVideo") \
+            and size > DOC_MAX and fields.get("chat_id") is not None:
+        uid = upload_id or ("up-" + hashlib.sha256(
+            f"{fields.get('chat_id')}:{filename}:{size}:{offset}"
+            .encode()).hexdigest()[:32])
+        try:
+            return _gateway_chunked_send(
+                method, fields, path, filename, size, offset, uid,
+                progress_cb=progress_cb)
+        except CliError as exc:
+            if exc.extra.get("gateway_http") not in (403, 404):
+                raise
+            # Old gateway: direct stream (no resume) — honest fallback.
+    return _gateway_send_file_direct(
+        method, fields, field, path, filename, timeout=timeout,
+        progress_cb=progress_cb, offset=offset, length=length)
 
 
 def api(method, params=None, *, timeout=30.0, multipart=None,
@@ -5073,6 +5341,92 @@ def _check_media_ext(path_or_url, exts, what):
             f"{what} must be one of: {', '.join('.' + e for e in exts)}", 2)
 
 
+def _set_status_label(task_id, label):
+    """Best-effort live-status label update (progress/queue)."""
+    if not task_id:
+        return
+    try:
+        with state_lock():
+            st = load_state()
+            rec = st.get("live_statuses", {}).get(task_id)
+            if rec is None or rec.get("cancel_requested"):
+                save_state(st)
+                return
+            rec["label"] = label[:STATUS_LABEL_LIMIT]
+            rec["pending_label"] = None
+            rec["model_heartbeat_at"] = time.time()
+            rec["updated_at"] = time.time()
+            st["live_statuses"][task_id] = rec
+            save_state(st)
+        _edit_status_message(task_id, rec)
+    except Exception:
+        pass
+
+
+def _upload_progress_cb(task_id):
+    """Live-status upload % for large uploads (v3.9.12): Persian
+    percent + MB, throttled to a label change every >=4s or >=5%."""
+    state = {"at": 0.0, "pct": -1}
+    def cb(done_b, total_b, phase="uploading"):
+        if not task_id or not total_b:
+            return
+        pct = min(100, int(100 * done_b / total_b))
+        now = time.time()
+        if now - state["at"] < 4.0 and abs(pct - state["pct"]) < 5 \
+                and pct < 100:
+            return
+        state["at"] = now
+        state["pct"] = pct
+        mb = lambda n: fa_digits(f"{n / 1e6:.0f}")
+        verb = "فایل رو می‌فرسته" if phase == "sending" \
+            else "فایل رو آپلود می‌کنه"
+        _set_status_label(
+            task_id,
+            f"{verb} ({fa_digits(str(pct))}٪، {mb(done_b)} از "
+            f"{mb(total_b)} مگابایت)")
+    return cb
+
+
+@contextmanager
+def _large_send_lock(task_id=None):
+    """Queue/concurrency limit (v3.9.12): only ONE large server send
+    at a time across Muse processes, protecting the small file
+    server. Waiters show «در صف ارساله» in the live status; a cancel
+    tap while queued aborts before anything is sent."""
+    path = os.path.join(primary_state_dir(), "large-send.lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fh = os.fdopen(fd, "a+")
+    try:
+        if fcntl is not None:
+            waited = False
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if not waited:
+                        waited = True
+                        _set_status_label(
+                            task_id,
+                            "در صف ارساله (یه فایل بزرگ دیگه داره "
+                            "فرستاده می‌شه)")
+                    if task_id:
+                        with state_lock():
+                            st = load_state()
+                            rec = st.get("live_statuses", {}).get(task_id)
+                            save_state(st)
+                        if rec and rec.get("cancel_requested"):
+                            raise CliError("cancelled while queued", 1)
+                    time.sleep(2.0)
+        yield
+    finally:
+        fh.close()
+
+
+def _is_video_name(name):
+    return (name or "").lower().endswith(VIDEO_EXTS)
+
+
 def _send_media(a, method, field, max_bytes, extra_fields=None,
                 allow_caption=True, exts=None, what="file"):
     cid = require_allowed(a.chat_id)
@@ -5126,17 +5480,52 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
         preview = {"action": method, "chat_id": cid, "url": a.url,
                    "caption": caption}
     else:
-        cap = FILE_BOT_MAX if method == "sendDocument" else max_bytes
+        cap = SPLIT_MAX if method in ("sendDocument", "sendVideo") \
+            else max_bytes
         real = safe_file(a.file, cap)
         _check_media_ext(real, exts, what)
         fsize = os.path.getsize(real)
         if fsize > max_bytes:
             # Large file: exact routing, never silent.
             url, _sec, _cred = _file_gateway_config()
-            if method != "sendDocument":
+            if method not in ("sendDocument", "sendVideo"):
                 raise CliError(
                     "این فایل بالای ۵۰ مگابایت است و فقط به‌صورت سند "
-                    "(send-document) با ربات فایل فرستاده می‌شود.", 2)
+                    "یا ویدیو با ربات فایل فرستاده می‌شود.", 2)
+            if fsize > FILE_BOT_MAX:
+                # Over the 2000 MB cap BEFORE any upload: same Persian
+                # 3-option ask as fetch-send (split/no/self).
+                if fsize > SPLIT_MAX:
+                    raise CliError(
+                        "این فایل بالای ۱۰ گیگابایته و حتی تکه‌تکه هم "
+                        "از این مسیر فرستاده نمی‌شه.", 2)
+                require_confirm(a, {"action": "bigfile-ask",
+                                    "chat_id": cid,
+                                    "file": os.path.basename(real),
+                                    "bytes": fsize})
+                feasible = bool(url)
+                bid, mid = _bigfile_ask(
+                    cid, None, os.path.basename(real), caption,
+                    {"bytes": fsize, "filename": os.path.basename(real),
+                     "split_feasible": feasible},
+                    local_path=real)
+                out({"ok": True, "needs_choice": True,
+                     "bigfile_id": bid, "bytes": fsize,
+                     "split_feasible": feasible,
+                     "question_message_id": mid, "uploaded": False,
+                     "ack": _run_ack(plan),
+                     "note": "Over 2000 MB: owner asked in Persian "
+                             "before any upload; handle the "
+                             "opt:bigfile:<choice>:<id> callback with "
+                             "bigfile-choice."})
+                return
+            # Large video goes as VIDEO, not only document (unless the
+            # owner explicitly asked for a document).
+            sent_as = "video" if method == "sendVideo" else "document"
+            if method == "sendDocument" and _is_video_name(real) \
+                    and not getattr(a, "as_document", False):
+                method, field, sent_as = "sendVideo", "video", "video"
+                fields["supports_streaming"] = True
             if not url:
                 raise CliError(
                     "فایل بالای ۵۰ مگابایت است و ربات فایل به سرور وصل "
@@ -5181,13 +5570,48 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
             form = {k: (json.dumps(v) if isinstance(v, dict)
                         else ("true" if v is True else v))
                     for k, v in fields.items() if v is not None}
+            _maybe_warn_gateway_lag(cid)
+            task_id = getattr(a, "status_task_id", None)
+            upload_id = "up-" + hashlib.sha256(
+                (operation_id or f"{cid}:{source.get('sha256')}")
+                .encode()).hexdigest()[:32]
+            fallback_reason = None
             try:
-                res = _gateway_send_file(method, form, field, real,
-                                         os.path.basename(real))
+                with _large_send_lock(task_id):
+                    try:
+                        res = _gateway_send_file(
+                            method, form, field, real,
+                            os.path.basename(real),
+                            progress_cb=_upload_progress_cb(task_id),
+                            upload_id=upload_id)
+                    except CliError as exc:
+                        # Definite Telegram rejection of sendVideo on
+                        # the direct path: honest document fallback
+                        # from the same local file (no re-download).
+                        if method != "sendVideo" \
+                                or exc.extra.get("error_code") is None:
+                            raise
+                        fallback_reason = scrub(exc)
+                        sent_as = "document"
+                        note = ("⚠️ به‌صورت سند فرستاده شد (تلگرام "
+                                "ویدیو رو قبول نکرد).")
+                        cap2 = ((form.get("caption") + "\n" + note)
+                                if form.get("caption") else note)
+                        form2 = dict(form, caption=cap2[:1024])
+                        form2.pop("supports_streaming", None)
+                        res = _gateway_send_file(
+                            "sendDocument", form2, "document", real,
+                            os.path.basename(real),
+                            progress_cb=_upload_progress_cb(task_id),
+                            upload_id=upload_id + "-doc")
             except CliError as exc:
                 if exc.extra.get("error_code") is not None:
                     _ledger_forget(operation_id)
                 raise
+            if isinstance(res, dict) and res.get("sent_as"):
+                sent_as = res["sent_as"]
+                fallback_reason = fallback_reason or \
+                    res.get("video_fallback_reason")
             _ledger_complete(operation_id,
                              {"message_id": res.get("message_id")})
             deleted = False
@@ -5201,6 +5625,8 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
             ack = _run_ack(plan)
             out({"ok": True, "chat_id": cid, "via_bot": "file",
                  "message_id": res.get("message_id"), "bytes": fsize,
+                 "sent_as": sent_as,
+                 "video_fallback_reason": fallback_reason,
                  "deleted_after_send": deleted,
                  "spool_retained_until": retained_until,
                  "ack": ack})
@@ -5602,12 +6028,17 @@ def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
             else:
                 detail = f" ({mb(done_b)} مگابایت)"
             phase = prog.get("phase")
-            if phase == "sending":
+            if phase == "queued":
+                label = "در صف ارساله (یه فایل بزرگ دیگه داره فرستاده می‌شه)"
+            elif phase == "sending":
                 label = "فایل رو می‌فرسته" + detail
             elif phase in ("downloading", "fetching"):
                 label = "فایل رو دانلود می‌کنه" + detail
             else:
                 continue
+            if phase == "queued":
+                detail = ""
+                label = "در صف ارساله (یه فایل بزرگ دیگه داره فرستاده می‌شه)"
             try:
                 with state_lock():
                     st = load_state()
@@ -5696,19 +6127,23 @@ def _gateway_fetch_probe(chat_id, url, filename):
         raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
 
 
-def _bigfile_ask(cid, url, filename, caption, probe):
+def _bigfile_ask(cid, url, filename, caption, probe, local_path=None):
     """File is over the 2000 MB Telegram cap: ask the owner in Persian
-    BEFORE any download, with the three choices as buttons. Split is
-    offered only when the gateway says it is feasible."""
+    BEFORE any download/upload, with the three choices as buttons.
+    Split is offered only when feasible (<=10 GB + server/local room).
+    Works for a server fetch, a local download URL (url-probe, before
+    Muse downloads it), and an already-local file (local_path)."""
     size_mb = fa_digits(f"{(probe.get('bytes') or 0) / 1e6:.0f}")
     name = probe.get("filename") or filename or "فایل"
-    bid = hashlib.sha256((url + str(time.time())).encode()).hexdigest()[:12]
+    bid = hashlib.sha256(((url or local_path or name)
+                          + str(time.time())).encode()).hexdigest()[:12]
     with state_lock():
         st = load_state()
         pend = st.setdefault("pending_bigfile", {})
         pend[bid] = {"url": url, "filename": filename, "caption": caption,
                      "chat_id": cid, "bytes": probe.get("bytes"),
-                     "name": name, "created_at": time.time()}
+                     "name": name, "local_path": local_path,
+                     "created_at": time.time()}
         # keep only the newest few pending choices
         for old in sorted(pend, key=lambda k: pend[k].get("created_at", 0))[:-5]:
             pend.pop(old, None)
@@ -5734,6 +6169,139 @@ def _bigfile_ask(cid, url, filename, caption, probe):
     return bid, (res or {}).get("message_id")
 
 
+def _send_local_split(cid, rec, task_id=None):
+    """Split an already-local >2GB file into <2GB parts and send them
+    in order via the file bot (chunked/resumable upload per part,
+    one large send at a time)."""
+    path = rec["local_path"]
+    real = safe_file(path, SPLIT_MAX)
+    size = os.path.getsize(real)
+    name = rec.get("name") or os.path.basename(real)
+    nparts = (size + SPLIT_PART_SIZE - 1) // SPLIT_PART_SIZE
+    _maybe_warn_gateway_lag(cid)
+    message_ids = []
+    with _large_send_lock(task_id):
+        for i in range(nparts):
+            plen = min(SPLIT_PART_SIZE, size - i * SPLIT_PART_SIZE)
+            pcap = (f"قسمت {i+1} از {nparts} — {name}\n"
+                    f"برای چسباندن همه قسمت‌ها به ترتیب: "
+                    f"cat {name}.part* > {name}")
+            form = {"chat_id": cid, "caption": pcap[:1024]}
+            _set_status_label(
+                task_id,
+                f"قسمت {fa_digits(str(i+1))} از "
+                f"{fa_digits(str(nparts))} رو می‌فرسته")
+            res = _gateway_send_file(
+                "sendDocument", form, "document", real,
+                f"{name}.part{i+1:03d}",
+                progress_cb=_upload_progress_cb(task_id),
+                upload_id="split-" + hashlib.sha256(
+                    f"{cid}:{name}:{size}:{i}".encode()
+                ).hexdigest()[:32],
+                offset=i * SPLIT_PART_SIZE, length=plen)
+            message_ids.append(res.get("message_id"))
+    if os.path.dirname(os.path.realpath(real)).endswith("downloads"):
+        _retain_spool_file(real, kind="sent")
+    return {"parts": nparts, "message_ids": message_ids,
+            "bytes": size, "message_id": message_ids[-1]}
+
+
+def _local_url_probe(url):
+    """Size check BEFORE Muse downloads a URL file itself: HEAD,
+    falling back to a Range GET reading headers only. Returns
+    {bytes, filename, over_limit, split_feasible, source} or raises
+    CliError when the size cannot be known this way."""
+    last = None
+    for method, headers in (("HEAD", {}),
+                            ("GET", {"Range": "bytes=0-0"})):
+        req = urllib.request.Request(
+            url, method=method,
+            headers=dict(headers, **{"User-Agent": _RELAY_USER_AGENT}))
+        try:
+            with _relay_opener().open(req, timeout=60) as resp:
+                total = None
+                crange = resp.headers.get("Content-Range") or ""
+                m = re.search(r"/(\d+)\s*$", crange)
+                if m:
+                    total = int(m.group(1))
+                elif resp.headers.get("Content-Length", "").isdigit() \
+                        and method == "HEAD":
+                    total = int(resp.headers["Content-Length"])
+                disp = resp.headers.get("Content-Disposition") or ""
+                fm = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?',
+                               disp, re.IGNORECASE)
+                filename = urllib.parse.unquote(fm.group(1)) if fm \
+                    else urllib.parse.unquote(
+                        urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+                if total is None:
+                    last = CliError("size unknown", 1)
+                    continue
+                gw_url, _s, _c = _file_gateway_config()
+                return {"bytes": total,
+                        "filename": _clean_filename(filename),
+                        "over_limit": total > FILE_BOT_MAX,
+                        "split_feasible": bool(
+                            gw_url and total <= SPLIT_MAX),
+                        "source": "local-probe"}
+        except Exception as exc:
+            last = exc
+            continue
+    raise CliError(f"url size probe failed: {scrub(last)}", 1)
+
+
+def cmd_url_probe(a):
+    """Check a URL file's size BEFORE downloading it locally (the
+    default Muse download path). Over 2000 MB: nothing is
+    downloaded; the owner gets the same Persian split/no/self ask.
+    Under the cap: proceed to download + send-document/send-video."""
+    cid, _ = _require_owner_private_chat(a.chat_id)
+    url = (a.url or "").strip()
+    if not url.startswith("https://") or len(url) > 4000:
+        raise CliError("--url must be an https:// link", 2)
+    caption = _caption_arg(a, True)
+    plan = _ack_plan(a)
+    require_confirm(a, {"action": "url-probe", "chat_id": cid,
+                        "url_host": urllib.parse.urlsplit(url).hostname,
+                        "filename": a.filename})
+    try:
+        probe = _local_url_probe(url)
+    except CliError:
+        # Local probe blocked/unknown: ask the gateway to probe
+        # (headers only, still no download anywhere).
+        probe = _gateway_fetch_probe(cid, url, a.filename)
+        if not probe or probe.get("bytes") is None:
+            raise CliError(
+                "حجم فایل قبل از دانلود مشخص نشد؛ دانلود رو با سقف "
+                "۲ گیگابایت شروع کن و اگه ازش گذشت متوقفش کن و از "
+                "مالک بپرس (تکه‌تکه/نه/خودم).", 1,
+                hint="Size unknown: download streaming with a hard "
+                     "2000 MB abort, then ask split/no/self.")
+        probe = dict(probe, source="gateway-probe")
+    if a.filename:
+        probe["filename"] = a.filename
+    if probe.get("over_limit"):
+        bid, mid = _bigfile_ask(cid, url, a.filename, caption, probe)
+        out({"ok": True, "needs_choice": True, "bigfile_id": bid,
+             "bytes": probe.get("bytes"),
+             "split_feasible": bool(probe.get("split_feasible")),
+             "question_message_id": mid, "downloaded": False,
+             "ack": _run_ack(plan),
+             "note": "Over 2000 MB: owner asked in Persian before "
+                     "any local download; handle the "
+                     "opt:bigfile:<choice>:<id> callback with "
+                     "bigfile-choice. Do NOT download it now."})
+        return
+    out({"ok": True, "needs_choice": False,
+         "bytes": probe.get("bytes"),
+         "filename": probe.get("filename"),
+         "over_limit": False, "source": probe.get("source"),
+         "ack": _run_ack(plan),
+         "note": "Under the 2000 MB cap: download it yourself into "
+                 "~/workspace/downloads/ and send with send-video "
+                 "(video) or send-document --delete-after-send "
+                 "--status-task-id <update_id>:work."})
+
+
 def cmd_bigfile_choice(a):
     """Handle the owner's tap on the >2GB choice buttons."""
     cid, _ = _require_owner_private_chat(a.chat_id)
@@ -5755,15 +6323,29 @@ def cmd_bigfile_choice(a):
              "ack": _run_ack(plan)})
         return
     if a.choice == "self":
-        api("sendMessage", {"chat_id": cid, "text":
-            "حاجی، لینک مستقیم دانلود:\n" + rec["url"]}, retry=False)
+        if rec.get("url"):
+            text = "حاجی، لینک مستقیم دانلود:\n" + rec["url"]
+        else:
+            text = ("حاجی، فایل روی همین سیستم مونده و چیزی فرستاده "
+                    "نشد؛ خودت می‌تونی برش داری: " + str(rec.get("name")))
+        api("sendMessage", {"chat_id": cid, "text": text}, retry=False)
         out({"ok": True, "choice": "self", "downloaded": False,
              "ack": _run_ack(plan)})
         return
-    # split: gateway downloads once, sends <2GB parts in order
-    op = f"fetch-send:bigfile:{a.id}"
-    res = _gateway_fetch_send(cid, rec["url"], rec.get("filename"),
-                              rec.get("caption"), op, split=True)
+    # split: local file -> upload <2GB parts in order from disk (no
+    # re-download); URL -> gateway downloads once, sends parts.
+    if rec.get("local_path"):
+        res = _send_local_split(cid, rec,
+                                getattr(a, "status_task_id", None))
+    else:
+        op = f"fetch-send:bigfile:{a.id}"
+        _maybe_warn_gateway_lag(cid)
+        with _large_send_lock(getattr(a, "status_task_id", None)):
+            res = _gateway_fetch_send(
+                cid, rec["url"], rec.get("filename"),
+                rec.get("caption"), op,
+                status_task_id=getattr(a, "status_task_id", None),
+                split=True)
     api("sendMessage", {"chat_id": cid, "text":
         "حاجی، همهٔ قسمت‌ها به ترتیب فرستاده شد ✅\n"
         "برای چسباندن: همه رو دانلود کن و به ترتیب کنار هم بذار؛ "
@@ -5829,10 +6411,12 @@ def cmd_fetch_send(a):
                      "callback with bigfile-choice."})
         return
     _ledger_begin(operation_id, "fetch-send", op_payload)
+    _maybe_warn_gateway_lag(cid)
     try:
-        res = _gateway_fetch_send(
-            cid, url, a.filename, caption, operation_id,
-            status_task_id=getattr(a, "status_task_id", None))
+        with _large_send_lock(getattr(a, "status_task_id", None)):
+            res = _gateway_fetch_send(
+                cid, url, a.filename, caption, operation_id,
+                status_task_id=getattr(a, "status_task_id", None))
     except CliError as exc:
         if exc.extra.get("error_code") is not None or exc.code in (2, 5):
             _ledger_forget(operation_id)
@@ -5841,6 +6425,9 @@ def cmd_fetch_send(a):
               "message_id": res.get("message_id"),
               "bytes": res.get("bytes"),
               "filename": res.get("filename"),
+              "sent_as": res.get("sent_as"),
+              "video_fallback_reason":
+                  res.get("video_fallback_reason"),
               "duplicate": bool(res.get("duplicate"))}
     _ledger_complete(operation_id, result)
     result["ack"] = _run_ack(plan)
@@ -8559,11 +9146,18 @@ def cmd_file_bot(a):
             health = {"ok": False, "error": scrub(exc)}
     with state_lock():
         st = load_state()
+    gw_v = _version_tuple((health or {}).get("version"))
+    lag = bool(gw_v and _version_tuple(VERSION)
+               and gw_v < _version_tuple(VERSION))
     out({"ok": bool(url and health and health.get("ok")), "bot": "file",
          "endpoint": url, "secret_stored": bool(secret),
          "credential": credential,
          "paired_chats": len(st.get("allowed_chats") or []),
-         "health": health})
+         "health": health, "skill_version": VERSION,
+         "gateway_version": (health or {}).get("version"),
+         "gateway_lag": lag,
+         "gateway_lag_warning_fa":
+             _gateway_lag_warning_fa(health) if lag else None})
 
 
 def cmd_doctor(a):
@@ -8646,8 +9240,27 @@ def cmd_doctor(a):
             add(f"relay version ({relay['name']})", False,
                 f"unreachable: {scrub(exc)}")
         relay_versions.append(entry)
+    gateway_version = None
+    gateway_lag = False
+    _gw_url, _gw_sec, _gw_cred = _file_gateway_config()
+    if _gw_url:
+        health, gateway_lag = _gateway_health()
+        gateway_version = (health or {}).get("version")
+        add("file gateway version", True,
+            (f"gateway {gateway_version} vs skill {VERSION}"
+             + (" — LAG: update file-gateway.py on the file server "
+                "(references/file-bot.md); chunked/resumable upload, "
+                "large-send queue and video send stay inactive "
+                "until then" if gateway_lag else ""))
+            if gateway_version else
+            "gateway unreachable or reports no version (update it)")
     ok = all(c["ok"] for c in checks)
     out({"ok": ok, "version": VERSION, "relay_versions": relay_versions,
+         "gateway_version": gateway_version,
+         "gateway_lag": gateway_lag,
+         "gateway_lag_warning_fa":
+             _gateway_lag_warning_fa({"version": gateway_version})
+             if gateway_lag else None,
          "checks": checks})
     if not ok:
         sys.exit(5)
@@ -12909,6 +13522,125 @@ def cmd_stop(a):
          "next": "Disable the watchdog hook now."})
 
 
+def _bot_state_dir(bot):
+    base = primary_state_dir()
+    if bot == "file":
+        return os.path.join(base, "bots", "file")
+    return base
+
+
+def _watch_pid_in(sdir, bot):
+    try:
+        with open(os.path.join(sdir, "watchman.pid")) as fh:
+            pid = int(fh.read().strip())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmd = fh.read()
+        if b"telegram.py" not in cmd or b"watch" not in cmd:
+            return None
+        if bot == "file" and b"file" not in cmd:
+            return None
+        if bot == "main" and b"--bot" in cmd:
+            return None
+    except OSError:
+        pass
+    return pid
+
+
+def cmd_watchmen_ensure(a):
+    """Restart/verify BOTH watchmen reliably (install flow, v3.9.12).
+
+    Root cause of «watchmen stopped during install, سلام unanswered»:
+    the install stopped the watchmen and the restart was a manual,
+    unverified step. This command is the one install step: with
+    --restart it stops both, clears stopped markers, spawns both
+    detached, and only reports ok when BOTH pids are alive with a
+    fresh alive/heartbeat file. Without --restart it starts only
+    missing watchmen and never revives an intentional /stop."""
+    require_confirm(a, {"action": "watchmen-ensure",
+                        "restart": bool(a.restart)})
+    bots = ["main"]
+    file_dir = _bot_state_dir("file")
+    gw_url, _sec, _cred = _file_gateway_config()
+    if gw_url or os.path.isfile(os.path.join(file_dir, "state.json")):
+        bots.append("file")
+    skill_bin = os.path.join(_skill_dir(), "bin", "telegram.py")
+    results = {}
+    for bot in bots:
+        sdir = _bot_state_dir(bot)
+        os.makedirs(sdir, mode=0o700, exist_ok=True)
+        pid = _watch_pid_in(sdir, bot)
+        stopped = os.path.exists(os.path.join(sdir, "watchman.stopped"))
+        action = "already-running"
+        if a.restart and pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            for _ in range(50):
+                if _watch_pid_in(sdir, bot) != pid:
+                    break
+                time.sleep(0.1)
+            pid = _watch_pid_in(sdir, bot)
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                time.sleep(0.5)
+            pid = None
+            action = "restarted"
+        if pid is None:
+            if stopped and not a.restart:
+                results[bot] = {"running": False, "pid": None,
+                                "action": "intentionally-stopped",
+                                "stopped_marker": True}
+                continue
+            _unlink(os.path.join(sdir, "watchman.stopped"))
+            argv = [sys.executable, skill_bin]
+            if bot == "file":
+                argv += ["--bot", "file"]
+            argv.append("watch")
+            log_fh = open(os.path.join(sdir, "watchman.log"), "ab")
+            proc = subprocess.Popen(
+                argv, cwd=_skill_dir(), stdin=subprocess.DEVNULL,
+                stdout=log_fh, stderr=log_fh, start_new_session=True)
+            log_fh.close()
+            if action == "already-running":
+                action = "started"
+            deadline = time.time() + 25
+            pid = None
+            while time.time() < deadline:
+                pid = _watch_pid_in(sdir, bot)
+                alive_age = _age(os.path.join(sdir, "watchman.alive"))
+                hb_age = _age(os.path.join(sdir, "watchman.heartbeat"))
+                fresh = (alive_age is not None and alive_age < 30) \
+                    or (hb_age is not None and hb_age < 30)
+                if pid and fresh:
+                    break
+                if proc.poll() is not None and not pid:
+                    break
+                time.sleep(0.5)
+        alive_age = _age(os.path.join(sdir, "watchman.alive"))
+        hb_age = _age(os.path.join(sdir, "watchman.heartbeat"))
+        results[bot] = {
+            "running": pid is not None, "pid": pid, "action": action,
+            "heartbeat_age_s": hb_age, "alive_age_s": alive_age,
+            "stopped_marker": os.path.exists(
+                os.path.join(sdir, "watchman.stopped"))}
+    ok = all(r["running"] for r in results.values())
+    out({"ok": ok, "version": VERSION, "watchmen": results,
+         "note": ("Both watchmen verified running." if ok else
+                  "A watchman is NOT running: do not report the "
+                  "install/update as done; check watchman.log in "
+                  "its state dir and retry watchmen-ensure.")})
+    if not ok:
+        sys.exit(5)
+
+
 def cmd_status(a):
     info = gather_status()
     info["ok"] = True
@@ -12956,15 +13688,15 @@ def _decide_hook(now, dry, reset):
         # A live watchman process is never a restart failure, even if
         # its heartbeat file is momentarily stale (long poll / wake
         # hand-over). Counting it killed the hook during normal work.
+        # Alive-but-erroring (fresh alive file + recorded errors) is
+        # reported distinctly: Telegram unreachable, retrying.
         hs["failures"] = 0
         hs["last_wake"] = 0
+        alive = _age(spath("watchman.alive"), now)
+        if alive is not None and alive < HB_STALE:
+            return done("silent", "alive-erroring", age=age,
+                        alive_age=alive)
         return done("silent", "watchman-alive", age=age)
-    alive = _age(spath("watchman.alive"), now)
-    if alive is not None and alive < HB_STALE and _watch_pid() is not None:
-        # Telegram is unreachable but the watchman is alive and retrying;
-        # restarting it would not help. It keeps retrying transient outages
-        # (unless a non-zero max_errors limit is hit or a permanent error occurs).
-        return done("silent", "alive-erroring", age=age, alive_age=alive)
     hs["restarts"] = [t for t in hs["restarts"] if t >= now - 3600]
     if hs["last_wake"] > 0 and now - hs["last_wake"] < HOOK_COOLDOWN:
         return done("silent", "restart-cooldown", age=age)
@@ -16789,6 +17521,12 @@ def build_parser():
         sp.add_argument("--url")
         sp.add_argument("--delete-after-send", action="store_true",
                         help="delete spool file after confirmed send")
+        sp.add_argument("--status-task-id",
+                        help="live status task id for upload % labels")
+        if name == "send-document":
+            sp.add_argument("--as-document", action="store_true",
+                            help="large video stays a document "
+                                 "(default: sent as video)")
         if name != "send-sticker":
             sp.add_argument("--caption")
         if name in ("send-video", "send-audio", "send-voice",
@@ -16846,6 +17584,16 @@ def build_parser():
     sp.add_argument("--id", required=True)
     sp.add_argument("--choice", choices=["split", "no", "self"],
                     required=True)
+    sp.add_argument("--status-task-id",
+                    help="live status task id for progress labels")
+
+    sp = add("url-probe", cmd_url_probe,
+             "check a URL file size BEFORE downloading it locally; "
+             "over 2GB asks split/no/self in Persian (owner private)")
+    chat(sp); extras(sp); confirm(sp); operation(sp)
+    sp.add_argument("--url", required=True)
+    sp.add_argument("--filename")
+    sp.add_argument("--caption")
 
     sp = add("send-rich", cmd_send_rich,
              "send a rich message (tables/headings; only where needed)")
@@ -17003,6 +17751,13 @@ def build_parser():
     sp.add_argument("--ids", default=None, metavar="ID,ID")
     add("stop", cmd_stop, "stop the watchman; the watchdog stays quiet")
     add("status", cmd_status, "watchman, session and hook status")
+    sp = add("watchmen-ensure", cmd_watchmen_ensure,
+             "start/restart BOTH watchmen and verify both running "
+             "(install/update flow)")
+    confirm(sp)
+    sp.add_argument("--restart", action="store_true",
+                    help="stop both first, clear stopped markers, "
+                         "spawn both, verify pids + fresh heartbeat")
     sp = add("hook-check", cmd_hook_check, "watchdog decision (used by the hook script)")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--reset", action="store_true", help="clear restart counters")

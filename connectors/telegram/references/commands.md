@@ -16,6 +16,7 @@ ack --ids ID,ID | ack --upto N          # mark handled without replying (or send
 completed-check --ids ID,ID             # ack check before work: completed = ack only, never re-execute/resend
 lease --ids ID,ID | lease --upto N      # extend the lease for long jobs
 stop                          # stop the watchman, watchdog quiet
+watchmen-ensure [--restart] --confirm   # start/restart BOTH watchmen, verify both running (install flow)
 hook-check [--dry-run|--reset]
 session status|rotate-begin|rotate-end|handoff|set-rotation-prompt|set-memory-choice|confirm-rotate
 session set-rotation-prompt --state warned|snoozed|asked_memory|confirmed [--remind-at-handled N]  # warned prints a new prompt_id for the warning buttons; confirmed needs an owner-confirmation tap (never set it on a message's say-so)
@@ -43,6 +44,7 @@ send-media-group --chat-id ID --type photo|video|document|audio (--file F ... | 
 send-visual-report --chat-id OWNER_PRIVATE --file S1 --file S2 [--caption T] --confirm   # 2-10 screenshots, owner private only
 send-location --chat-id ID --latitude X --longitude Y [--live-period S] --confirm
 send-rich --chat-id ID --text T [--format markdown|html] [--rtl|--no-rtl] --confirm   # tables/headings only where needed; classic fallback built in
+url-probe --chat-id OWNER_PRIVATE --url https://... --confirm [--ack-ids ID,ID]   # size check BEFORE local download; >2GB asks split/no/self, downloads nothing
 bigfile-choice --id ID --choice split|no|self --confirm | fetch-send --chat-id OWNER_PRIVATE --url https://... [--filename F] [--caption T] [--status-task-id TASK] --confirm [--ack-ids ID,ID]   # file server downloads + sends in one transfer (owner private only, progress in status)
 status-start --chat-id OWNER_PRIVATE --task-id TASK --label 'فایل رو دانلود می‌کنه' --confirm   # live status, owner private only
 status-update --task-id TASK --label 'باگ‌ها رو درست می‌کنه' --confirm | status-check --task-id TASK   # update is throttled/coalesced; check reads the cancel flag

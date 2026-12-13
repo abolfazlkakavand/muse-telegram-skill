@@ -108,7 +108,7 @@ cloud).**
 
 ```sh
 cd ~
-git clone https://github.com/abolfazlmsr/muse-telegram-skill.git browser-relay   # main branch: current relay; `git pull` updates it
+git clone https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay   # main branch: current relay; `git pull` updates it
 cd browser-relay/connectors/telegram/server-relay
 npm install
 ```
