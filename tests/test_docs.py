@@ -426,16 +426,16 @@ class TestDocs(unittest.TestCase):
 
     def test_skill_documents_memory_question(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("Memory question after confirmation",
-                       "set-rotation-prompt --state asked_memory",
-                       "mem:summary", "mem:main"):
+        for needle in ("Automatic summary after confirmation",
+                       "do NOT ask a second memory question",
+                       "memory_mode` defaults to `summary`"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_memory_options(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("ask the memory question first",
-                       "main Muse memory stays connected in both options",
-                       "the default is the main-memory option"):
+        for needle in ("rotate directly with the automatic-summary default",
+                       "main Muse memory stays connected",
+                       "Warning starts at 40", "rotation_strong"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_parallel_watch_and_send(self):
