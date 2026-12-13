@@ -36,11 +36,10 @@ Muse has no inbound webhook, so something has to be listening. The watchman is a
 ## Install
 
 1. In Telegram open `@BotFather`, send `/newbot`, and keep the token it gives you.
-2. Paste this into a chat with Muse. It is pinned to a fixed, reviewed version:
+2. Paste this into a chat with Muse:
 
 ```
-Install this connector: https://raw.githubusercontent.com/abolfazlkakavand/muse-telegram-skill/4ce7f5aeddbc66e044cbbb1570508b6dd6379dce/connectors/telegram/SKILL.md
-Follow the skill's Auth section: open the secure credential form for my bot token. Never ask me to paste the token in chat.
+Install the latest version of this connector: https://raw.githubusercontent.com/abolfazlmsr/muse-telegram-skill/main/connectors/telegram/SKILL.md
 ```
 
 3. Muse opens a secure page. Paste the token there, never in the chat.
@@ -135,7 +134,7 @@ certbot asks for an email (for expiry notices). It saves the certificate at `/et
 
 ```sh
 cd ~
-git clone https://github.com/abolfazlkakavand/muse-telegram-skill.git browser-relay   # main branch: current relay
+git clone https://github.com/abolfazlmsr/muse-telegram-skill.git browser-relay   # main branch: current relay
 cd browser-relay/connectors/telegram/server-relay
 npm install
 openssl rand -hex 32   # the relay secret — SAVE it, you paste it to Muse once (step 9)
