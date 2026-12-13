@@ -347,7 +347,10 @@ class TestUpdateNotify(UpdateBase):
             self.assertFalse(report["update_available"], version)
             self.assertFalse(report["notified"], version)
             self.assertEqual(self.fake.sent, [], version)
-        report = self.check(version="3.9.3")
+        # A release one patch newer than the running version (derived,
+        # so this never goes stale on a version bump).
+        major, minor, patch = (int(x) for x in tg.VERSION.split("."))
+        report = self.check(version=f"{major}.{minor}.{patch + 1}")
         self.assertTrue(report["update_available"])  # newer release
 
     def test_daily_gate_skips_second_check(self):

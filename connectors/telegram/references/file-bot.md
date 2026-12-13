@@ -78,3 +78,21 @@ via the main bot (same numeric chat id, different conversation).
 
 Bot-to-bot communication mode is NOT needed: coordination is in Muse,
 the bots never message each other. Do not enable it (loop surface).
+
+## Updating the gateway on the server (owner)
+When a release changes `bin/file-gateway.py` (e.g. v3.9.4 added the
+missing `deleteMyCommands`, `editMessageReplyMarkup` and `leaveChat`
+methods to its allowlist — without them the file bot's menu sync fails
+with `set_commands_failed`), update the copy on the file-bot server;
+installing the skill alone does not change the server. From the repo
+checkout on that server:
+
+```bash
+git pull
+sudo cp connectors/telegram/bin/file-gateway.py /usr/local/bin/file-gateway.py
+sudo chmod 755 /usr/local/bin/file-gateway.py
+sudo systemctl restart muse-file-gateway
+sudo systemctl status muse-file-gateway --no-pager
+```
+
+No secret is re-entered and `telegram-bot-api` is not restarted.
