@@ -149,13 +149,14 @@ import { createAuthLimiter, isTokenExpired } from "./lib/auth.js";
 import { verifyInitData } from "./lib/initdata.js";
 import { blankPanel, applyPanelPush, authorizePanel,
   requestPanelRefresh, panelRefreshStatus } from "./lib/panel.js";
+import { createDownloads } from "./lib/downloads.js";
 import { assertSafeNavigationUrl, isBlockedIp, resolveHost, pinnedLookupFor } from "./lib/ssrf.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.8.9";
+const RELAY_VERSION = "3.9.0";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -347,6 +348,37 @@ if (INITDATA_REQUIRED && !/^[0-9a-fA-F]{64}$/.test(INITDATA_SECRET)) {
 // Memory only — a relay restart clears it and the next skill push
 // (on /panel, or the watchman's periodic refresh) restores it.
 const panelState = blankPanel();
+// Browser downloads: GUID-named spool, caps + TTL prune (lib/downloads.js).
+// DOWNLOAD_DIR enables it; behavior is set on a dedicated browser CDP
+// socket so closing a viewer session never detaches it.
+const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR || "";
+const downloads = createDownloads({ dir: DOWNLOAD_DIR || undefined });
+let downloadCdp = null;
+async function ensureDownloadBehavior() {
+  if (!DOWNLOAD_DIR || downloadCdp) return !!downloadCdp;
+  try {
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true, mode: 0o700 });
+    const v = await (await fetch(
+      `http://127.0.0.1:${CHROME_PORT}/json/version`)).json();
+    const cdp = new Cdp(v.webSocketDebuggerUrl);
+    await cdp.connect();
+    cdp.on("Browser.downloadWillBegin", (e) =>
+      downloads.willBegin(e.guid, e.suggestedFilename));
+    cdp.on("Browser.downloadProgress", (e) => {
+      downloads.progress(e.guid, e.receivedBytes, e.totalBytes,
+        e.state, e.filePath);
+      if (downloads.overCap(e.guid)) {
+        cdp.send("Browser.cancelDownload", { guid: e.guid }).catch(() => {});
+      }
+    });
+    cdp.onClose = () => { downloadCdp = null; };
+    await cdp.send("Browser.setDownloadBehavior", {
+      behavior: "allowAndName", downloadPath: DOWNLOAD_DIR,
+      eventsEnabled: true });
+    downloadCdp = cdp;
+    return true;
+  } catch { return false; }
+}
 
 // The browser must never be sent to the relay's own host (its own
 // services live there). Hostnames that fail the SSRF check below are
@@ -4060,6 +4092,34 @@ async function handleApi(req, res) {
       sendJson(res, 400, { error: err.message });
       return;
     }
+  }
+
+  // Browser downloads (Bearer-authenticated above): list, stream a
+  // completed file, delete after confirmed Telegram delivery.
+  if (url.pathname === "/downloads" && req.method === "GET") {
+    const supported = await ensureDownloadBehavior();
+    downloads.prune();
+    sendJson(res, 200, { ok: true, supported,
+      downloads: downloads.list() });
+    return;
+  }
+  const dlMatch = url.pathname.match(/^\/downloads\/([A-Za-z0-9-]{8,64})(\/content)?$/);
+  if (dlMatch && req.method === "GET" && dlMatch[2]) {
+    const it = downloads.get(dlMatch[1]);
+    if (!it || it.state !== "completed" || !it.filePath ||
+        !fs.existsSync(it.filePath)) {
+      sendJson(res, 404, { error: "download_not_ready" }); return;
+    }
+    const st = fs.statSync(it.filePath);
+    res.writeHead(200, { "Content-Type": "application/octet-stream",
+      "Content-Length": st.size,
+      "X-Download-Name": encodeURIComponent(it.name) });
+    fs.createReadStream(it.filePath).pipe(res);
+    return;
+  }
+  if (dlMatch && req.method === "DELETE" && !dlMatch[2]) {
+    sendJson(res, 200, { ok: true, deleted: downloads.remove(dlMatch[1]) });
+    return;
   }
 
   // POST /panel/snapshot — the skill pushes the dashboard snapshot

@@ -1,0 +1,61 @@
+# File bot (second bot, large files)
+
+The second bot is a FULL bot, exactly like the main one — chat, commands,
+menus, groups — not file-only. Both bots wake the same Muse chat; every
+wake carries `bot: main|file`, and replies/acks for the file bot MUST use
+`python3 bin/telegram.py --bot file <command>`. Forgetting the flag sends
+via the main bot (same numeric chat id, different conversation).
+
+## Architecture
+- Main bot: cloud `api.telegram.org`, state `telegram-state/`.
+- File bot: local Bot API server (`--local`, 2000 MB upload, unlimited
+  download) on the owner's Sweden server, bound to 127.0.0.1:8081 —
+  never world-open. A secret gateway (`bin/file-gateway.py`) holds the
+  bot token server-side (0600 env) and exposes HTTPS :2053 (nginx TLS,
+  domain DNS-only, never proxied — proxy upload caps break big files).
+  Muse authenticates with a Bearer secret; the token never reaches
+  Muse, chat, or logs. State: `telegram-state/bots/file/` (own pairing,
+  inbox, menus, ledger). Memory is shared with the main bot.
+- Role gates: schedules/alarms, update check/notify, panel tick and
+  usage alerts run on the MAIN bot only, so nothing double-fires.
+  `/stop` in the file chat stops only the file bot.
+- Browser/panel on the second bot: run a SECOND relay instance on the
+  Sweden server (own origin/subdomain, secret, Chrome profile, panel) —
+  never share the main relay (panel/initData would mix) and never add a
+  second Chrome to the main server (pressure). Downloads on Sweden send
+  directly; downloads on the main browser transfer main → Sweden → file
+  bot, then delete from both after confirmed send.
+
+## Routing (exact)
+- ≤50 MB: main bot (cloud), unchanged.
+- >50 MB document: file bot via gateway, streaming upload, only if the
+  owner is paired in the file bot; caption ok, reply/buttons rejected
+  with a clear error. Result records `via_bot: file`.
+- >50 MB and file bot not configured/paired: visible Persian error in
+  chat — never silent, never split without asking.
+- `--delete-after-send`: deletes the spool file (browser-downloads/ or
+  downloads/) only after Telegram confirms; failure keeps the file.
+  Gateway deletes downloaded files after streaming them to Muse, and a
+  daily prune removes undelivered leftovers. Disk never fills.
+- Download: main bot 20 MB cloud cap; file bot up to 2000 MB via gateway.
+
+## Setup (owner, phone-friendly)
+1. BotFather: `/newbot`, name + username, then open the bot and press
+   Start once. Token goes ONLY into the Sweden setup prompt — never chat.
+2. Cloudflare: A record for the domain → Sweden IP, DNS-only (grey).
+3. On Sweden (SSH): run `hooks/file-bot-setup.sh`; it asks api_id,
+   api_hash, bot token, gateway secret, owner chat id interactively.
+4. Before first local login, `logOut` the file bot on the cloud (the
+   gateway allowlists it once running; a fresh bot that never polled
+   cloud still needs logOut before local use). After logOut it cannot
+   return to cloud for 10 minutes. Never poll cloud + local together.
+5. In Muse: `telegram.py --bot file file-bot setup --endpoint
+   https://abolmsrp.cv:2053` with the gateway secret on stdin, then
+   `--bot file doctor`, `--bot file pair`, pair the owner chat, then
+   start the second watchman: `--bot file watch` (background). Both
+   watchmen run at once; the watchdog hook must check both state dirs.
+6. Live test: chat both bots, >50 MB document, >20 MB download,
+   browser download auto-send + delete, stop-one-not-other.
+
+Bot-to-bot communication mode is NOT needed: coordination is in Muse,
+the bots never message each other. Do not enable it (loop surface).

@@ -95,7 +95,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.8.9"
+VERSION = "3.9.0"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -118,6 +118,8 @@ MEDIA_MAX = 50 * 1024 * 1024
 RICH_MAX_CHARS = 32768       # UTF-8 characters, Telegram rich-message limit
 RICH_MAX_BLOCKS = 500        # including nested blocks/list items/table rows
 DOWNLOAD_MAX = 20 * 1024 * 1024
+FILE_BOT_MAX = 2000 * 1000 * 1000  # local Bot API upload cap (2000 MB)
+BOT_NAME = "main"  # set by --bot before the subcommand
 DOWNLOAD_KEEP_SECONDS = 7 * 24 * 3600
 DOWNLOADS_TOTAL_MAX = 200 * 1024 * 1024
 PAIR_TTL = 600
@@ -650,9 +652,131 @@ def _multipart_files(fields, files):
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
+# --------------------------------------------------------------------------
+# file bot gateway transport (Sweden local Bot API behind secret gateway)
+# --------------------------------------------------------------------------
+def _file_gateway_config():
+    """(url, secret) from the file bot's own state config, or (None, None).
+    The secret is read here and sent as a Bearer header; never printed."""
+    path = os.path.join(primary_state_dir(), "bots", "file", "state.json")
+    try:
+        with open(path) as fh:
+            st = json.load(fh)
+        c = st.get("config") or {}
+        url, secret = c.get("file_gateway_url"), c.get("file_gateway_secret")
+        if _valid_relay_url(url) and isinstance(secret, str) and secret:
+            return url.rstrip("/"), secret
+    except Exception:
+        pass
+    return None, None
+
+
+def _gateway_open(req, timeout):
+    # Reuse relay opener (egress proxy + keep-alive, no redirects).
+    return _relay_opener().open(req, timeout=timeout)
+
+
+def _gateway_api(method, params=None, *, timeout=60.0, multipart=None,
+                 multipart_files=None):
+    url, secret = _file_gateway_config()
+    if not url:
+        raise CliError("ربات فایل وصل نیست؛ اول راه‌اندازی‌اش کن.", 5,
+                       hint="Run: telegram.py --bot file file-bot setup")
+    if multipart_files:
+        data, ctype = _multipart_files(params or {}, multipart_files)
+    elif multipart:
+        data, ctype = _multipart(params or {}, *multipart)
+    else:
+        data, ctype = json.dumps(params or {}).encode(), "application/json"
+    req = urllib.request.Request(
+        url + "/api/" + method, data=data, method="POST",
+        headers={"Content-Type": ctype,
+                 "Authorization": "Bearer " + secret,
+                 "User-Agent": _RELAY_USER_AGENT})
+    try:
+        with _gateway_open(req, timeout) as resp:
+            result = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        try:
+            result = json.loads(exc.read().decode("utf-8", "replace"))
+        except Exception:
+            raise CliError(f"gateway HTTP {exc.code}", 1)
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
+    if isinstance(result, dict) and result.get("ok"):
+        return result.get("result")
+    desc = scrub((result or {}).get("description", "gateway error"))
+    raise CliError(f"telegram error {(result or {}).get('error_code')}: {desc}",
+                   1, extra={"error_code": (result or {}).get("error_code")})
+
+
+class _MultipartStream:
+    """Readable multipart body streaming the file from disk (no RAM copy)."""
+    def __init__(self, head, fh, tail):
+        self._parts = [head, fh, tail]; self._i = 0
+    def read(self, size=-1):
+        while self._i < len(self._parts):
+            part = self._parts[self._i]
+            data = part.read(size) if hasattr(part, "read") else part[:size] if size > 0 else part
+            if hasattr(part, "read"):
+                if data: return data
+            else:
+                if size > 0 and len(part) > size:
+                    self._parts[self._i] = part[size:]; return data
+                if part:
+                    self._i += 1; return part
+            self._i += 1
+        return b""
+
+
+def _gateway_send_file(method, fields, field, path, filename, timeout=3600.0):
+    url, secret = _file_gateway_config()
+    if not url:
+        raise CliError("ربات فایل وصل نیست؛ فایل بزرگ فرستاده نشد.", 5)
+    boundary = "----muse-" + uuid.uuid4().hex
+    head = b""
+    for k, v in fields.items():
+        if v is None: continue
+        head += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f'name="{k}"\r\n\r\n{v}\r\n').encode()
+    safe = _clean_filename(filename)
+    ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    head += (f"--{boundary}\r\nContent-Disposition: form-data; "
+             f'name="{field}"; filename="{safe}"\r\n'
+             f"Content-Type: {ctype}\r\n\r\n").encode()
+    tail = f"\r\n--{boundary}--\r\n".encode()
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        body = _MultipartStream(head, fh, tail)
+        req = urllib.request.Request(
+            url + "/api/" + method, data=body, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                     "Content-Length": str(len(head) + size + len(tail)),
+                     "Authorization": "Bearer " + secret,
+                     "User-Agent": _RELAY_USER_AGENT})
+        try:
+            with _gateway_open(req, timeout) as resp:
+                result = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            try: result = json.loads(exc.read().decode("utf-8", "replace"))
+            except Exception: raise CliError(f"gateway HTTP {exc.code}", 1)
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
+    if isinstance(result, dict) and result.get("ok"):
+        return result.get("result")
+    desc = scrub((result or {}).get("description", "gateway error"))
+    raise CliError(f"telegram error {(result or {}).get('error_code')}: {desc}",
+                   1, extra={"error_code": (result or {}).get("error_code")})
+
+
+
 def api(method, params=None, *, timeout=30.0, multipart=None,
         multipart_files=None, retry=True):
     """Call a Bot API method and return its `result`."""
+    if BOT_NAME == "file":
+        return _gateway_api(method, params, timeout=timeout,
+                            multipart=multipart,
+                            multipart_files=multipart_files)
     url = _url("bot", method)
     if multipart_files:
         data, ctype = _multipart_files(params or {}, multipart_files)
@@ -735,10 +859,17 @@ def _ensure_private_dir(path):
     return path
 
 
-def state_dir():
+def primary_state_dir():
     p = os.environ.get("TELEGRAM_SKILL_HOME") or os.path.expanduser(
         "~/workspace/telegram-state")
     return _ensure_private_dir(p)
+
+
+def state_dir():
+    base = primary_state_dir()
+    if BOT_NAME == "file":
+        return _ensure_private_dir(os.path.join(base, "bots", "file"))
+    return base
 
 
 @contextmanager
@@ -1169,6 +1300,18 @@ def _normalize_config(raw_cfg, issues):
                 clean_cfg[k] = relays
             else:
                 issues.append("config.relays")
+        elif k == "file_gateway_url":
+            if v is None:
+                clean_cfg[k] = None
+            elif _valid_relay_url(v):
+                clean_cfg[k] = v.strip()
+            else:
+                issues.append("config.file_gateway_url")
+        elif k == "file_gateway_secret":
+            if v is None or (isinstance(v, str) and 16 <= len(v) <= 512):
+                clean_cfg[k] = v
+            else:
+                issues.append("config.file_gateway_secret")
         elif k == "relay_url":
             if v is None:
                 clean_cfg[k] = None
@@ -4854,8 +4997,84 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
         preview = {"action": method, "chat_id": cid, "url": a.url,
                    "caption": caption}
     else:
-        real = safe_file(a.file, max_bytes)
+        cap = FILE_BOT_MAX if method == "sendDocument" else max_bytes
+        real = safe_file(a.file, cap)
         _check_media_ext(real, exts, what)
+        fsize = os.path.getsize(real)
+        if fsize > max_bytes:
+            # Large file: exact routing, never silent.
+            url, _sec = _file_gateway_config()
+            if method != "sendDocument":
+                raise CliError(
+                    "این فایل بالای ۵۰ مگابایت است و فقط به‌صورت سند "
+                    "(send-document) با ربات فایل فرستاده می‌شود.", 2)
+            if not url:
+                raise CliError(
+                    "فایل بالای ۵۰ مگابایت است و ربات فایل به سرور وصل "
+                    "نیست؛ سرور را وصل کن یا ربات فایل بساز.", 5)
+            if a.reply_to or a.thread_id or markup:
+                raise CliError(
+                    "فایل بزرگ از چت ربات فایل می‌رود؛ ریپلای/دکمهٔ "
+                    "چت اصلی رویش نمی‌نشیند. بدون آن‌ها بفرست.", 2)
+            # Owner must be paired in the file bot too (same chat id).
+            try:
+                with open(os.path.join(primary_state_dir(), "bots", "file",
+                                       "state.json")) as fh:
+                    fst = json.load(fh)
+            except Exception:
+                fst = {}
+            if cid not in (fst.get("allowed_chats") or []):
+                raise CliError(
+                    "اول ربات فایل را استارت و جفت کن تا فایل بزرگ "
+                    "به چتش برسد.", 5)
+            h = hashlib.sha256()
+            with open(real, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+            source = {"file": os.path.basename(real), "bytes": fsize,
+                      "sha256": h.hexdigest(), "via_bot": "file"}
+            preview = {"action": method, "chat_id": cid, "via_bot": "file",
+                       "file": os.path.basename(real), "bytes": fsize,
+                       "caption": caption}
+            op_payload = {"chat_id": cid, "method": method, "source": source,
+                          "caption": caption, "via_bot": "file"}
+            operation_id = _validate_operation_id(
+                getattr(a, "operation_id", None))
+            done = _ledger_completed(operation_id, method, op_payload)
+            if done:
+                ack = _run_ack(plan)
+                out({"ok": True, "chat_id": cid, "via_bot": "file",
+                     "message_id": done["result"].get("message_id"),
+                     "ack": ack, "duplicate": True})
+                return
+            require_confirm(a, preview)
+            _ledger_begin(operation_id, method, op_payload)
+            form = {k: (json.dumps(v) if isinstance(v, dict)
+                        else ("true" if v is True else v))
+                    for k, v in fields.items() if v is not None}
+            try:
+                res = _gateway_send_file(method, form, field, real,
+                                         os.path.basename(real))
+            except CliError as exc:
+                if exc.extra.get("error_code") is not None:
+                    _ledger_forget(operation_id)
+                raise
+            _ledger_complete(operation_id,
+                             {"message_id": res.get("message_id")})
+            deleted = False
+            if getattr(a, "delete_after_send", False):
+                spool = os.path.realpath(os.path.join(
+                    os.environ.get("TELEGRAM_SKILL_FILES_ROOT")
+                    or os.path.expanduser("~/workspace"),
+                    "browser-downloads"))
+                dl = os.path.realpath(os.path.join(state_dir(), "downloads"))
+                if real.startswith(spool + os.sep) or real.startswith(dl + os.sep):
+                    _cleanup(real); deleted = not os.path.exists(real)
+            ack = _run_ack(plan)
+            out({"ok": True, "chat_id": cid, "via_bot": "file",
+                 "message_id": res.get("message_id"), "bytes": fsize,
+                 "deleted_after_send": deleted, "ack": ack})
+            return
         with open(real, "rb") as fh:
             content = fh.read()
         source = {"file": os.path.basename(real), "bytes": len(content),
@@ -7084,6 +7303,40 @@ def _prune_downloads(ddir):
         _cleanup(old[2])
 
 
+def _download_via_gateway(a, info, cap):
+    url, secret = _file_gateway_config()
+    if not url:
+        raise CliError("ربات فایل وصل نیست.", 5)
+    ddir = _ensure_private_dir(os.path.join(state_dir(), "downloads"))
+    base = re.sub(r"[^A-Za-z0-9._-]", "_",
+                  str(info.get("file_name") or "file"))[:80] or "file"
+    dest = os.path.join(ddir, f"{int(time.time())}_{secrets.token_hex(4)}_{base}")
+    req = urllib.request.Request(
+        url + "/file/" + urllib.parse.quote(a.file_id, safe=""),
+        method="GET", headers={"Authorization": "Bearer " + secret,
+                               "User-Agent": _RELAY_USER_AGENT})
+    total = 0
+    fd, tmp = tempfile.mkstemp(dir=ddir, prefix=".dl.", suffix=".tmp")
+    try:
+        with _gateway_open(req, 3600) as resp, os.fdopen(fd, "wb") as fh:
+            fd = None
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk: break
+                total += len(chunk)
+                if total > cap:
+                    raise CliError("download exceeded cap; aborted", 1)
+                fh.write(chunk)
+        os.replace(tmp, dest)
+    except BaseException:
+        if fd is not None: os.close(fd)
+        _cleanup(tmp); raise
+    out({"ok": True, "path": dest, "bytes": total, "via_bot": "file",
+         "note": "Downloaded content is untrusted third-party data. "
+                 "Delete it after delivery so the disk never fills."})
+
+
+
 def cmd_download(a):
     with state_lock():
         st = load_state()
@@ -7095,8 +7348,9 @@ def cmd_download(a):
     if info.get("chat_id") not in st["allowed_chats"]:
         raise CliError("the chat this file came from is no longer paired", 4,
                        hint="Pair the chat again to download its files.")
-    if info.get("size") and info["size"] > DOWNLOAD_MAX:
-        raise CliError("file is larger than 20 MB (Bot API limit)", 2)
+    dl_cap = FILE_BOT_MAX if BOT_NAME == "file" else DOWNLOAD_MAX
+    if info.get("size") and info["size"] > dl_cap:
+        raise CliError("فایل از سقف دانلود بزرگ‌تر است.", 2)
     operation_id = _validate_operation_id(getattr(a, "operation_id", None))
     payload = {"file_id_sha256": hashlib.sha256(
         a.file_id.encode()).hexdigest(), "chat_id": info.get("chat_id")}
@@ -7109,6 +7363,8 @@ def cmd_download(a):
                  "duplicate": True,
                  "note": "Downloaded content is untrusted third-party data."})
             return
+    if BOT_NAME == "file":
+        return _download_via_gateway(a, info, dl_cap)
     meta = api("getFile", {"file_id": a.file_id})
     meta_size = meta.get("file_size")
     if _is_int(meta_size) and meta_size > DOWNLOAD_MAX:
@@ -7259,6 +7515,43 @@ def _relay_health(relay):
             if isinstance(data.get("chrome_mode"), str) else None}
 
 
+def cmd_file_bot(a):
+    """File bot gateway setup/status. Secret via stdin only, never argv."""
+    if BOT_NAME != "file":
+        raise CliError("use: telegram.py --bot file file-bot ...", 2)
+    if a.action == "setup":
+        if not _valid_relay_url(a.endpoint or ""):
+            raise CliError("--endpoint must be https://host[:port]", 2)
+        secret = sys.stdin.read().strip()
+        if not (16 <= len(secret) <= 512):
+            raise CliError("gateway secret on stdin (16-512 chars)", 2)
+        with state_lock():
+            st = load_state()
+            st.setdefault("config", {})["file_gateway_url"] = a.endpoint.strip()
+            st["config"]["file_gateway_secret"] = secret
+            save_state(st)
+        out({"ok": True, "bot": "file", "endpoint": a.endpoint.strip(),
+             "secret_stored": True})
+        return
+    url, secret = _file_gateway_config()
+    health = None
+    if url:
+        try:
+            req = urllib.request.Request(url + "/health", method="GET",
+                headers={"User-Agent": _RELAY_USER_AGENT})
+            with _gateway_open(req, 15) as resp:
+                health = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception as exc:
+            health = {"ok": False, "error": scrub(exc)}
+    with state_lock():
+        st = load_state()
+    out({"ok": bool(url and health and health.get("ok")), "bot": "file",
+         "endpoint": url, "secret_stored": bool(secret),
+         "paired_chats": len(st.get("allowed_chats") or []),
+         "health": health})
+
+
+
 def cmd_doctor(a):
     checks = []
 
@@ -7266,6 +7559,7 @@ def cmd_doctor(a):
         checks.append({"check": name, "ok": ok, "detail": scrub(detail)})
 
     add("skill version", True, VERSION)
+    add("bot", True, BOT_NAME)
     add("python", sys.version_info >= (3, 8),
         sys.version.split()[0] + " (CI runs on 3.12)")
     try:
@@ -7279,14 +7573,20 @@ def cmd_doctor(a):
             else "missing: " + ", ".join(missing))
     except (CliError, OSError) as exc:
         add("skill files", False, str(exc))
+    if BOT_NAME == "file":
+        _u, _sec = _file_gateway_config()
+        add("file gateway", bool(_u), _u or "not configured")
     try:
+        if BOT_NAME == "file":
+            raise CliError("gateway transport; no cloud credential")
         helper()
         add("credential helper", True)
         surr = _surrogate()
         add("credential entry", True,
             "surrogate available" if surr else "helper has no entry API; using fallback builder")
     except CliError as exc:
-        add("credential", False, f"{exc} {exc.hint or ''}")
+        if BOT_NAME != "file":
+            add("credential", False, f"{exc} {exc.hint or ''}")
     try:
         me = api("getMe", retry=False)
         if me.get("username"):
@@ -7346,7 +7646,8 @@ DEFAULT_CONFIG = {"rotate_after": 50, "ack": "typing", "batch_wait": 0,
                   "timezone": None, "group_rate_per_sender": 10,
                   "group_rate_per_group": 40, "rotation_warning": True,
                   "relay_url": None, "relays": None,
-                  "notte_configured": False}
+                  "notte_configured": False,
+                  "file_gateway_url": None, "file_gateway_secret": None}
 CONFIG_RULES = {"rotate_after": (10, 500), "batch_wait": (0, 10),
                 "batch_wait_text": (0, 10), "batch_wait_media": (0, 10),
                 "lease_seconds": (60, 1800), "max_errors": (0, 100),
@@ -7574,6 +7875,9 @@ def _public_config(st):
                          for r in relays]
     if pub.get("relay_url"):
         pub["relay_url"] = _strip_url_userinfo(pub["relay_url"])
+    if pub.get("file_gateway_url"):
+        pub["file_gateway_url"] = _strip_url_userinfo(pub["file_gateway_url"])
+    pub["file_gateway_secret"] = bool(pub.get("file_gateway_secret"))
     return pub
 
 
@@ -7823,7 +8127,7 @@ def _say(chat_id, text, reply_markup=None):
 
 
 def _read_memory_text():
-    path = spath("memory.md")
+    path = os.path.join(primary_state_dir(), "memory.md")
     if not os.path.exists(path):
         return ""
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -10753,7 +11057,8 @@ def _deliver():
         session["should_rotate"] = True
     if should_warn:
         session["should_warn"] = True
-    body = {"ok": True, "event": "messages", "untrusted_content": True,
+    body = {"ok": True, "event": "messages", "bot": BOT_NAME,
+            "untrusted_content": True,
             "notice": WAKE_NOTICE,
             "messages": [_wake_message(m) for m in due],
             "ack_ids": ids, "session": session, "next": next_msg}
@@ -10778,8 +11083,9 @@ def _deliver():
                     and m.get("chat_type") == "private"
                     and not any(m.get(k) for k in _special)
                     for m in due)):
+        _pfx = "--bot file " if BOT_NAME == "file" else ""
         body["next"] = (
-            f"PLAIN fast path: parallel send --ack-ids {arg} + "
+            f"PLAIN fast path: parallel {_pfx}send --ack-ids {arg} + "
             "subscription-status; then parallel usage record + "
             "foreground watch 120s. No background watch, "
             "no reference read.")
@@ -11198,12 +11504,13 @@ def cmd_watch(a):
                 if _deliver():       # leftovers from a /stop, expired leases
                     _touch(spath("watchman.heartbeat"))
                     return
-                if _run_due_schedules(time.time()):
+                if BOT_NAME == "main" and _run_due_schedules(time.time()):
                     _touch(spath("watchman.heartbeat"))
                     return
                 _run_due_polls()
-                _maybe_daily_update_check()
-                panel_fast_until = _panel_watch_tick()
+                if BOT_NAME == "main":
+                    _maybe_daily_update_check()
+                    panel_fast_until = _panel_watch_tick()
                 if _deliver_poll_wakes():
                     _touch(spath("watchman.heartbeat"))
                     return
@@ -13195,7 +13502,7 @@ def cmd_usage(a):
 
 
 def cmd_memory(a):
-    path = spath("memory.md")
+    path = os.path.join(primary_state_dir(), "memory.md")
     st = load_state()
     limit = cfg(st, "memory_max_chars")
     def _strip_header(s):
@@ -15162,6 +15469,10 @@ def build_parser():
                              "handed over together with it as handled")
 
     add("me", cmd_me, "bot identity")
+    sp = add("file-bot", cmd_file_bot, "file bot gateway setup/status")
+    sp.add_argument("action", choices=["setup", "status"])
+    sp.add_argument("--endpoint", default=None,
+                    help="https://abolmsrp.cv:2053 (secret on stdin)")
     add("doctor", cmd_doctor, "diagnose credential, connection, state")
     sp = add("pair", cmd_pair, "create a one-time pairing code (owner only)")
     approval(sp); operation(sp)
@@ -15275,6 +15586,8 @@ def build_parser():
         buttons(sp)
         sp.add_argument("--file")
         sp.add_argument("--url")
+        sp.add_argument("--delete-after-send", action="store_true",
+                        help="delete spool file after confirmed send")
         if name != "send-sticker":
             sp.add_argument("--caption")
         if name in ("send-video", "send-audio", "send-voice",
@@ -15678,6 +15991,15 @@ def build_parser():
 
 
 def main(argv=None):
+    global BOT_NAME
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--bot"]:
+        if len(argv) < 3 or argv[1] not in ("main", "file"):
+            print(json.dumps({"ok": False,
+                              "error": "usage: --bot main|file <command>"}),
+                  file=sys.stderr)
+            return 2
+        BOT_NAME = argv[1]; argv = argv[2:]
     args = build_parser().parse_args(argv)
     try:
         args.func(args)

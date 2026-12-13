@@ -9,6 +9,7 @@ confirm-wait --id ID [--seconds N]   # wait for an owner-confirmation tap (zero-
 pair | pair-wait --seconds 90 | chats | revoke --chat-id ID   # revoke first writes a local backup of that chat's alarms/group settings/safe config, then drops pending messages, file ids, group settings, schedules and the owner role of that chat
 revoke-backups | revoke-restore --id ID --confirm | revoke-backup-delete --id ID --confirm   # restore only after the owner explicitly says yes to «پشتیبان قبلی هست، برگردانمش؟» (owner tap also required); merge: no duplicate alarms, expired one-time alarms skipped+reported
 pair-link | pair-pending | pair-confirm --id ID --confirm | pair-reject --id ID --confirm   # one-tap pairing link: tap alone never pairs; confirm only after the owner says yes in the app
+file-bot setup|status [--endpoint URL]   # file bot gateway (with --bot file; secret on stdin)
 update-check [--force] [--notify] [--dry-run] [--explicit] | update-status | update-install --id ID --confirm   # daily zero-token check in the watchman; --explicit is the owner's /checkupdate ask (notifies even a declined/snoozed version, never duplicates a pending notify); install only after the owner's double tap, backup + auto-rollback in code
 watch                         # listen; exits when paired-chat messages or wake schedules arrive
 ack --ids ID,ID | ack --upto N          # mark handled without replying (or send --ack-ids)
