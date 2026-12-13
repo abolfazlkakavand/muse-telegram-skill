@@ -438,3 +438,22 @@ class TestDoctorManifest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRotationRoutingSpeed(W):
+    def test_warned_not_due_plain_message_reads_no_reference(self):
+        self.pair()
+        with tg.state_lock():
+            st = tg.load_state()
+            st["session"] = {"id": "test1234", "handled": 314, "rotating_until": 0}
+            st["rotation_prompt"] = {
+                "state": "warned", "prompt_id": "x",
+                "warned_at_handled": 313, "remind_at_handled": None,
+                "memory_mode": None}
+            tg.save_state(st)
+        self.fake.updates.append(msg(10, OWNER, "سلام"))
+        _, res, _ = self.watch()
+        self.assertTrue(res["session"]["should_rotate"])
+        self.assertNotIn("should_warn", res["session"])
+        self.assertNotIn("read_references", res)
+        self.assertNotIn("Rotation", res["next"])

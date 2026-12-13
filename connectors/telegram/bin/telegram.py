@@ -95,7 +95,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.8.5"
+VERSION = "3.8.6"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -10649,7 +10649,7 @@ _REFERENCE_ROUTES = (
 )
 
 
-def _read_references(due, should_warn=False, should_rotate=False):
+def _read_references(due, should_warn=False, rotation_action=False):
     """Reference files the agent must read before acting on this
     wake, mapped from owner_command / synthetic event keys / chat
     type. A plain owner private message routes nowhere (empty)."""
@@ -10667,7 +10667,7 @@ def _read_references(due, should_warn=False, should_rotate=False):
     for keys, ref in _REFERENCE_ROUTES:
         if tags.intersection(keys) and ref not in refs:
             refs.append(ref)
-    if (should_warn or should_rotate) \
+    if (should_warn or rotation_action) \
             and "references/rotation-memory-usage.md" not in refs:
         # Rotation topics sit after groups, before setup, in the
         # documented route order.
@@ -10722,7 +10722,9 @@ def _deliver():
         or (rp_state == "warned" and projected >= limit
             and (not _is_int(wah) or projected >= wah + rewarn_after))))
     should_rotate = projected >= limit or has_new
-    if should_rotate and rp_state != "confirmed":
+    rotation_action = bool(should_warn or has_new
+                           or rp_state in ("confirmed", "asked_memory"))
+    if rotation_action and rp_state != "confirmed":
         next_msg += " Rotation unconfirmed: warn, wait, do not rotate."
     log_event("deliver", messages=len(due),
               arrival_to_deliver_s=arr_durations or None)
@@ -10741,7 +10743,7 @@ def _deliver():
             "ack_ids": ids, "session": session, "next": next_msg}
     if cfg(st, "lease_seconds") != 600:
         body["lease_seconds"] = cfg(st, "lease_seconds")
-    refs = _read_references(due, should_warn, should_rotate)
+    refs = _read_references(due, should_warn, rotation_action)
     if refs:
         body["read_references"] = refs
     out(body)
