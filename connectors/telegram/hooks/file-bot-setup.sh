@@ -118,7 +118,7 @@ read -rp "owner chat id (numeric): " OWNER_CHAT_ID
 
 # --- Local Bot API server: prebuilt download, source-build fallback. ---
 PREBUILT_URL="https://github.com/abolfazlkakavand/muse-telegram-skill/releases/download/v3.9.2/telegram-bot-api-ubuntu24.04-x86_64.tar.gz"
-PREBUILT_SHA256="e60a9dfc4680ad6414cace52b12b56f51911db678b68f46d3d4bbe9da4d6764f"
+PREBUILT_SHA256_URL="$PREBUILT_URL.sha256"
 if [ ! -x /usr/local/bin/telegram-bot-api ]; then
   if [ "$PREBUILT_OK" = 1 ]; then
     echo "Downloading prebuilt telegram-bot-api (Ubuntu 24.04 x86_64)..."
@@ -126,7 +126,13 @@ if [ ! -x /usr/local/bin/telegram-bot-api ]; then
     trap 'rm -f "$TMP_TAR"' EXIT
     curl -fsSL --retry 3 -o "$TMP_TAR" "$PREBUILT_URL" || \
       die "Prebuilt download failed from $PREBUILT_URL — check network and rerun."
-    echo "$PREBUILT_SHA256  $TMP_TAR" | sha256sum -c - >/dev/null || \
+    EXPECTED_SHA256="$(curl -fsSL --retry 3 "$PREBUILT_SHA256_URL" | awk '{print $1}')" || \
+      die "Prebuilt checksum download failed; refusing to install."
+    case "$EXPECTED_SHA256" in
+      ''|*[!0-9a-f]*) die "Prebuilt checksum is malformed; refusing to install." ;;
+    esac
+    [ "${#EXPECTED_SHA256}" -eq 64 ] || die "Prebuilt checksum is malformed; refusing to install."
+    echo "$EXPECTED_SHA256  $TMP_TAR" | sha256sum -c - >/dev/null || \
       die "Prebuilt checksum mismatch; refusing to install. Rerun, or report this."
     tar -xzf "$TMP_TAR" -C /usr/local/bin telegram-bot-api
     chmod 755 /usr/local/bin/telegram-bot-api
