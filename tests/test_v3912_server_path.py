@@ -176,7 +176,7 @@ class SkillSide(unittest.TestCase):
     def test_watchmen_ensure_no_revive_intentional_stop(self):
         os.makedirs(os.path.join(self.tmp, "state"), exist_ok=True)
         pathlib.Path(os.path.join(self.tmp, "state", "watchman.stopped")).write_text("x")
-        a = mock.Mock(restart=False, confirm=True)
+        a = mock.Mock(restart=False, confirm=True, handoff=False)
         with mock.patch.object(tg, "_watch_pid_in", return_value=None), \
              mock.patch.object(tg, "out") as out:
             with self.assertRaises(SystemExit):

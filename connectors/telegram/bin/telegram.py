@@ -13561,7 +13561,38 @@ def cmd_watchmen_ensure(a):
     fresh alive/heartbeat file. Without --restart it starts only
     missing watchmen and never revives an intentional /stop."""
     require_confirm(a, {"action": "watchmen-ensure",
-                        "restart": bool(a.restart)})
+                        "restart": bool(a.restart),
+                        "handoff": bool(getattr(a, "handoff", False))})
+    if getattr(a, "handoff", False):
+        # Detached watchmen (spawned here) deliver to the inbox/log
+        # and exit on a message — they cannot wake the Muse.
+        # Handoff stops them cleanly so the agent can immediately
+        # start both `watch` commands as background commands in the
+        # chat (whose exit DOES wake it); pending messages redeliver.
+        results = {}
+        for bot in ("main", "file"):
+            sdir = _bot_state_dir(bot)
+            pid = _watch_pid_in(sdir, bot)
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                for _ in range(50):
+                    if _watch_pid_in(sdir, bot) != pid:
+                        break
+                    time.sleep(0.1)
+            _unlink(os.path.join(sdir, "watchman.stopped"))
+            results[bot] = {"stopped_pid": pid,
+                            "running": _watch_pid_in(sdir, bot)
+                            is not None}
+        out({"ok": True, "version": VERSION, "handoff": results,
+             "next": "NOW start both as background commands in this "
+                     "chat: `python3 bin/telegram.py watch` and "
+                     "`python3 bin/telegram.py --bot file watch`, "
+                     "then verify `status` for both. Pending "
+                     "messages redeliver to the new watchmen."})
+        return
     bots = ["main"]
     file_dir = _bot_state_dir("file")
     gw_url, _sec, _cred = _file_gateway_config()
@@ -13633,7 +13664,12 @@ def cmd_watchmen_ensure(a):
                 os.path.join(sdir, "watchman.stopped"))}
     ok = all(r["running"] for r in results.values())
     out({"ok": ok, "version": VERSION, "watchmen": results,
-         "note": ("Both watchmen verified running." if ok else
+         "note": ("Both watchmen verified running (detached). "
+                  "They deliver to the inbox and exit on a message; "
+                  "the agent must now run watchmen-ensure --handoff "
+                  "--confirm and start both `watch` commands as "
+                  "background commands in the chat so wakes reach "
+                  "Muse." if ok else
                   "A watchman is NOT running: do not report the "
                   "install/update as done; check watchman.log in "
                   "its state dir and retry watchmen-ensure.")})
@@ -17758,6 +17794,10 @@ def build_parser():
     sp.add_argument("--restart", action="store_true",
                     help="stop both first, clear stopped markers, "
                          "spawn both, verify pids + fresh heartbeat")
+    sp.add_argument("--handoff", action="store_true",
+                    help="stop detached watchmen so the agent can "
+                         "start both watch commands as background "
+                         "commands in the chat (wake delivery)")
     sp = add("hook-check", cmd_hook_check, "watchdog decision (used by the hook script)")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--reset", action="store_true", help="clear restart counters")
