@@ -259,7 +259,7 @@ class TestVersionCompare(Stage5):
             ("v3.7.0", "3.6.1", True),
             ("3.6.1", "3.6.1", False),
             ("3.6.0", "3.6.1", False),
-            ("4.0.0", "3.9.9", True),
+            ("4.0.0", "3.9.10", True),
             ("3.7.0-rc.1", "3.7.0-dev", True),
             ("3.7.0-rc.2", "3.7.0-rc.10", False),
             ("garbage", "3.6.1", False),
