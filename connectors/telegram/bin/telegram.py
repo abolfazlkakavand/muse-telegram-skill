@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.6"
+VERSION = "3.9.7"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -6645,6 +6645,18 @@ def _refresh_live_statuses(now=None):
         st = load_state()
         _prune_live_statuses(st, now)
         statuses = dict(st.get("live_statuses") or {})
+        delivered = st.get("delivered") or {}
+        for task_id, rec in statuses.items():
+            uid = _task_update_id(task_id)
+            if (rec.get("auto") and uid is not None
+                    and str(uid) not in delivered
+                    and not rec.get("cancel_requested")
+                    and rec.get("state") in ("starting", "running")):
+                # Orphan: its message was acked/dropped/skipped but
+                # the status survived (field bug: timer ran 58:48
+                # after the file had already been sent).
+                rec["auto_delete_pending"] = True
+                st["live_statuses"][task_id] = rec
         save_state(st)
     next_due = None
     for task_id, rec in statuses.items():
@@ -6746,6 +6758,8 @@ def _auto_start_live_statuses(now=None):
                     or m.get("poll_closed") or m.get("revoke_backup"):
                 continue
             task_id = f"{m.get('update_id')}:work"
+            if _status_task_finished(st, task_id):
+                continue
             if task_id in statuses:
                 continue        # already has one (manual or auto)
             # A manual status for this same work under a different id
@@ -11338,8 +11352,13 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
     for cid in paired:
         _say(cid, "Paired. This chat can now talk to Muse.")
     for m in dropped:
-        _say(m["chat_id"], f"I could not process message {m['message_id']} "
-                           f"after {MAX_DELIVERIES} tries and skipped it.")
+        # Max attempts reached: report once in Persian, delete any
+        # live status for the skipped message, never retry it again.
+        _auto_delete_statuses_for_ack([m["update_id"]])
+        _say(m["chat_id"],
+             "حاجی، این کار بعد از ۳ بار تلاش انجام نشد و متوقفش "
+             "کردم تا دوباره دانلود یا ارسال نشود و به سرور فشار "
+             "نیاید. اگر خواستی، دوباره درخواستش کن.")
         log_event("dropped", update_id=m["update_id"])
     for kind, m in natives:
         if kind == "answer_cb":
