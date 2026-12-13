@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.10"
+VERSION = "3.9.11"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -5257,8 +5257,15 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
             _ledger_forget(operation_id)
         raise
     _ledger_complete(operation_id, {"message_id": res.get("message_id")})
+    deleted = False
+    retained_until = None
+    if real and getattr(a, "delete_after_send", False):
+        retained_until = _retain_spool_file(real, kind="sent")
+        deleted = retained_until is None
     ack = _run_ack(plan)
-    out({"ok": True, "chat_id": cid, "message_id": res.get("message_id"), "ack": ack})
+    out({"ok": True, "chat_id": cid, "message_id": res.get("message_id"),
+         "deleted_after_send": deleted,
+         "spool_retained_until": retained_until, "ack": ack})
 
 
 def cmd_send_photo(a):
@@ -5679,7 +5686,10 @@ def _gateway_fetch_probe(chat_id, url, filename):
         with _gateway_open(req, 60) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        if exc.code in (403, 404):
+            # Old gateway: unknown /fetch-probe route is rejected by its
+            # allowlist with 403 (newer gateways 404). Probe is optional;
+            # fall back to the normal fetch-send instead of stopping.
             return None
         raise CliError("gateway fetch-probe failed: HTTP %d" % exc.code, 1)
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
@@ -8171,6 +8181,10 @@ def _spool_roots():
         or os.path.expanduser("~/workspace")
     roots.append(os.path.realpath(
         os.path.join(files_root, "browser-downloads")))
+    # Muse's own local downloads (the default download path): same
+    # 10-minute retention + 10 GB cap rules as the server spool.
+    roots.append(os.path.realpath(
+        os.path.join(files_root, "downloads")))
     roots.append(os.path.realpath(
         os.path.join(state_dir(), "downloads")))
     return roots
@@ -12199,9 +12213,11 @@ def _deliver():
             "auto-deletes the status unless cancel was tapped). "
             "Redelivery of a seen update: completed-check --ids "
             f"{arg} FIRST; completed = ack only, never re-execute "
-            "or resend. URL file download: prefer fetch-send "
-            "(file server downloads + sends in one transfer) with "
-            "--status-task-id for progress.")
+            "or resend. URL file: DEFAULT download it yourself into "
+            "~/workspace/downloads/ and send-document "
+            "--delete-after-send (10-min retention, 10 GB cap); "
+            "fetch-send (server downloads) ONLY when truly "
+            "necessary or the owner explicitly asks for the server.")
         if len(chats_in_due) > 1:
             body["next"] = next_msg + " " + work_next
         else:
@@ -12936,6 +12952,13 @@ def _decide_hook(now, dry, reset):
         hs["failures"] = 0
         hs["last_wake"] = 0
         return done("silent", "heartbeat-fresh", age=age)
+    if _watch_pid() is not None:
+        # A live watchman process is never a restart failure, even if
+        # its heartbeat file is momentarily stale (long poll / wake
+        # hand-over). Counting it killed the hook during normal work.
+        hs["failures"] = 0
+        hs["last_wake"] = 0
+        return done("silent", "watchman-alive", age=age)
     alive = _age(spath("watchman.alive"), now)
     if alive is not None and alive < HB_STALE and _watch_pid() is not None:
         # Telegram is unreachable but the watchman is alive and retrying;
