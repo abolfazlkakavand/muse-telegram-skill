@@ -121,10 +121,10 @@ class TestOwnerNeverDropped(V396):
 
 
 class TestLiveStatusExtendsLease(V396):
-    def test_auto_status_without_heartbeat_extends(self):
+    def test_fresh_heartbeat_extends(self):
         self.pair()
         now = self.seed(10, n=1)
-        self.set_status("10:work", auto=True, heartbeat=None)
+        self.set_status("10:work", auto=True, heartbeat=time.time())
         due, dropped = tg._due()
         self.assertEqual((due, dropped), ([], []))
         d = tg.load_state()["delivered"]["10"]
@@ -135,13 +135,13 @@ class TestLiveStatusExtendsLease(V396):
             d["until"],
             d["delivered_at"] + tg.LEASE_LIVE_STATUS_CAP_SECONDS)
 
-    def test_manual_status_stale_heartbeat_extends(self):
+    def test_manual_status_stale_heartbeat_redelivers(self):
         self.pair()
         self.seed(10, n=2)
         self.set_status("10:work", heartbeat=time.time() - 10000)
         due, dropped = tg._due()
-        self.assertEqual((due, dropped), ([], []))
-        self.assertEqual(tg.load_state()["delivered"]["10"]["n"], 2)
+        self.assertEqual([m["update_id"] for m in due], [10])
+        self.assertEqual(tg.load_state()["delivered"]["10"]["n"], 3)
 
     def test_two_hour_cap_then_owner_redelivered_not_dropped(self):
         self.pair()
@@ -153,6 +153,7 @@ class TestLiveStatusExtendsLease(V396):
         self.assertEqual(dropped, [])
         # The redelivery restarts the 2h window: the still-running
         # status extends the fresh lease at its next expiry.
+        self.set_status("10:work", auto=True, heartbeat=time.time())
         with tg.state_lock():
             st = tg.load_state()
             st["delivered"]["10"]["until"] = time.time() - 1
@@ -192,6 +193,7 @@ class TestLiveStatusExtendsLease(V396):
         tg._auto_start_live_statuses()
         self.assertIn("10:work", tg.load_state()["live_statuses"])
         for _ in range(5):
+            self.set_status("10:work", auto=True, heartbeat=time.time())
             with tg.state_lock():
                 st = tg.load_state()
                 st["delivered"]["10"]["until"] = time.time() - 1
@@ -223,19 +225,19 @@ class TestNewBeforeRedelivery(V396):
 
 class TestDocsAndVersion(unittest.TestCase):
     def test_version_bumped_both(self):
-        self.assertEqual(tg.VERSION, "3.9.9")
-        self.assertIn('RELAY_VERSION = "3.9.9"',
+        self.assertEqual(tg.VERSION, "3.9.10")
+        self.assertIn('RELAY_VERSION = "3.9.10"',
                       read("server-relay", "server.js"))
-        self.assertIn("version 3.9.9", read("SKILL.md"))
+        self.assertIn("version 3.9.10", read("SKILL.md"))
 
     def test_docs_carry_lease_rule(self):
         core = read("SKILL.md")
         self.assertIn("NEVER dropped", core)
         self.assertIn("fresh messages are always delivered before "
                       "redeliveries", core)
-        self.assertIn("capped at 2 hours per delivery", core)
+        self.assertIn("cap 2 hours", core)
         tasks = read("references", "tasks.md")
-        self.assertIn("Lease rule (v3.9.6)", tasks)
+        self.assertIn("Lease rule (v3.9.10)", tasks)
         self.assertIn("never dropped", tasks)
 
 

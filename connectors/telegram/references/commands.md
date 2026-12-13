@@ -43,7 +43,7 @@ send-media-group --chat-id ID --type photo|video|document|audio (--file F ... | 
 send-visual-report --chat-id OWNER_PRIVATE --file S1 --file S2 [--caption T] --confirm   # 2-10 screenshots, owner private only
 send-location --chat-id ID --latitude X --longitude Y [--live-period S] --confirm
 send-rich --chat-id ID --text T [--format markdown|html] [--rtl|--no-rtl] --confirm   # tables/headings only where needed; classic fallback built in
-fetch-send --chat-id OWNER_PRIVATE --url https://... [--filename F] [--caption T] [--status-task-id TASK] --confirm [--ack-ids ID,ID]   # file server downloads + sends in one transfer (owner private only, progress in status)
+bigfile-choice --id ID --choice split|no|self --confirm | fetch-send --chat-id OWNER_PRIVATE --url https://... [--filename F] [--caption T] [--status-task-id TASK] --confirm [--ack-ids ID,ID]   # file server downloads + sends in one transfer (owner private only, progress in status)
 status-start --chat-id OWNER_PRIVATE --task-id TASK --label 'فایل رو دانلود می‌کنه' --confirm   # live status, owner private only
 status-update --task-id TASK --label 'باگ‌ها رو درست می‌کنه' --confirm | status-check --task-id TASK   # update is throttled/coalesced; check reads the cancel flag
 status-done --task-id TASK --confirm | status-error --task-id TASK --text T --confirm | status-cancelled --task-id TASK --confirm

@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.9"
+VERSION = "3.9.10"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -10586,6 +10586,12 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
 
 
 LEASE_LIVE_STATUS_CAP_SECONDS = 2 * 3600
+# Cancel/crash recovery (v3.9.10): an owner-private delivery with no
+# model heartbeat for this long is presumed abandoned (task cancelled
+# in the Muse app / turn died) and is redelivered early instead of
+# waiting the full 600s lease. A fresh heartbeat (status-start/
+# update/check, fetch-send progress) always protects long work.
+OWNER_STALE_REDELIVER_SECONDS = 180
 # Backwards-compatible alias (the cap used to require a fresh model
 # heartbeat; since v3.9.6 any running live status extends the lease).
 LEASE_HEARTBEAT_CAP_SECONDS = LEASE_LIVE_STATUS_CAP_SECONDS
@@ -10619,6 +10625,36 @@ def _is_owner_private_message(st, m):
     return True
 
 
+def _owner_delivery_stale(st, d, m, now):
+    """True when an owner-private delivery shows no model activity.
+
+    No live status, an auto status the model never touched, or a
+    heartbeat older than OWNER_STALE_REDELIVER_SECONDS all mean the
+    turn that received it is gone (cancelled in the app, crashed) —
+    redeliver early. Any fresh heartbeat means work is alive."""
+    if not _is_owner_private_message(st, m):
+        return False
+    delivered_at = d.get("delivered_at")
+    activity = d.get("activity_at")
+    last = max([float(x) for x in (delivered_at, activity) if _is_num(x)], default=None)
+    if last is None or now - last < OWNER_STALE_REDELIVER_SECONDS:
+        return False
+    if _is_num(activity) and _is_num(d.get("until")) and now < float(d["until"]):
+        return False   # explicit lease extension still in force
+    prefix = f"{m.get('update_id')}:"
+    for task_id, rec in (st.get("live_statuses") or {}).items():
+        if not str(task_id).startswith(prefix):
+            continue
+        if rec.get("chat_id") != m.get("chat_id"):
+            continue
+        if rec.get("state") not in ("starting", "running", "cancel_requested"):
+            continue
+        hb = rec.get("model_heartbeat_at")
+        if _is_num(hb) and now - float(hb) < OWNER_STALE_REDELIVER_SECONDS:
+            return False
+    return True
+
+
 def _lease_extended_by_live_status(st, d, m, now, lease):
     """Extend an expired lease in place when an ACTIVE live status
     for this message is running (v3.9.6, auto statuses included).
@@ -10634,6 +10670,8 @@ def _lease_extended_by_live_status(st, d, m, now, lease):
     from `delivered_at`; past the cap the message is redelivered
     once (which restarts the window), never dropped if it is the
     owner's private message. Returns True when extended."""
+    if _owner_delivery_stale(st, d, m, now):
+        return False   # abandoned turn: early redelivery, no extension
     delivered_at = d.get("delivered_at")
     if not _is_num(delivered_at):
         return False
@@ -10695,7 +10733,7 @@ def _due():
                 continue
             if d.get("held"):                     # owner-less group: not for Muse
                 continue
-            if d["until"] > now:
+            if d["until"] > now and not _owner_delivery_stale(st, d, m, now):
                 continue
             deliveries = int(d.get("n") or 0)
             if deliveries > 0 and _lease_extended_by_live_status(
@@ -12837,6 +12875,7 @@ def cmd_lease(a):
                                 and int(k) < a.upto]
         for k in targets:
             st["delivered"][k]["until"] = now + extra
+            st["delivered"][k]["activity_at"] = now  # model heartbeat
         save_state(st)
     out({"ok": True, "extended": len(targets), "seconds": extra})
 
