@@ -1,0 +1,94 @@
+import importlib.util, json, os, sys, tempfile, unittest
+from unittest import mock
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "connectors", "telegram")
+spec = importlib.util.spec_from_file_location(
+    "telegram", os.path.join(ROOT, "bin", "telegram.py"))
+tg = importlib.util.module_from_spec(spec); spec.loader.exec_module(tg)
+
+
+class FileBot(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        os.environ["TELEGRAM_SKILL_HOME"] = os.path.join(self.tmp, "state")
+        os.environ["TELEGRAM_SKILL_FILES_ROOT"] = self.tmp
+        tg.BOT_NAME = "main"
+
+    def _file_state(self, paired=True, gateway=True):
+        d = os.path.join(self.tmp, "state", "bots", "file")
+        os.makedirs(d, exist_ok=True)
+        st = {"allowed_chats": [42] if paired else [],
+              "config": {"file_gateway_url": "https://abolmsrp.cv:2053",
+                         "file_gateway_secret": "s" * 32} if gateway else {}}
+        with open(os.path.join(d, "state.json"), "w") as fh:
+            json.dump(st, fh)
+
+    def _big(self, name="big.bin", size=51 * 1024 * 1024):
+        p = os.path.join(self.tmp, name)
+        with open(p, "wb") as fh:
+            fh.seek(size - 1); fh.write(b"x")
+        return p
+
+    def _args(self, path, **kw):
+        a = mock.Mock(chat_id="42", file=path, url=None, caption=None,
+                      button=None, button_row=None, reply_to=None,
+                      thread_id=None, silent=False, operation_id=None,
+                      ack_ids=None, ack_upto=None, confirm=True,
+                      delete_after_send=False, owner_approval=None)
+        for k, v in kw.items(): setattr(a, k, v)
+        return a
+
+    def test_state_dir_separation(self):
+        tg.BOT_NAME = "file"
+        self.assertTrue(tg.state_dir().endswith(os.path.join("bots", "file")))
+        tg.BOT_NAME = "main"
+        self.assertFalse(tg.state_dir().endswith("file"))
+
+    def test_large_without_gateway_persian_error(self):
+        with mock.patch.object(tg, "require_allowed", return_value=42):
+            with self.assertRaises(tg.CliError) as cm:
+                tg.cmd_send_document(self._args(self._big()))
+        self.assertIn("ربات فایل", str(cm.exception))
+
+    def test_large_routes_via_gateway_and_deletes_spool(self):
+        self._file_state()
+        spool = os.path.join(self.tmp, "browser-downloads")
+        os.makedirs(spool)
+        p = os.path.join(spool, "big-test.bin")
+        with open(p, "wb") as fh:
+            fh.seek(51*1024*1024-1); fh.write(b"x")
+        with mock.patch.object(tg, "require_allowed", return_value=42), \
+             mock.patch.object(tg, "_gateway_send_file",
+                               return_value={"message_id": 7}) as send, \
+             mock.patch.object(tg, "out") as out:
+            tg.cmd_send_document(self._args(p, delete_after_send=True))
+        self.assertTrue(send.called)
+        self.assertFalse(os.path.exists(p))
+        self.assertEqual(out.call_args[0][0]["via_bot"], "file")
+
+    def test_large_unpaired_file_bot_error(self):
+        self._file_state(paired=False)
+        with mock.patch.object(tg, "require_allowed", return_value=42):
+            with self.assertRaises(tg.CliError) as cm:
+                tg.cmd_send_document(self._args(self._big()))
+        self.assertIn("جفت", str(cm.exception))
+
+    def test_gateway_config_secret_not_in_public(self):
+        self._file_state()
+        url, secret = tg._file_gateway_config()
+        self.assertEqual(url, "https://abolmsrp.cv:2053")
+        pub = tg._public_config({"config": {
+            "file_gateway_url": url, "file_gateway_secret": secret}})
+        self.assertIs(pub["file_gateway_secret"], True)
+
+    def test_manifest_includes_file_bot(self):
+        with open(os.path.join(ROOT, "SKILL.md")) as fh:
+            manifest = tg._skill_manifest(fh.read())
+        for name in ("references/file-bot.md", "bin/file-gateway.py",
+                     "hooks/file-bot-setup.sh"):
+            self.assertIn(name, manifest)
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, name)))
+
+
+if __name__ == "__main__":
+    unittest.main()

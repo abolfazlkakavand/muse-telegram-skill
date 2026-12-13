@@ -51,12 +51,14 @@ class TestDocs(unittest.TestCase):
         block = text.split("## Files", 1)[1].split("\n## ", 1)[0]
         files = re.findall(r"^- (\S+)$", block, re.M)
         self.assertEqual(sorted(files),
-                         ["SKILL.md", "bin/telegram.py",
+                         ["SKILL.md", "bin/file-gateway.py", "bin/telegram.py",
                           "data/countries.json",
+                          "hooks/file-bot-setup.sh",
                           "hooks/watchman-watchdog.sh",
                           "references/alarms.md",
                           "references/browser.md",
                           "references/commands.md",
+                          "references/file-bot.md",
                           "references/groups.md",
                           "references/rotation-memory-usage.md",
                           "references/setup.md",
@@ -71,7 +73,7 @@ class TestDocs(unittest.TestCase):
             core = fh.read()
         self.assertLess(len(core), 37000)  # v3.8.7 speed round 2
         refs = sorted(os.listdir(os.path.join(SKILL_DIR, "references")))
-        self.assertEqual(refs, ["alarms.md", "browser.md", "commands.md",
+        self.assertEqual(refs, ["alarms.md", "browser.md", "commands.md", "file-bot.md",
                                 "groups.md", "rotation-memory-usage.md",
                                 "setup.md", "tasks.md", "update-data.md"])
         for name in refs:
