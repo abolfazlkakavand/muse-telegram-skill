@@ -16,6 +16,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import tempfile
@@ -33,8 +34,10 @@ PORT = int(os.environ.get("GATEWAY_PORT", "2054"))  # behind nginx TLS :2053
 DATA_DIR = os.environ.get("BOT_API_DATA_DIR", "/var/lib/telegram-bot-api")
 MAX_BODY = 2000 * 1000 * 1000 + 1024 * 1024
 MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
+MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
+PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
 CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
-GATEWAY_VERSION = "3.9.5"
+GATEWAY_VERSION = "3.9.9"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -380,6 +383,37 @@ def _send_document_stream(chat_id, caption, filename, ctype, total,
     return result.get("result") or {}, sent
 
 
+def _fetch_probe(body):
+    """Size check BEFORE any download: open the https URL (SSRF-guarded),
+    read headers only, close immediately. Reports whether the file is
+    over the 2000 MB local Bot API cap and whether splitting it on this
+    server is feasible (size ceiling + free disk)."""
+    if not OWNER_CHAT_ID:
+        raise FetchError(403, "OWNER_CHAT_ID is not configured")
+    if str(body.get("chat_id") or "") != OWNER_CHAT_ID:
+        raise FetchError(403, "chat not allowed")
+    url = body.get("url") or ""
+    resp, conn, final_url = _open_fetch(url)
+    try:
+        length = resp.getheader("Content-Length")
+        total = int(length) if length and length.isdigit() else None
+        filename = _safe_filename(str(body.get("filename") or ""),
+                                  final_url,
+                                  resp.getheader("Content-Disposition") or "")
+    finally:
+        conn.close()
+    feasible = False
+    if total is not None and total > MAX_FETCH and total <= MAX_SPLIT:
+        try:
+            os.makedirs(SPOOL_DIR, mode=0o700, exist_ok=True)
+            feasible = shutil.disk_usage(SPOOL_DIR).free > total + 500_000_000
+        except OSError:
+            feasible = False
+    return {"ok": True, "bytes": total, "filename": filename,
+            "over_limit": bool(total is not None and total > MAX_FETCH),
+            "split_feasible": feasible, "limit_bytes": MAX_FETCH}
+
+
 def _fetch_send(body):
     """Download an https file ON this server and send it to the
     owner's chat via the local Bot API — one transfer instead of
@@ -397,6 +431,7 @@ def _fetch_send(body):
         raise FetchError(403, "chat not allowed")
     url = body.get("url") or ""
     caption = str(body.get("caption") or "")[:1024]
+    split = bool(body.get("split"))
     op_id = str(body.get("operation_id") or "")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", op_id):
         op_id = "fetch-" + uuid.uuid4().hex
@@ -469,7 +504,8 @@ def _fetch_send(body):
                     length = resp.getheader("Content-Length")
                     total = int(length) if length and length.isdigit() \
                         else None
-                if total is not None and total > MAX_FETCH:
+                cap = MAX_SPLIT if split else MAX_FETCH
+                if total is not None and total > cap:
                     raise FetchError(413,
                                      "file is over the 2000 MB cap")
                 filename = _safe_filename(
@@ -499,7 +535,7 @@ def _fetch_send(body):
                                 dst.write(chunk)
                         _spool_delete(reusable)
                 _spool_write_meta(op_id, meta)
-                if total is not None:
+                if total is not None and not split:
                     # Tee: origin -> Telegram + spool in one pass.
                     meta["state"] = "fetching"
                     _spool_write_meta(op_id, meta)
@@ -552,7 +588,7 @@ def _fetch_send(body):
                             if not chunk:
                                 break
                             got += len(chunk)
-                            if got > MAX_FETCH:
+                            if got > (MAX_SPLIT if split else MAX_FETCH):
                                 meta["bytes"] = got
                                 raise FetchError(
                                     413, "file is over the 2000 MB cap")
@@ -567,11 +603,41 @@ def _fetch_send(body):
                     _spool_write_meta(op_id, meta)
                     _progress_set(op_id, phase="sending", bytes=0,
                                   total=got)
-                    with open(spool_path, "rb") as fh:
-                        result, sent = _send_document_stream(
-                            chat_id, caption, filename, ctype, got,
-                            iter(lambda: fh.read(CHUNK), b""), op_id,
-                            "sending")
+                    if split and got > MAX_FETCH:
+                        # Send <2GB parts sequentially; owner rejoins
+                        # them in order (cat / copy /b instructions in
+                        # each caption).
+                        nparts = (got + PART_SIZE - 1) // PART_SIZE
+                        message_ids = []
+                        with open(spool_path, "rb") as fh:
+                            for i in range(nparts):
+                                plen = min(PART_SIZE, got - i * PART_SIZE)
+                                fh.seek(i * PART_SIZE)
+                                left = [plen]
+                                def part_chunks(left=left, fh=fh):
+                                    while left[0] > 0:
+                                        chunk = fh.read(min(CHUNK, left[0]))
+                                        if not chunk:
+                                            break
+                                        left[0] -= len(chunk)
+                                        yield chunk
+                                pcap = (f"قسمت {i+1} از {nparts} — {filename}\n"
+                                        f"برای چسباندن همه قسمت‌ها به ترتیب: "
+                                        f"cat {filename}.part* > {filename}")
+                                pres, _ = _send_document_stream(
+                                    chat_id, pcap[:1024],
+                                    f"{filename}.part{i+1:03d}", ctype,
+                                    plen, part_chunks(), op_id, "sending")
+                                message_ids.append(pres.get("message_id"))
+                        result = {"message_id": message_ids[-1] if message_ids else None,
+                                  "message_ids": message_ids, "parts": nparts}
+                        sent = got
+                    else:
+                        with open(spool_path, "rb") as fh:
+                            result, sent = _send_document_stream(
+                                chat_id, caption, filename, ctype, got,
+                                iter(lambda: fh.read(CHUNK), b""), op_id,
+                                "sending")
                     total = got
             finally:
                 conn.close()
@@ -623,6 +689,8 @@ def _fetch_send(body):
                     expires_at=time.time() + SPOOL_RETENTION_SECONDS)
         _spool_write_meta(op_id, meta)
     out = {"ok": True, "message_id": result.get("message_id"),
+           "message_ids": result.get("message_ids"),
+           "parts": result.get("parts"),
            "bytes": sent, "filename": filename, "via_bot": "file",
            "operation_id": op_id, "from_spool": from_spool,
            "spool_retained_seconds": SPOOL_RETENTION_SECONDS}
@@ -727,7 +795,7 @@ class Handler(BaseHTTPRequestHandler):
             _progress_set(op_id, cancel_requested=True)
             return self._json(200, {"ok": True, "operation_id": op_id,
                                     "cancel_requested": True})
-        if self.path == "/fetch-send":
+        if self.path in ("/fetch-send", "/fetch-probe"):
             length = int(self.headers.get("Content-Length") or 0)
             if length > 65536:
                 return self._json(413, {"ok": False,
@@ -738,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"ok": False,
                                         "description": "bad json"})
             try:
-                return self._json(200, _fetch_send(body))
+                return self._json(200, _fetch_probe(body) if self.path == "/fetch-probe" else _fetch_send(body))
             except FetchError as exc:
                 return self._json(exc.code, {"ok": False,
                                              "description": exc.description})

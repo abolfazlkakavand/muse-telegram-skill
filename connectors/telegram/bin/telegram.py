@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.8"
+VERSION = "3.9.9"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -5535,7 +5535,7 @@ def _rich_payload(text, fmt, rtl):
 
 
 def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
-                        status_task_id=None):
+                        status_task_id=None, split=False):
     """POST /fetch-send on the file gateway: the file server downloads
     the https file itself and sends it via the local Bot API — one
     transfer instead of download-to-Muse + upload-to-server. While it
@@ -5625,7 +5625,7 @@ def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
     try:
         body = json.dumps({
             "chat_id": chat_id, "url": url, "filename": filename,
-            "caption": caption, "operation_id": operation_id}).encode()
+            "caption": caption, "operation_id": operation_id, "split": split}).encode()
         req = urllib.request.Request(
             gw_url + "/fetch-send", data=body, method="POST",
             headers={"Content-Type": "application/json",
@@ -5659,6 +5659,111 @@ def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
         return result
     raise CliError("gateway fetch-send failed: " + scrub(
         (result or {}).get("description") or "unknown error"), 1)
+
+
+def _gateway_fetch_probe(chat_id, url, filename):
+    """Ask the file gateway for the file size BEFORE downloading.
+    Returns None when the gateway is too old to probe (caller then
+    keeps the old behaviour)."""
+    gw_url, secret, credential = _file_gateway_config()
+    if not gw_url:
+        return None
+    body = json.dumps({"chat_id": chat_id, "url": url,
+                       "filename": filename}).encode()
+    req = urllib.request.Request(
+        gw_url + "/fetch-probe", data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "User-Agent": _RELAY_USER_AGENT})
+    _gateway_auth(req, gw_url, secret, credential)
+    try:
+        with _gateway_open(req, 60) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise CliError("gateway fetch-probe failed: HTTP %d" % exc.code, 1)
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
+
+
+def _bigfile_ask(cid, url, filename, caption, probe):
+    """File is over the 2000 MB Telegram cap: ask the owner in Persian
+    BEFORE any download, with the three choices as buttons. Split is
+    offered only when the gateway says it is feasible."""
+    size_mb = fa_digits(f"{(probe.get('bytes') or 0) / 1e6:.0f}")
+    name = probe.get("filename") or filename or "فایل"
+    bid = hashlib.sha256((url + str(time.time())).encode()).hexdigest()[:12]
+    with state_lock():
+        st = load_state()
+        pend = st.setdefault("pending_bigfile", {})
+        pend[bid] = {"url": url, "filename": filename, "caption": caption,
+                     "chat_id": cid, "bytes": probe.get("bytes"),
+                     "name": name, "created_at": time.time()}
+        # keep only the newest few pending choices
+        for old in sorted(pend, key=lambda k: pend[k].get("created_at", 0))[:-5]:
+            pend.pop(old, None)
+        save_state(st)
+    feasible = bool(probe.get("split_feasible"))
+    text = (f"حاجی، این فایل ({name}) حدود {size_mb} مگابایته و بالای ۲ گیگه؛ "
+            "تلگرام اجازهٔ ارسال یک‌تکه‌اش رو نمی‌ده.\n")
+    rows = []
+    if feasible:
+        text += "می‌خواهی برات به چند قسمت تبدیل کنم و بفرستم؟"
+        rows.append([{"text": "۱ به چند تکه تبدیل کن✅️",
+                      "callback_data": f"opt:bigfile:split:{bid}"}])
+    else:
+        text += ("تبدیل به چند قسمت هم روی سرور ممکن نیست "
+                 "(حجم خیلی بالا یا فضای سرور کمه).")
+    rows.append([{"text": "۲ خیر تبدیل نکن❌️",
+                  "callback_data": f"opt:bigfile:no:{bid}"}])
+    rows.append([{"text": "۳ خودم دانلود می‌کنم",
+                  "callback_data": f"opt:bigfile:self:{bid}"}])
+    res = api("sendMessage", {"chat_id": cid, "text": text,
+                              "reply_markup": {"inline_keyboard": rows}},
+              retry=False)
+    return bid, (res or {}).get("message_id")
+
+
+def cmd_bigfile_choice(a):
+    """Handle the owner's tap on the >2GB choice buttons."""
+    cid, _ = _require_owner_private_chat(a.chat_id)
+    plan = _ack_plan(a)
+    with state_lock():
+        st = load_state()
+        rec = (st.get("pending_bigfile") or {}).pop(a.id, None)
+        save_state(st)
+    if not rec or str(rec.get("chat_id")) != str(cid):
+        out({"ok": True, "stale": True, "ack": _run_ack(plan),
+             "note": "choice expired or already handled"})
+        return
+    require_confirm(a, {"action": "bigfile-choice", "chat_id": cid,
+                        "choice": a.choice, "name": rec.get("name")})
+    if a.choice == "no":
+        api("sendMessage", {"chat_id": cid, "text":
+            "باشه حاجی، تبدیل نکردم و فایل دانلود نشد ❌"}, retry=False)
+        out({"ok": True, "choice": "no", "downloaded": False,
+             "ack": _run_ack(plan)})
+        return
+    if a.choice == "self":
+        api("sendMessage", {"chat_id": cid, "text":
+            "حاجی، لینک مستقیم دانلود:\n" + rec["url"]}, retry=False)
+        out({"ok": True, "choice": "self", "downloaded": False,
+             "ack": _run_ack(plan)})
+        return
+    # split: gateway downloads once, sends <2GB parts in order
+    op = f"fetch-send:bigfile:{a.id}"
+    res = _gateway_fetch_send(cid, rec["url"], rec.get("filename"),
+                              rec.get("caption"), op, split=True)
+    api("sendMessage", {"chat_id": cid, "text":
+        "حاجی، همهٔ قسمت‌ها به ترتیب فرستاده شد ✅\n"
+        "برای چسباندن: همه رو دانلود کن و به ترتیب کنار هم بذار؛ "
+        f"در لینوکس/ترمینال: cat {rec.get('name')}.part* > {rec.get('name')}\n"
+        "در ویندوز: copy /b "
+        f"{rec.get('name')}.part001+{rec.get('name')}.part002+... {rec.get('name')}"},
+        retry=False)
+    out({"ok": True, "choice": "split", "parts": res.get("parts"),
+         "message_ids": res.get("message_ids"), "bytes": res.get("bytes"),
+         "ack": _run_ack(plan)})
 
 
 def cmd_fetch_send(a):
@@ -5701,6 +5806,18 @@ def cmd_fetch_send(a):
     require_confirm(a, {"action": "fetch-send", "chat_id": cid,
                         "url_host": urllib.parse.urlsplit(url).hostname,
                         "filename": a.filename})
+    probe = _gateway_fetch_probe(cid, url, a.filename)
+    if probe and probe.get("over_limit"):
+        bid, mid = _bigfile_ask(cid, url, a.filename, caption, probe)
+        out({"ok": True, "needs_choice": True, "bigfile_id": bid,
+             "bytes": probe.get("bytes"),
+             "split_feasible": bool(probe.get("split_feasible")),
+             "question_message_id": mid, "downloaded": False,
+             "ack": _run_ack(plan),
+             "note": "Over 2000 MB: owner asked in Persian before any "
+                     "download; handle the opt:bigfile:<choice>:<id> "
+                     "callback with bigfile-choice."})
+        return
     _ledger_begin(operation_id, "fetch-send", op_payload)
     try:
         res = _gateway_fetch_send(
@@ -16660,6 +16777,13 @@ def build_parser():
     sp.add_argument("--caption")
     sp.add_argument("--status-task-id",
                     help="live status task id for progress labels")
+
+    sp = add("bigfile-choice", cmd_bigfile_choice,
+             "handle the owner's >2GB file choice (split/no/self)")
+    chat(sp); extras(sp); confirm(sp)
+    sp.add_argument("--id", required=True)
+    sp.add_argument("--choice", choices=["split", "no", "self"],
+                    required=True)
 
     sp = add("send-rich", cmd_send_rich,
              "send a rich message (tables/headings; only where needed)")
