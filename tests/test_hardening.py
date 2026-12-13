@@ -20,8 +20,23 @@ class TestLeaseAndCrash(W):
         self.fake.updates.append(msg(10, 111, "a"))
         base = tg.time.time()
         self.assertEqual(self.watch()[1]["event"], "messages")
+        d = tg.load_state()["delivered"]["10"]
+        self.assertAlmostEqual(d["until"] - d["delivered_at"], 600,
+                               delta=2)
         with mock.patch.object(tg.time, "time", return_value=base + 500):
             self.assertEqual(self.watch()[1]["event"], "idle")
+        # v3.9.6: by then the watchman's auto live status is
+        # running, and it extends the lease past 10 minutes...
+        with mock.patch.object(tg.time, "time", return_value=base + 700):
+            self.assertEqual(self.watch()[1]["event"], "idle")
+        self.assertIn("10:work", tg.load_state()["live_statuses"])
+        # ...but with no running status the expired lease
+        # redelivers at once.
+        with tg.state_lock():
+            st = tg.load_state()
+            st["live_statuses"] = {}
+            st["delivered"]["10"]["until"] = base + 650
+            tg.save_state(st)
         with mock.patch.object(tg.time, "time", return_value=base + 700):
             self.assertEqual(self.watch()[1]["event"], "messages")
 

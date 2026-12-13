@@ -70,7 +70,7 @@ class TestWatch(W):
         self.watch()
         self.assertEqual(tg.load_state()["offset"], 8)
 
-    def test_lease_blocks_redelivery_then_expires_then_drops(self):
+    def test_lease_blocks_redelivery_then_expires_owner_never_dropped(self):
         self.pair()
         self.fake.updates.append(msg(10, 111, "a"))
         self.assertEqual(self.watch()[1]["event"], "messages")
@@ -79,12 +79,16 @@ class TestWatch(W):
         for i, expect in ((1, "messages"), (2, "messages")):
             with mock.patch.object(tg.time, "time", return_value=base + 1000 * i):
                 self.assertEqual(self.watch()[1]["event"], expect)
-        with mock.patch.object(tg.time, "time", return_value=base + 3000):
-            self.assertEqual(self.watch()[1]["event"], "idle")
-        self.assertTrue(any("could not process" in s["text"] for s in self.fake.sent))
-        with mock.patch.object(tg.time, "time", return_value=base + 4000):
-            self.assertEqual(self.watch()[1]["event"], "idle")
-        self.assertEqual(tg.load_state()["delivered"], {})
+        # v3.9.6: the owner's private message is never dropped for
+        # exceeding MAX_DELIVERIES — it keeps coming back with
+        # lease spacing until acked, and no drop notice is sent.
+        for i in (3, 4, 5):
+            with mock.patch.object(tg.time, "time",
+                                   return_value=base + 1000 * i):
+                self.assertEqual(self.watch()[1]["event"], "messages")
+        self.assertFalse(any("could not process" in s["text"]
+                             for s in self.fake.sent))
+        self.assertIn("10", tg.load_state()["delivered"])
 
     def test_send_ack_upto_only_on_success(self):
         self.pair()

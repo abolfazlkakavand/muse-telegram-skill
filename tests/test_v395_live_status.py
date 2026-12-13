@@ -135,8 +135,8 @@ class TestAutoStart(V395):
         self.assertTrue(rec["auto"])
         self.assertEqual(rec["state"], "running")
         self.assertEqual(rec["label"], "فایل رو دانلود می‌کنه")
-        # No model heartbeat: the safety net must not keep a dead
-        # model's lease alive.
+        # No model heartbeat is recorded; since v3.9.6 the running
+        # auto status itself extends the lease (capped at 2h).
         self.assertIsNone(rec["model_heartbeat_at"])
         sent = [b for b in self.calls("sendMessage")
                 if "میوز داره فایل رو دانلود می‌کنه" in b.get("text", "")]
@@ -240,10 +240,10 @@ class TestAckAutoDelete(V395):
 
 class TestDocsAndVersion(unittest.TestCase):
     def test_version_bumped_both(self):
-        self.assertEqual(tg.VERSION, "3.9.5")
-        self.assertIn('RELAY_VERSION = "3.9.5"',
+        self.assertEqual(tg.VERSION, "3.9.6")
+        self.assertIn('RELAY_VERSION = "3.9.6"',
                       read("server-relay", "server.js"))
-        self.assertIn("version 3.9.5", read("SKILL.md"))
+        self.assertIn("version 3.9.6", read("SKILL.md"))
 
     def test_docs_carry_work_rule(self):
         core = read("SKILL.md")
