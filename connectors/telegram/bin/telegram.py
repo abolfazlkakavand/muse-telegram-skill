@@ -95,7 +95,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.8.6"
+VERSION = "3.8.7"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -10746,6 +10746,27 @@ def _deliver():
     refs = _read_references(due, should_warn, rotation_action)
     if refs:
         body["read_references"] = refs
+    # Plain-message fast path tag: a wake the agent can answer with
+    # no reference/tool/status/memory step gets a directive `next`
+    # naming the exact two parallel blocks, so no routing decision
+    # sits between the wake and the reply. Anything special (owner
+    # command, callback, group, non-owner, attachment, forward,
+    # rotation action, routed reference) keeps the normal `next`.
+    _special = ("owner_command", "callback", "pair_pending",
+                "live_status_cancel", "group_reply_choice",
+                "poll_closed", "revoke_backup", "attachments",
+                "forward_origin", "group_tasks")
+    if (len(chats_in_due) == 1 and not refs and not should_warn
+            and not rotation_action
+            and all(m.get("from_owner")
+                    and m.get("chat_type") == "private"
+                    and not any(m.get(k) for k in _special)
+                    for m in due)):
+        body["next"] = (
+            f"PLAIN fast path: parallel send --ack-ids {arg} + "
+            "subscription-status; then parallel usage record + "
+            "foreground watch 120s. No background watch, "
+            "no reference read.")
     out(body)
     return True
 

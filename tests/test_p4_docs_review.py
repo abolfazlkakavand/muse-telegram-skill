@@ -31,9 +31,11 @@ class TestSkillReviewFixes(unittest.TestCase):
             self.assertIn(needle, self.skill, needle)
 
     def test_end_of_turn_rules_agree_with_hot_mode(self):
-        for needle in ("in hot mode, run the foreground `watch` there instead",
+        # v3.8.7: usage record is batched in parallel with the
+        # foreground hold, never serially before it.
+        for needle in ("usage record + foreground hold",
                        "end the turn immediately, with no extra text",
-                       "in hot mode: before starting the foreground `watch`"):
+                       "in parallel with the foreground hold"):
             self.assertIn(needle, self.skill, needle)
 
     def test_usage_reset_format_is_fixed(self):

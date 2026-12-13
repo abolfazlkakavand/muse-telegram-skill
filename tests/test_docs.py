@@ -69,7 +69,7 @@ class TestDocs(unittest.TestCase):
         with open(os.path.join(SKILL_DIR, "SKILL.md"),
                   encoding="utf-8") as fh:
             core = fh.read()
-        self.assertLess(len(core), 45000)
+        self.assertLess(len(core), 37000)  # v3.8.7 speed round 2
         refs = sorted(os.listdir(os.path.join(SKILL_DIR, "references")))
         self.assertEqual(refs, ["alarms.md", "browser.md", "commands.md",
                                 "groups.md", "rotation-memory-usage.md",
@@ -234,10 +234,14 @@ class TestDocs(unittest.TestCase):
 
     def test_skill_documents_hot_mode_hold_checklist(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("End-of-turn checklist (mandatory, every turn)",
-                       "The turn is NOT over until the foreground `watch` is running",
-                       "must be started even after the end-of-turn work",
-                       "it is never skipped"):
+        # v3.8.7: the checklist is the plain fast path's second
+        # parallel block (usage record + foreground hold); ending a
+        # plain turn without the hold is pinned as a bug.
+        for needle in ("Plain-message fast path",
+                       "Second tool block, in parallel",
+                       "Ending a plain turn without the foreground hold "
+                       "is a bug",
+                       "can never delay the hold"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_mid_job_interrupt(self):
@@ -436,9 +440,12 @@ class TestDocs(unittest.TestCase):
 
     def test_skill_documents_parallel_watch_and_send(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("Start a NEW `watch` in the background and send your "
-                       "reply in parallel",
-                       "unless hot mode is active",
+        # v3.8.7: background watch + parallel first action is the
+        # NON-plain path; plain wakes never start a background watch
+        # (it would block the foreground hold via watchman.lock).
+        for needle in ("start a NEW `watch` in the background in parallel "
+                       "with your first action",
+                       "Plain wakes never start a background `watch`",
                        "never both at once",
                        "end the turn immediately, with no extra text"):
             self.assertIn(needle, skill, needle)
