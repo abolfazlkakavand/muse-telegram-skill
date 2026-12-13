@@ -347,7 +347,7 @@ class TestUpdateNotify(UpdateBase):
             self.assertFalse(report["update_available"], version)
             self.assertFalse(report["notified"], version)
             self.assertEqual(self.fake.sent, [], version)
-        report = self.check(version="3.9.2")
+        report = self.check(version="3.9.3")
         self.assertTrue(report["update_available"])  # newer release
 
     def test_daily_gate_skips_second_check(self):

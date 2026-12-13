@@ -47,10 +47,17 @@ via the main bot (same numeric chat id, different conversation).
    in the provider panel firewall.
 3. On the file-bot server (SSH), from the repo checkout:
    `DOMAIN=file.example.com PORT=2096 sudo -E bash hooks/file-bot-setup.sh`
-   (`PORT` defaults to 2053). It prechecks DNS/ports/RAM+swap and gets
-   the TLS certificate BEFORE the heavy build, failing clearly if DNS
-   or port 80 is wrong; then it asks api_id, api_hash, bot token,
-   gateway secret, owner chat id interactively.
+   (`PORT` defaults to 2053). It prechecks DNS/ports and gets the TLS
+   certificate first, failing clearly if DNS or port 80 is wrong (if
+   x-ui/xray holds port 80, stop it temporarily — `sudo systemctl stop
+   x-ui` — and start it again after setup; once the certificate exists,
+   port 80 is no longer needed). On Ubuntu 24.04 x86_64 it downloads
+   the prebuilt local Bot API server from this repo's GitHub release
+   and verifies its SHA256 — no hours-long compile; other OS/arch
+   falls back to a source build. Then it asks api_id, api_hash, bot
+   token, gateway secret, owner chat id interactively. **api_hash, the
+   bot token and the gateway secret are typed hidden: nothing appears
+   on screen while typing/pasting — press Enter after each.**
 4. Before first local login, `logOut` the file bot on the cloud (the
    gateway allowlists it once running; a fresh bot that never polled
    cloud still needs logOut before local use). After logOut it cannot
