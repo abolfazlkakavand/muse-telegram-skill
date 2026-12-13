@@ -1,0 +1,34 @@
+name: release-asset
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/release-asset.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build telegram-bot-api (pinned upstream)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ gperf libssl-dev zlib1g-dev
+          git clone https://github.com/tdlib/telegram-bot-api.git src
+          cd src && git checkout 5df614c91dab8662cfbb24a501ec89949fdcfebb
+          git submodule update --init --depth 1 td
+          cd ..
+          cmake -S src -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target telegram-bot-api -j"$(nproc)"
+          ./build/telegram-bot-api --version
+          mkdir dist && cp build/telegram-bot-api dist/ && strip dist/telegram-bot-api
+          chmod 755 dist/telegram-bot-api
+          ./dist/telegram-bot-api --version
+          tar -czf telegram-bot-api-ubuntu24.04-x86_64.tar.gz -C dist telegram-bot-api
+          sha256sum telegram-bot-api-ubuntu24.04-x86_64.tar.gz > telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256
+          cat telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256
+      - name: Upload to v3.9.2 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v3.9.2 telegram-bot-api-ubuntu24.04-x86_64.tar.gz telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256 --clobber --repo "$GITHUB_REPOSITORY"
