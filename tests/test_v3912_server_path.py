@@ -18,11 +18,11 @@ FB = (ROOT / "connectors/telegram/references/file-bot.md").read_text()
 
 class Versions(unittest.TestCase):
     def test_versions(self):
-        self.assertEqual(tg.VERSION, "3.9.21")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.21")
-        self.assertIn('RELAY_VERSION = "3.9.21"',
+        self.assertEqual(tg.VERSION, "3.9.22")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.22")
+        self.assertIn('RELAY_VERSION = "3.9.22"',
                       (ROOT / "connectors/telegram/server-relay/server.js").read_text())
-        self.assertIn("version 3.9.21", SKILL)
+        self.assertIn("version 3.9.22", SKILL)
 
 class GatewayUpload(unittest.TestCase):
     def setUp(self):
@@ -184,7 +184,7 @@ class SkillSide(unittest.TestCase):
         self.assertEqual(out.call_args[0][0]["watchmen"]["main"]["action"],
                          "intentionally-stopped")
     def test_docs_rules(self):
-        for t in ["url-probe", "watchmen-ensure --restart --reason update --confirm",
+        for t in ["url-probe", "watchmen-ensure --restart --handoff --reason update --confirm",
                   "در صف ارساله", "sent_as"]:
             self.assertIn(t, SKILL)
         for t in ["Gateway version lag", "Resumable upload", "Queue (v3.9.13)",
