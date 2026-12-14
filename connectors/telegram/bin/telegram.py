@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.28"
+VERSION = "3.9.29"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -12939,8 +12939,8 @@ def _checkupdate_result_text(report):
         lines = [f"آخرین نسخه نصبه ✅ نسخه {_ltr(VERSION)}"]
     elif latest:
         lines = [f"نسخهٔ فعلی {_ltr(VERSION)} از آخرین نسخهٔ "
-                 f"منتشرشده ({_ltr(latest)}) جلوتره؛ چیزی برای "
-                 "نصب نیست."]
+                 f"روی main/Release ({_ltr(latest)}) جلوتره؛ چیزی "
+                 "برای نصب نیست."]
     else:
         lines = ["بررسی نسخه انجام نشد؛ کمی بعد دوباره امتحان کن."]
     behind = [r for r in (report.get("relays") or [])
@@ -17486,7 +17486,8 @@ def _github_opener():
     return urllib.request.build_opener(*handlers)
 
 
-_GITHUB_HOSTS = ("api.github.com", "codeload.github.com")
+_GITHUB_HOSTS = ("api.github.com", "codeload.github.com",
+                 "raw.githubusercontent.com")
 
 
 def _github_get(url, max_bytes, timeout=30):
@@ -17513,8 +17514,8 @@ def _github_get(url, max_bytes, timeout=30):
     return raw
 
 
-def _fetch_latest_release():
-    """Latest published release of the skill repo (public API, no token).
+def _fetch_latest_github_release():
+    """Latest published GitHub release of the skill repo (public API, no token).
     Returns {version, tag, notes, zipball_url, html_url}."""
     url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
     try:
@@ -17537,7 +17538,7 @@ def _fetch_latest_release():
         tag=urllib.parse.unquote(m.group(1))
         if parse_version(tag) is None: raise
         version=tag[1:] if tag.startswith("v") else tag
-        return {"version":version,"tag":tag,"notes":"","zipball_url":f"https://api.github.com/repos/{UPDATE_REPO}/zipball/{urllib.parse.quote(tag,safe='')}","html_url":loc}
+        return {"version":version,"tag":tag,"source":"release","notes":"","zipball_url":f"https://api.github.com/repos/{UPDATE_REPO}/zipball/{urllib.parse.quote(tag,safe='')}","html_url":loc}
     try:
         data = json.loads(raw.decode("utf-8", "replace"))
     except ValueError:
@@ -17553,12 +17554,101 @@ def _fetch_latest_release():
     if not isinstance(zipball, str) or not zipball:
         zipball = (f"https://api.github.com/repos/{UPDATE_REPO}"
                    f"/zipball/{urllib.parse.quote(tag, safe='')}")
-    return {"version": version, "tag": tag,
+    return {"version": version, "tag": tag, "source": "release",
             "notes": data.get("body") if isinstance(data.get("body"), str)
             else "",
             "zipball_url": zipball,
             "html_url": data.get("html_url")
             if isinstance(data.get("html_url"), str) else None}
+
+
+def _version_from_skill_md(text):
+    """Version declared by a SKILL.md maturity line, or None."""
+    m = re.search(r"(?m)^🧪 Draft, v([0-9]+(?:\.[0-9]+)*)\.", text or "")
+    if not m or parse_version(m.group(1)) is None:
+        return None
+    return m.group(1)
+
+
+def _fetch_main_branch_update():
+    """Latest version on the repo's main branch.
+
+    Releases can lag far behind main (the owner publishes every fix to
+    main; the newest GitHub Release was still 3.9.6 while main was
+    3.9.28, so a tester on 3.9.8 was told he was ahead and nothing
+    could install). Main is therefore an update source in its own
+    right. The candidate is pinned to the exact commit whose SKILL.md
+    declared the version, so the archive installed after the owner's
+    two taps is the code that was checked, never whatever main moved
+    to in between. Public API/raw only, no token."""
+    branch_url = f"https://api.github.com/repos/{UPDATE_REPO}/branches/main"
+    try:
+        raw = _github_get(branch_url, 1024 * 1024, timeout=15)
+        data = json.loads(raw.decode("utf-8", "replace"))
+        commit = data.get("commit") if isinstance(data, dict) else None
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise CliError("GitHub main branch has no usable commit", 1)
+        contents_url = (
+            f"https://api.github.com/repos/{UPDATE_REPO}/contents/"
+            f"connectors/telegram/SKILL.md?ref={sha}")
+        raw = _github_get(contents_url, 1024 * 1024, timeout=15)
+        data = json.loads(raw.decode("utf-8", "replace"))
+        encoded = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(encoded, str):
+            raise CliError("GitHub main SKILL.md is unreadable", 1)
+        import base64 as _base64
+        skill_md = _base64.b64decode(encoded).decode("utf-8", "replace")
+        version = _version_from_skill_md(skill_md)
+        if version is None:
+            raise CliError("GitHub main SKILL.md has no usable version", 1)
+        return {"version": version, "tag": f"main@{sha[:7]}",
+                "source": "main", "commit_sha": sha,
+                "notes": "نسخهٔ تازه روی شاخهٔ main منتشر شده؛ "
+                         "بررسی آپدیت دیگر فقط به GitHub Release "
+                         "وابسته نیست.",
+                "zipball_url": (f"https://api.github.com/repos/"
+                                f"{UPDATE_REPO}/zipball/{sha}"),
+                "html_url": f"https://github.com/{UPDATE_REPO}/tree/{sha}"}
+    except CliError as exc:
+        if "403" not in str(exc) and "rate limit" not in str(exc).lower():
+            raise
+        # Rate-limited API on a shared IP: raw main SKILL.md is not
+        # rate-limited the same way. The archive is then main itself;
+        # install still validates the archive version equals the
+        # notified version before replacing anything.
+        raw = _github_get(
+            f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/"
+            "connectors/telegram/SKILL.md", 1024 * 1024, timeout=15)
+        version = _version_from_skill_md(raw.decode("utf-8", "replace"))
+        if version is None:
+            raise CliError("GitHub main SKILL.md has no usable version", 1)
+        return {"version": version, "tag": "main", "source": "main",
+                "commit_sha": None,
+                "notes": "نسخهٔ تازه روی شاخهٔ main منتشر شده؛ "
+                         "بررسی آپدیت دیگر فقط به GitHub Release "
+                         "وابسته نیست.",
+                "zipball_url": (f"https://api.github.com/repos/"
+                                f"{UPDATE_REPO}/zipball/main"),
+                "html_url": f"https://github.com/{UPDATE_REPO}/tree/main"}
+
+
+def _fetch_latest_release():
+    """Newest installable update candidate: main branch or GitHub
+    Release, whichever is newer (equal versions prefer the stable
+    release tag). One source failing never hides a newer version the
+    other source proved; both failing is an honest check failure."""
+    candidates, errors = [], []
+    for fetch in (_fetch_main_branch_update, _fetch_latest_github_release):
+        try:
+            candidates.append(fetch())
+        except CliError as exc:
+            errors.append(str(exc))
+    if not candidates:
+        raise CliError("; ".join(errors) or "update check failed", 1)
+    candidates.sort(key=lambda c: (parse_version(c["version"]),
+                                   c.get("source") == "release"))
+    return candidates[-1]
 
 
 def _release_notes_bullets(notes, limit=UPDATE_NOTES_MAX, max_items=6):
@@ -17723,13 +17813,15 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
     report["latest_version"] = release["version"]
     report["latest_tag"] = release["tag"]
     report["html_url"] = release["html_url"]
+    report["latest_source"] = release.get("source")
+    report["latest_commit_sha"] = release.get("commit_sha")
     available = version_newer(release["version"], VERSION)
     report["update_available"] = available
     if not available:
         report["note"] = ("up to date" if parse_version(release["version"])
                           == parse_version(VERSION)
                           else "current build is ahead of the latest "
-                               "release (dev build); nothing to install")
+                               "version on main/release (dev build); nothing to install")
     relay_infos = _relay_update_info(load_state(), release["version"])
     report["relays"] = relay_infos
     if relay_infos:
