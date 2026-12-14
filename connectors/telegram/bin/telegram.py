@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.19"
+VERSION = "3.9.20"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -138,8 +138,9 @@ def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
     if detail:
         lines.append(f"جزئیات: {detail}")
     notice = {"target": "telegram_side_chat", "event": event, "bot": bot,
-            "reason": reason, "text": "\n".join(lines),
-            "relay": ("Relay `text` verbatim as ONE SEPARATE message to the "
+            "reason": reason, "pid": pid, "version": VERSION,
+            "text": "\n".join(lines),
+            "relay": ("Relay `text` verbatim to the Telegram side chat as ONE SEPARATE message to the "
                       "Telegram side chat now (one chat.send_message per "
                       "notice; if you ARE the side chat, post it as its "
                       "own message). NEVER combine two bots, or stop+start, "
@@ -147,9 +148,14 @@ def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
                       "stop/start. Then run `notices ack --ids <id>` "
                       "so it is not relayed twice.")}
     try:
-        notice["id"] = _queue_side_notice(notice)
+        notice["id"], notice["duplicate"] = _queue_side_notice(notice)
     except Exception:
         notice["id"] = None
+        notice["duplicate"] = False
+    if notice["duplicate"]:
+        notice["relay"] = ("DUPLICATE notice: do NOT relay it again; "
+                           "this exact bot/event/reason/PID was already "
+                           "reported.")
     return notice
 
 def _ltr(text):
@@ -159,10 +165,103 @@ def _ltr(text):
     return "\u2066" + str(text) + "\u2069"
 
 
+def _notice_key(notice):
+    raw = json.dumps([notice.get("bot"), notice.get("event"),
+                      notice.get("reason"), notice.get("pid"),
+                      notice.get("version") or VERSION,
+                      notice.get("text")], ensure_ascii=False,
+                     sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+def _notice_path(bot):
+    d = _bot_state_dir(bot)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return os.path.join(d, "side-notices.json")
+
+def _load_notices(bot):
+    try:
+        items = json.load(open(_notice_path(bot)))
+    except Exception:
+        items = []
+    return [x for x in items if isinstance(x, dict) and x.get("id")]
+
+def _save_notices(bot, items):
+    path = _notice_path(bot)
+    tmp = path + f".tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(items[-500:], ensure_ascii=False))
+    os.replace(tmp, path)
+
+@contextmanager
+def _notice_lock(bot):
+    path = _notice_path(bot) + ".lock"
+    fh = open(path, "a+")
+    try:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+
+def _queue_side_notice(notice):
+    """Exactly once per bot/event/reason/PID/version/text.
+
+    The deterministic id plus an acked tombstone prevents install,
+    handoff, ensure and repeated relay attempts from reporting the
+    same transition again (the old id included time.time())."""
+    nid = _notice_key(notice)
+    bot = notice["bot"]
+    with _notice_lock(bot):
+        items = _load_notices(bot)
+        if any(x.get("id") == nid for x in items):
+            return nid, True
+        items.append({"id": nid, "bot": bot, "event": notice["event"],
+                      "reason": notice["reason"], "pid": notice.get("pid"),
+                      "version": notice.get("version") or VERSION,
+                      "text": notice["text"], "at": time.time(),
+                      "acked": False, "telegram_sent": False})
+        _save_notices(bot, items)
+    return nid, False
+
+def _claim_telegram_notice(bot, nid):
+    if not nid:
+        return True
+    with _notice_lock(bot):
+        items = _load_notices(bot)
+        for x in items:
+            if x.get("id") == nid:
+                if x.get("telegram_sent") or x.get("telegram_claimed"):
+                    return False
+                x["telegram_claimed"] = True
+                _save_notices(bot, items)
+                return True
+    return True
+
+def _finish_telegram_notice(bot, nid, sent):
+    if not nid:
+        return
+    with _notice_lock(bot):
+        items = _load_notices(bot)
+        for x in items:
+            if x.get("id") == nid:
+                x["telegram_sent"] = bool(sent)
+                # A failed/unknown send is not retried automatically:
+                # exactly-once reporting beats a possible duplicate.
+                x["telegram_claimed"] = True
+        _save_notices(bot, items)
+
 def _send_watchman_notice(bot, notice):
-    """Best-effort Telegram notice via ONLY that bot (owner v3.9.15)."""
+    """Best-effort Telegram notice via ONLY that bot, exactly once."""
+    if notice.get("duplicate"):
+        return False
+    nid = notice.get("id")
+    if not _claim_telegram_notice(bot, nid):
+        return False
     global BOT_NAME
     old = BOT_NAME
+    sent = False
     try:
         BOT_NAME = bot
         st = load_state()
@@ -170,37 +269,33 @@ def _send_watchman_notice(bot, notice):
         if cid:
             api("sendMessage", {"chat_id": cid, "text": notice["text"]},
                 timeout=10.0, retry=False)
-            return True
+            sent = True
     except Exception:
-        pass
+        sent = False
     finally:
         BOT_NAME = old
-    return False
+        _finish_telegram_notice(bot, nid, sent)
+    return sent
 
-def _queue_side_notice(notice):
-    import hashlib
-    nid=hashlib.sha256((notice["bot"]+notice["event"]+notice["reason"]+notice["text"]+str(time.time())).encode()).hexdigest()[:16]
-    d=_bot_state_dir(notice["bot"]);os.makedirs(d,mode=0o700,exist_ok=True);path=os.path.join(d,"side-notices.json")
-    try:items=json.load(open(path))
-    except Exception:items=[]
-    items=[x for x in items if isinstance(x,dict)][-49:];items.append({"id":nid,"bot":notice["bot"],"event":notice["event"],"reason":notice["reason"],"text":notice["text"],"at":time.time()})
-    tmp=path+".tmp";open(tmp,"w").write(json.dumps(items,ensure_ascii=False));os.replace(tmp,path);return nid
 def _pending_side_notices():
-    out=[]
-    for bot in ("main","file"):
-        try:items=json.load(open(os.path.join(_bot_state_dir(bot),"side-notices.json")))
-        except Exception:items=[]
-        out+=[x for x in items if isinstance(x,dict)]
+    out = []
+    for bot in ("main", "file"):
+        out += [x for x in _load_notices(bot) if not x.get("acked")]
     return out
+
 def cmd_notices(a):
-    if a.action=="ack":
-        ids=set((a.ids or "").split(","))
-        for bot in ("main","file"):
-            path=os.path.join(_bot_state_dir(bot),"side-notices.json")
-            try:items=json.load(open(path))
-            except Exception:items=[]
-            items=[x for x in items if x.get("id") not in ids];tmp=path+".tmp";open(tmp,"w").write(json.dumps(items,ensure_ascii=False));os.replace(tmp,path)
-    out({"ok":True,"pending_side_notices":_pending_side_notices()})
+    if a.action == "ack":
+        ids = {x for x in (a.ids or "").split(",") if x}
+        for bot in ("main", "file"):
+            with _notice_lock(bot):
+                items = _load_notices(bot)
+                for x in items:
+                    if x.get("id") in ids:
+                        x["acked"] = True
+                        x["acked_at"] = time.time()
+                _save_notices(bot, items)
+    out({"ok": True, "pending_side_notices": _pending_side_notices()})
+
 def _send_bot_text(bot,text):
     global BOT_NAME;old=BOT_NAME
     try:
@@ -13681,8 +13776,12 @@ def cmd_stop(a):
                  "failed", "failure", pid=killed,
                  detail="بعد از دستور توقف هنوز در حال اجراست")})
         sys.exit(1)
-    _notice = _side_chat_notice("stopped", reason, pid=killed)
-    _send_watchman_notice(BOT_NAME, _notice)
+    _notice = (_side_chat_notice("stopped", reason, pid=killed)
+               if killed else None)
+    if _notice and not _notice.get("duplicate"):
+        _send_watchman_notice(BOT_NAME, _notice)
+    elif _notice and _notice.get("duplicate"):
+        _notice = None
     out({"ok": True, "killed_pid": killed, "still_running": False,
          "side_chat_notice": _notice,
          "next": "Relay side_chat_notice to the side chat. Disable "
@@ -13754,9 +13853,11 @@ def cmd_watchmen_ensure(a):
             results[bot] = {"stopped_pid": pid,
                             "running": _watch_pid_in(sdir, bot)
                             is not None}
-        notices = [_side_chat_notice("stopped", "handoff", bot=b,
-                                     pid=results[b]["stopped_pid"])
-                   for b in ("main", "file")]
+        notices = [n for n in (
+            _side_chat_notice("stopped", "handoff", bot=b,
+                              pid=results[b]["stopped_pid"])
+            for b in ("main", "file")
+            if results[b]["stopped_pid"]) if not n.get("duplicate")]
         for n in notices:
             _send_watchman_notice(n["bot"], n)
         out({"ok": True, "version": VERSION, "handoff": results,
@@ -13843,12 +13944,15 @@ def cmd_watchmen_ensure(a):
         "update" if a.restart else "restart")
     notices = []
     for b, r in results.items():
+        if r["action"] == "already-running" and r["running"]:
+            continue
         ev = r["action"] if r["running"] else "failed"
         n = _side_chat_notice(ev, reason if r["running"] else "failure",
                               bot=b, pid=r.get("pid"))
+        if n.get("duplicate"):
+            continue
         notices.append(n)
-        if r["action"] != "already-running":
-            _send_watchman_notice(b, n)
+        _send_watchman_notice(b, n)
     out({"ok": ok, "version": VERSION, "watchmen": results,
          "side_chat_notices": notices,
          "note": ("Both watchmen verified running (detached). "
