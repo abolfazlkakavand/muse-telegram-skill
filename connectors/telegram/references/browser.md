@@ -2,6 +2,8 @@
 
 Read before any browser work (live server, Notte, open/close, panel, screenshots) or a `closemebrowser_notte` wake. Core safety rules in SKILL.md always apply.
 
+**Per-bot setup / no command loop (v3.9.17):** browser relay/Notte config and sessions are separate per bot. A `/browser` wake carries `browser_setup` (`bot`, `relay_configured`, `notte_configured`, `live_configured`, `guidance_fa`). If `live_configured` is false, NEVER tell the owner to use `/openmebrowser` (it cannot work on that bot) and never bounce them between `/browser` and `/openmebrowser`: send `guidance_fa` (live browser not set up for this bot; use the main bot or ask to set this bot up; screenshots mode only if they explicitly want it). `/openmebrowser`/`/closemebrowser` typed manually on an unconfigured bot answer the same clear Persian text natively, and their menu entries stay hidden until that bot is configured.
+
 **`/browser` live mode (own server)**
 - **When:** the owner asks for the live browser («مرورگر سرور» — the owner may also use the old name «مرورگر روی سرور خودت» for the same browser) or taps «🌐 مرورگر سرور». If no relay is configured (`server-browser relay-list` empty), say the server is not connected yet and offer the screenshots mode instead — never pretend the live mode works.
 - **Several browsers at once:** the Muse, own-server and Notte browsers can ALL stay open simultaneously, with no limit — opening one NEVER closes another, and never tell the owner that opening one browser closes another. Each has its own session record (`browser`, `server_browser`, `notte_browser` + `notte_live_browser`); `active_browser` is only the owner's last pick. Status outputs carry `open_browsers` (the recorded-open kinds) — show which are open when you ask.

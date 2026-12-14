@@ -22,5 +22,5 @@ anything not actually verified.
 EVERY stop/start/restart/handoff/failure (install, update, manual, owner /stop, hook restart, crash) is reported in the Telegram side chat: concise Persian, reason + needed details (version, PID, pending), not long, not vague. CLI outputs carry per-bot `side_chat_notice(s).text` naming ربات اصلی/ربات فایل — relay each verbatim; Telegram notice only via that bot to the side chat (`chat.send_message`; post it here if you are the side chat). Before stopping for install/update send the side-chat notice first and the same to paired Telegram; run `watchmen-ensure --restart --reason update --confirm`, then `--handoff`, start both background watches, verify `status` for both, then side-chat connected notice + per-bot Telegram «اتصال برگشت» notice Never silent stop/start — that silence is the bug the owner reported.
 
 
-## Both bots + side-chat notices (v3.9.16)
+## Both bots + side-chat notices (v3.9.17)
 Daily/explicit update check runs for main AND file bot; notify/install result goes to both. /checkupdate falls back from rate-limited GitHub API to web latest-release redirect. Watchman notices queue persistently until relayed to Muse side chat and acked (`notices list|ack --ids`).
