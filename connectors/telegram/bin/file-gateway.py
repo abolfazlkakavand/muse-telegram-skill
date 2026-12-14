@@ -37,7 +37,7 @@ MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
 CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
-GATEWAY_VERSION = "3.9.20"
+GATEWAY_VERSION = "3.9.21"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -93,7 +93,8 @@ ALLOWED_METHODS = {
     "getMyCommands", "getChatMember", "sendLocation", "forwardMessage",
     "copyMessage", "pinChatMessage", "unpinChatMessage", "logOut",
     "close", "sendRichMessage", "deleteMyCommands",
-    "editMessageReplyMarkup", "leaveChat",
+    "editMessageReplyMarkup", "leaveChat", "setMyProfilePhoto",
+    "getUserProfilePhotos",
 }
 SEND_METHODS = {m for m in ALLOWED_METHODS if m.startswith("send")}
 
