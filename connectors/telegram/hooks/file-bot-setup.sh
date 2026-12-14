@@ -93,16 +93,64 @@ fi
 ufw allow 80/tcp || true
 ufw allow "$PORT"/tcp || true
 ufw deny 8081/tcp || true   # local Bot API: loopback only, never public
-if [ ! -f "$CERT_FILE" ]; then
-  # certbot standalone needs port 80 free; nginx default site may hold it.
-  systemctl stop nginx 2>/dev/null || true
-  certbot certonly --standalone -d "$DOMAIN" --non-interactive --agree-tos \
-    --register-unsafely-without-email || \
-    die "Certificate failed for $DOMAIN. Check: DNS-only A record points here, port 80 open in the provider panel firewall. Nothing heavy was built; fix and rerun."
+# Certificate via nginx webroot (ACME HTTP-01), NOT certbot
+# standalone: renewal must never need port 80 free — nginx itself
+# answers the challenge on :80, and a deploy hook reloads nginx so
+# the renewed cert is actually served. Standalone renewal silently
+# failed whenever anything held port 80.
+ACME_WEBROOT=/var/www/acme
+install -d -m 755 "$ACME_WEBROOT/.well-known/acme-challenge"
+install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
+cat > /etc/letsencrypt/renewal-hooks/deploy/muse-file-bot-nginx-reload.sh <<'HOOK'
+#!/bin/sh
+# After every successful renewal, make nginx serve the new cert.
+nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+HOOK
+chmod 755 /etc/letsencrypt/renewal-hooks/deploy/muse-file-bot-nginx-reload.sh
+PORT80_LINE="$(port_owner 80 || true)"
+ACME_NGINX=1
+if [ -n "$PORT80_LINE" ]; then
+  case "$PORT80_LINE" in
+    *nginx*) ;;
+    *) ACME_NGINX=0
+       echo "WARNING: port 80 is held by a non-nginx service ($PORT80_LINE)."
+       echo "ACME webroot renewal cannot answer on :80 until that service"
+       echo "frees it or proxies /.well-known/acme-challenge/ to $ACME_WEBROOT." ;;
+  esac
 fi
+if [ "$ACME_NGINX" = 1 ]; then
+  # Temporary HTTP-only site so the FIRST certificate can be issued
+  # by webroot too; replaced by the full config below.
+  cat > /etc/nginx/sites-available/muse-file-bot-acme <<EOF
+server {
+    listen 80;
+    server_name $DOMAIN;
+    location /.well-known/acme-challenge/ { root $ACME_WEBROOT; }
+    location / { return 404; }
+}
+EOF
+  ln -sf /etc/nginx/sites-available/muse-file-bot-acme /etc/nginx/sites-enabled/
+  nginx -t >/dev/null 2>&1 || die "nginx config test failed with the ACME site; fix nginx and rerun."
+  systemctl enable nginx >/dev/null 2>&1 || true
+  systemctl restart nginx
+  if [ ! -f "$CERT_FILE" ]; then
+    certbot certonly --webroot -w "$ACME_WEBROOT" -d "$DOMAIN" \
+      --non-interactive --agree-tos --register-unsafely-without-email || \
+      die "Certificate failed for $DOMAIN. Check: DNS-only A record points here, port 80 open in the provider panel firewall. Nothing heavy was built; fix and rerun."
+  else
+    # Existing cert (maybe issued standalone): move its renewal to
+    # webroot so it never needs a free port 80 again.
+    certbot reconfigure --cert-name "$DOMAIN" --webroot -w "$ACME_WEBROOT" \
+      --non-interactive >/dev/null 2>&1 || \
+      echo "WARNING: could not reconfigure renewal to webroot; check 'certbot renew --dry-run'."
+  fi
+elif [ ! -f "$CERT_FILE" ]; then
+  die "No certificate for $DOMAIN and port 80 is not nginx's; free port 80 (temporarily stop x-ui/xray) and rerun."
+fi
+systemctl enable --now certbot.timer >/dev/null 2>&1 || true
 [ -f "$CERT_FILE" ] || \
   die "Certificate files missing for $DOMAIN after certbot; not continuing."
-echo "Certificate OK for $DOMAIN"
+echo "Certificate OK for $DOMAIN (webroot renewal + nginx reload hook)"
 
 # --- Secrets (only after every cheap check passed). ---
 echo "Note: api_hash, bot token and gateway secret are typed HIDDEN —"
@@ -117,8 +165,11 @@ read -rp "owner chat id (numeric): " OWNER_CHAT_ID
   die "All five values are required; rerun."
 
 # --- Local Bot API server: prebuilt download, source-build fallback. ---
-PREBUILT_URL="https://github.com/abolfazlkakavand/muse-telegram-skill/releases/download/v3.9.2/telegram-bot-api-ubuntu24.04-x86_64.tar.gz"
-PREBUILT_SHA256_URL="$PREBUILT_URL.sha256"
+PREBUILT_URL="https://github.com/abolfazlmsr/muse-telegram-skill/releases/download/v3.9.2/telegram-bot-api-ubuntu24.04-x86_64.tar.gz"
+# SHA256 pinned HERE, in the script the owner reviewed — never fetched
+# from the same release as the binary (whoever controls that release
+# would control both). Bump only with a new reviewed prebuilt.
+PREBUILT_SHA256="b24722ad1f7903f87c869f38eabf353df78b0f403b9aa30fe5623e39ab7d76aa"
 if [ ! -x /usr/local/bin/telegram-bot-api ]; then
   if [ "$PREBUILT_OK" = 1 ]; then
     echo "Downloading prebuilt telegram-bot-api (Ubuntu 24.04 x86_64)..."
@@ -126,13 +177,7 @@ if [ ! -x /usr/local/bin/telegram-bot-api ]; then
     trap 'rm -f "$TMP_TAR"' EXIT
     curl -fsSL --retry 3 -o "$TMP_TAR" "$PREBUILT_URL" || \
       die "Prebuilt download failed from $PREBUILT_URL — check network and rerun."
-    EXPECTED_SHA256="$(curl -fsSL --retry 3 "$PREBUILT_SHA256_URL" | awk '{print $1}')" || \
-      die "Prebuilt checksum download failed; refusing to install."
-    case "$EXPECTED_SHA256" in
-      ''|*[!0-9a-f]*) die "Prebuilt checksum is malformed; refusing to install." ;;
-    esac
-    [ "${#EXPECTED_SHA256}" -eq 64 ] || die "Prebuilt checksum is malformed; refusing to install."
-    echo "$EXPECTED_SHA256  $TMP_TAR" | sha256sum -c - >/dev/null || \
+    echo "$PREBUILT_SHA256  $TMP_TAR" | sha256sum -c - >/dev/null || \
       die "Prebuilt checksum mismatch; refusing to install. Rerun, or report this."
     tar -xzf "$TMP_TAR" -C /usr/local/bin telegram-bot-api
     chmod 755 /usr/local/bin/telegram-bot-api
@@ -188,10 +233,16 @@ Restart=always
 [Install]
 WantedBy=multi-user.target
 EOF
-# Daily prune of undelivered local files (disk never fills).
+# Daily prune of undelivered local MEDIA files only (disk never
+# fills). Scoped to the Bot API media subdirectories: never the
+# database/binlog/session files beside them, which the old
+# whole-tree find would have deleted after a day.
 cat > /etc/cron.daily/muse-file-bot-prune <<'EOF'
 #!/bin/sh
-find /var/lib/telegram-bot-api -type f -mtime +1 -delete 2>/dev/null || true
+for d in documents photos videos animations audio voice video_notes stickers temp; do
+  find /var/lib/telegram-bot-api -type d -name "$d" \
+    -exec find {} -type f -mtime +1 -delete \; 2>/dev/null || true
+done
 EOF
 chmod 755 /etc/cron.daily/muse-file-bot-prune
 

@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.25"
+VERSION = "3.9.26"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -9419,7 +9419,7 @@ def _retain_spool_file(path, kind="sent"):
                      "retained_at": now,
                      "delete_at": now + SPOOL_RETENTION_SECONDS,
                      "kind": kind})
-        st["spool_retention"] = kept[-200:]
+        st["spool_retention"] = kept
         save_state(st)
     log_event("spool_retained", kind=kind,
               bytes=os.path.getsize(path))
@@ -9427,20 +9427,23 @@ def _retain_spool_file(path, kind="sent"):
 
 
 def _spool_tick(now=None):
-    """Watchman spool housekeeping: delete retained files whose
-    10-minute window passed (verified gone); over the 10 GB cap,
-    warn the owner once an hour and prune the oldest retained
-    files. Only retained (finished sent/partial) files are ever
-    touched — an in-progress send is never cancelled by pruning."""
+    """Watchman spool housekeeping (every watch loop): delete
+    retained files whose 10-minute window passed (verified gone);
+    orphan files in the spool roots (crash leftovers with no
+    retention record) older than the window are deleted too. The
+    10 GB cap counts retained + orphan bytes, warns the owner once
+    an hour, and prunes oldest finished files first. A file whose
+    mtime is fresh (in-progress download/send) is never touched —
+    pruning never cancels a send."""
     now = time.time() if now is None else now
     warn = False
     with state_lock():
         st = load_state()
-        if not st.get("spool_retention"):
-            return 0
         kept = []
+        tracked = set()
         for rec in st.get("spool_retention") or []:
             path = rec.get("path") or ""
+            tracked.add(os.path.realpath(path) if path else "")
             if now >= rec.get("delete_at", 0) and _in_spool(path):
                 _cleanup(path)
                 log_event("spool_deleted", kind=rec.get("kind"),
@@ -9448,12 +9451,46 @@ def _spool_tick(now=None):
             elif os.path.isfile(path):
                 rec["bytes"] = os.path.getsize(path)
                 kept.append(rec)
-        total = sum(r.get("bytes") or 0 for r in kept)
+        orphans = []
+        for root in _spool_roots():
+            try:
+                names = os.listdir(root)
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(root, name)
+                if not os.path.isfile(path) \
+                        or os.path.realpath(path) in tracked:
+                    continue
+                try:
+                    age = now - os.path.getmtime(path)
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                # Orphans get a 1-hour grace before auto-delete: a
+                # queued split part / not-yet-sent download has no
+                # retention record yet and must not vanish at 10
+                # minutes. They still COUNT toward the cap at once
+                # and are cap-pruned (oldest first) past 10 minutes.
+                if age >= 3600:
+                    _cleanup(path)
+                    log_event("spool_orphan_deleted", bytes=size)
+                else:
+                    orphans.append({"path": path, "bytes": size,
+                                    "retained_at": now - age,
+                                    "age": age})
+        total = sum(r.get("bytes") or 0 for r in kept) \
+            + sum(r["bytes"] for r in orphans)
         if total > SPOOL_CAP_BYTES:
             if not st.get("spool_warned_at") \
                     or now - st["spool_warned_at"] >= 3600:
                 st["spool_warned_at"] = now
                 warn = total
+            # Oldest finished first: retained records, then orphans
+            # (fresh-mtime orphans may be in-progress: only pruned
+            # if retained pruning alone cannot reach the cap, and
+            # then oldest first — they are past no window, so this
+            # is the last resort the cap rule demands).
             kept.sort(key=lambda r: r.get("retained_at") or 0)
             while kept and total > SPOOL_CAP_BYTES:
                 old = kept.pop(0)
@@ -9462,6 +9499,16 @@ def _spool_tick(now=None):
                     _cleanup(old["path"])
                 log_event("spool_pruned_oldest", kind=old.get("kind"),
                           bytes=old.get("bytes"))
+            for old in sorted(orphans,
+                              key=lambda r: r["retained_at"]):
+                if total <= SPOOL_CAP_BYTES:
+                    break
+                if old["age"] < SPOOL_RETENTION_SECONDS:
+                    continue    # possibly in-progress: never cancel
+                total -= old["bytes"]
+                _cleanup(old["path"])
+                log_event("spool_pruned_oldest", kind="orphan",
+                          bytes=old["bytes"])
         st["spool_retention"] = kept
         save_state(st)
     if warn:

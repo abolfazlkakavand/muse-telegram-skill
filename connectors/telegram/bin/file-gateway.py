@@ -37,7 +37,7 @@ MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
 CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
-GATEWAY_VERSION = "3.9.25"
+GATEWAY_VERSION = "3.9.26"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -193,46 +193,141 @@ def _spool_warn_owner(total):
         pass
 
 
+def _dir_entries(d):
+    try:
+        return [os.path.join(d, n) for n in os.listdir(d)]
+    except OSError:
+        return []
+
+
+def _fsize(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _fmtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0
+
+
+def _active_op(op_id):
+    """True while a transfer for this op is really running, so the
+    periodic prune never deletes a file mid-send."""
+    rec = _progress_get(op_id)
+    return bool(rec and rec.get("phase") in
+                ("queued", "fetching", "downloading", "sending",
+                 "uploading"))
+
+
 def _spool_prune(protect_op=None, now=None):
-    """Delete expired spool files; over the 10 GB cap, warn the
-    owner and prune the oldest FINISHED files. In-progress files
-    (downloading/sending/fetching) and `protect_op` are never
-    touched — a send is never cancelled by pruning."""
+    """Real retention + cap, run periodically (see _prune_loop) and
+    opportunistically: expired finished spool AND upload files are
+    deleted after the 10-minute window; orphans (data/meta left by a
+    crash, corrupt meta, stale .tmp) older than the window are
+    deleted too. The 10 GB cap counts EVERYTHING in the spool —
+    fetch spool, chunked uploads and orphans — warns the owner, and
+    prunes oldest finished/orphan files first. In-progress files
+    and `protect_op` are never touched: a send is never cancelled
+    by pruning."""
     now = time.time() if now is None else now
-    metas = _spool_read_all()
-    kept = []
-    for meta in metas:
+    finished = []   # (finished_at, size, [paths]) cap candidates
+    total = 0
+    # --- fetch spool entries (meta-tracked) ---
+    known = set()
+    for meta in _spool_read_all():
+        op = meta["operation_id"]
+        data_path, meta_path = _spool_paths(op)
+        known.update((data_path, meta_path))
+        size = _fsize(data_path)
+        state = meta.get("state")
         expires = meta.get("expires_at")
-        if meta.get("state") in ("sent", "partial", "cancelled",
-                                 "complete") \
+        if state in ("sent", "partial", "cancelled", "complete",
+                     "failed") \
                 and isinstance(expires, (int, float)) \
-                and now >= expires \
-                and meta["operation_id"] != protect_op:
+                and now >= expires and op != protect_op \
+                and not _active_op(op):
             _spool_delete(meta)      # verified gone from the server
-        else:
-            kept.append(meta)
-    def size_of(meta):
-        data_path, _ = _spool_paths(meta["operation_id"])
+            continue
+        total += size
+        if state in ("sent", "partial", "cancelled", "complete",
+                     "failed") and op != protect_op \
+                and not _active_op(op):
+            finished.append((meta.get("finished_at")
+                             or meta.get("created_at") or 0,
+                             size, [data_path, meta_path]))
+    # --- chunked uploads (meta-tracked) ---
+    up_dir = os.path.join(SPOOL_DIR, "uploads")
+    for path in _dir_entries(up_dir):
+        if not path.endswith(".json"):
+            continue
         try:
-            return os.path.getsize(data_path)
-        except OSError:
-            return 0
-    total = sum(size_of(m) for m in kept)
+            with open(path, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            uid = meta["upload_id"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue    # corrupt meta: handled as orphan below
+        data_path, meta_path = _upload_paths(uid)
+        known.update((data_path, meta_path))
+        size = _fsize(data_path)
+        expires = meta.get("expires_at")
+        op = "upload:" + uid
+        if meta.get("state") in ("sent", "failed", "complete",
+                                 "cancelled", "uploading") \
+                and isinstance(expires, (int, float)) \
+                and now >= expires and not _active_op(op):
+            for fp in (data_path, meta_path):
+                try:
+                    os.unlink(fp)
+                except OSError:
+                    pass
+            continue
+        total += size
+        if meta.get("state") in ("sent", "failed", "complete",
+                                 "cancelled") \
+                and not _active_op(op):
+            finished.append((meta.get("finished_at")
+                             or meta.get("created_at") or 0,
+                             size, [data_path, meta_path]))
+    # --- orphans: crash leftovers with no (readable) meta ---
+    for path in _dir_entries(SPOOL_DIR) + _dir_entries(up_dir):
+        if path in known or os.path.isdir(path):
+            continue
+        size = _fsize(path)
+        if now - _fmtime(path) >= SPOOL_RETENTION_SECONDS:
+            try:
+                os.unlink(path)
+                continue
+            except OSError:
+                pass
+        total += size
+        finished.append((_fmtime(path), size, [path]))
     if total > SPOOL_CAP_BYTES:
         _spool_warn_owner(total)
-        finished = sorted(
-            (m for m in kept
-             if m.get("state") in ("sent", "partial", "cancelled",
-                                   "complete")
-             and m["operation_id"] != protect_op),
-            key=lambda m: m.get("finished_at") or m.get("created_at")
-            or 0)
-        for meta in finished:
+        for _at, size, paths in sorted(finished):
             if total <= SPOOL_CAP_BYTES:
                 break
-            total -= size_of(meta)
-            _spool_delete(meta)
+            total -= size
+            for fp in paths:
+                try:
+                    os.unlink(fp)
+                except OSError:
+                    pass
     return total
+
+
+def _prune_loop():
+    """Periodic housekeeping: retention/cap hold even when no new
+    transfer arrives to trigger an opportunistic prune."""
+    while True:
+        time.sleep(60)
+        try:
+            _spool_prune()
+        except Exception:
+            pass
 
 
 def _spool_find(url_sha, chat_id, now=None):
@@ -862,28 +957,8 @@ def _upload_write_meta(meta):
 
 
 def _upload_prune(now=None):
-    now = time.time() if now is None else now
-    d = os.path.join(SPOOL_DIR, "uploads")
-    try:
-        names = os.listdir(d)
-    except OSError:
-        return
-    for name in names:
-        if not name.endswith(".json"):
-            continue
-        try:
-            with open(os.path.join(d, name), encoding="utf-8") as fh:
-                meta = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        exp = meta.get("expires_at")
-        if meta.get("state") in ("sent", "failed", "complete") \
-                and isinstance(exp, (int, float)) and now >= exp:
-            for path in _upload_paths(meta["upload_id"]):
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
+    # Unified prune: uploads share the spool retention + 10 GB cap.
+    return _spool_prune(now=now)
 
 
 def _upload_init(body):
@@ -1252,4 +1327,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not TOKEN or not SECRET:
         raise SystemExit("BOT_TOKEN and GATEWAY_SECRET are required")
+    threading.Thread(target=_prune_loop, daemon=True,
+                     name="spool-prune").start()
+    _spool_prune()
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
