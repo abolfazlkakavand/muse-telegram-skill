@@ -159,9 +159,7 @@ class TestAutoStart(V395):
         self.assertEqual(tg.load_state()["live_statuses"], {})
         self.backdate(10, 16)
         tg._auto_start_live_statuses()
-        rec = tg.load_state()["live_statuses"]["10:work"]
-        self.assertEqual(rec["label"], "کار می‌کنه")
-        self.assertTrue(rec["auto"])
+        self.assertEqual(tg.load_state()["live_statuses"], {})  # plain: no orphan status
 
     def test_acked_message_gets_no_auto_status(self):
         self.deliver("اینو دانلود کن")
@@ -236,10 +234,10 @@ class TestAckAutoDelete(V395):
 
 class TestDocsAndVersion(unittest.TestCase):
     def test_version_bumped_both(self):
-        self.assertEqual(tg.VERSION, "3.9.12")
-        self.assertIn('RELAY_VERSION = "3.9.12"',
+        self.assertEqual(tg.VERSION, "3.9.13")
+        self.assertIn('RELAY_VERSION = "3.9.13"',
                       read("server-relay", "server.js"))
-        self.assertIn("version 3.9.12", read("SKILL.md"))
+        self.assertIn("version 3.9.13", read("SKILL.md"))
 
     def test_docs_carry_work_rule(self):
         core = read("SKILL.md")

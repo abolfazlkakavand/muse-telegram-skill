@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.12"
+VERSION = "3.9.13"
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -914,7 +914,7 @@ def _gateway_json(path, body, timeout=60.0):
 
 def _gateway_chunked_send(method, fields, path, filename, size,
                           offset, upload_id, progress_cb=None):
-    """Resumable chunked upload to the gateway spool (v3.9.12), then
+    """Resumable chunked upload to the gateway spool (v3.9.13), then
     gateway sends from spool. A dropped connection resumes from the
     server offset; the final send retries from spool without
     re-uploading. Raises CliError(gateway_http 403/404) when the
@@ -1078,7 +1078,7 @@ def _gateway_send_file(method, fields, field, path, filename,
                        timeout=3600.0, progress_cb=None, upload_id=None,
                        offset=0, length=None):
     """Large file via file bot. Default: resumable chunked upload to
-    the gateway spool + send-from-spool (v3.9.12). An old gateway
+    the gateway spool + send-from-spool (v3.9.13). An old gateway
     (no /upload-init) falls back to the direct multipart stream and
     the lag warning tells the owner to update it."""
     size = length if length is not None \
@@ -5178,7 +5178,8 @@ def _ack_plan(a):
 
 
 def _run_ack(plan):
-    return _ack(**plan) if plan else None
+    if not plan: return None
+    return _ack(**{k:v for k,v in plan.items() if k in ("ids","upto")})
 
 
 def cmd_send(a):
@@ -5216,6 +5217,23 @@ def cmd_send(a):
         button_rows.append(" ; ".join(specs))
     markup = _buttons(a.button, button_rows or None)
     plan = _ack_plan(a)
+    if plan is None:
+        # Manual-recovery duplicate guard (v3.9.13): a reply sent to a
+        # chat with a leased unacked owner message, without --ack-ids,
+        # used to leave it pending -> redelivery -> duplicate reply.
+        # Attach the pending ids from that exact chat automatically.
+        try:
+            with state_lock():
+                _st = load_state()
+                _ids = [int(k) for k, d in (_st.get("delivered") or {}).items()
+                        if isinstance(d, dict) and isinstance(d.get("msg"), dict)
+                        and d["msg"].get("chat_id") == cid
+                        and d["msg"].get("from_owner")
+                        and d.get("n", 0) > 0]
+            if _ids:
+                plan = {"ids": sorted(_ids), "auto": True}
+        except Exception:
+            pass
     preview_text = text if start == 0 else "\n\n".join(parts[start:])
     btn_preview = []
     if markup:
@@ -5364,7 +5382,7 @@ def _set_status_label(task_id, label):
 
 
 def _upload_progress_cb(task_id):
-    """Live-status upload % for large uploads (v3.9.12): Persian
+    """Live-status upload % for large uploads (v3.9.13): Persian
     percent + MB, throttled to a label change every >=4s or >=5%."""
     state = {"at": 0.0, "pct": -1}
     def cb(done_b, total_b, phase="uploading"):
@@ -5389,7 +5407,7 @@ def _upload_progress_cb(task_id):
 
 @contextmanager
 def _large_send_lock(task_id=None):
-    """Queue/concurrency limit (v3.9.12): only ONE large server send
+    """Queue/concurrency limit (v3.9.13): only ONE large server send
     at a time across Muse processes, protecting the small file
     server. Waiters show «در صف ارساله» in the live status; a cancel
     tap while queued aborts before anything is sent."""
@@ -7553,8 +7571,9 @@ def _auto_start_live_statuses(now=None):
                    for rec in statuses.values()):
                 continue
             label = _work_label(m)
-            threshold = WORK_STATUS_AUTO_AFTER if label \
-                else OWNER_STATUS_AUTO_AFTER
+            if not label:
+                continue  # plain/simple: never auto live status (orphan)
+            threshold = WORK_STATUS_AUTO_AFTER
             elapsed = now - float(delivered_at)
             if elapsed < threshold:
                 wait = threshold - elapsed
@@ -9966,7 +9985,7 @@ def _ack(upto=None, ids=None):
         s["handled"] += len(done)
         # Tombstone: this update is handled for good — a redelivery
         # or repeated send/status after completion is a duplicate.
-        _record_completed_updates(st, [int(k) for k in done], now)
+        _record_completed_updates(st, [int(k) for k in done] + list(unknown), now)
         save_state(st)
     acked_ids = sorted(int(k) for k in done)
     log_event("ack", upto=upto, ids=acked_ids, messages=len(done),
@@ -13551,7 +13570,7 @@ def _watch_pid_in(sdir, bot):
 
 
 def cmd_watchmen_ensure(a):
-    """Restart/verify BOTH watchmen reliably (install flow, v3.9.12).
+    """Restart/verify BOTH watchmen reliably (install flow, v3.9.13).
 
     Root cause of «watchmen stopped during install, سلام unanswered»:
     the install stopped the watchmen and the restart was a manual,
