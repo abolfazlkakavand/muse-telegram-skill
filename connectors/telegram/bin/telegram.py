@@ -97,7 +97,53 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.13"
+VERSION = "3.9.14"
+WATCHMAN_NOTICE_REASONS = {
+    "install": "نصب نسخهٔ جدید",
+    "update": "به‌روزرسانی اسکیل",
+    "manual": "دستور دستی",
+    "owner-stop": "دستور /stop مالک",
+    "restart": "راه‌اندازی دوباره",
+    "handoff": "تحویل به چت برای بیدارشدن از پیام بعدی",
+    "failure": "خطا یا خرابی",
+}
+
+def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
+                      detail=None):
+    """Concise Persian stop/start notice the agent MUST relay verbatim
+    to the Telegram side chat (owner rule v3.9.14). The CLI cannot post
+    to a Muse side chat itself, so every stop/start/failure output
+    carries this notice plus a mandatory relay instruction; silent
+    stop/start during installs is what the owner complained about."""
+    who = {"main": "واچمن اصلی", "file": "واچمن فایل",
+           "both": "هر دو واچمن"}.get(bot or BOT_NAME, "واچمن")
+    why = WATCHMAN_NOTICE_REASONS.get(reason, reason)
+    if event == "stopped":
+        head = f"⏹️ {who} قطع شد ✅"
+    elif event == "started":
+        head = f"▶️ {who} وصل شد ✅"
+    elif event == "restarted":
+        head = f"🔄 {who} دوباره وصل شد ✅"
+    elif event == "already-running":
+        head = f"✅ {who} از قبل وصل بود"
+    elif event == "intentionally-stopped":
+        head = f"⏹️ {who} خاموش ماند"
+    else:
+        head = f"⚠️ {who} وصل نشد"
+    lines = [head, f"دلیل: {why}", f"نسخه: {_ltr(VERSION)}"]
+    if pid:
+        lines.append(f"PID: {_ltr(pid)}")
+    if pending is not None:
+        lines.append(f"پیام در انتظار: {_ltr(pending)}")
+    if detail:
+        lines.append(f"جزئیات: {detail}")
+    return {"target": "telegram_side_chat", "event": event,
+            "reason": reason, "text": "\n".join(lines),
+            "relay": ("Relay `text` verbatim to the Telegram side chat "
+                      "now (chat.send_message to that chat; if you ARE "
+                      "the side chat, post it here). Never silent "
+                      "stop/start.")}
+
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
     with Unicode bidi isolates (U+2066/U+2069) so e.g. «3.7.0-dev»
@@ -12938,7 +12984,10 @@ def _step(updates):
         _write_text(spath("watchman.stopped"), iso(time.time()))
         log_event("stopped_by_owner")
         out({"ok": True, "event": "stopped",
-             "next": "Disable the watchdog hook. Do not restart."})
+             "side_chat_notice": _side_chat_notice(
+                 "stopped", "owner-stop"),
+             "next": "Relay side_chat_notice to the side chat. "
+                     "Disable the watchdog hook. Do not restart."})
         return True
     if _deliver():
         return True
@@ -12952,8 +13001,11 @@ def _crash_exit(exc):
     _health(False, detail, 1, error_since=None, retrying=False)
     out({"ok": False, "event": "unhealthy", "error": detail,
          "consecutive_errors": 1,
-         "next": "Run `doctor`, tell the user what failed, "
-                 "and do not restart in a loop."})
+         "side_chat_notice": _side_chat_notice(
+             "failed", "failure", detail=detail),
+         "next": "Relay side_chat_notice to the side chat. Run "
+                 "`doctor`, tell the user what failed, and do not "
+                 "restart in a loop."})
     sys.exit(EXIT_UNHEALTHY)
 
 
@@ -13403,8 +13455,11 @@ def cmd_watch(a):
                     log_event("unhealthy", errors=errors, error_code=code)
                     out({"ok": False, "event": "unhealthy", "error": err_text,
                          "hint": hint, "consecutive_errors": errors,
-                         "next": "Run `doctor`, tell the user what failed, "
-                                 "and do not restart in a loop."})
+                         "side_chat_notice": _side_chat_notice(
+                             "failed", "failure", detail=err_text),
+                         "next": "Relay side_chat_notice to the side "
+                                 "chat. Run `doctor`, tell the user what "
+                                 "failed, and do not restart in a loop."})
                     sys.exit(EXIT_UNHEALTHY)
                 _health(False, exc, errors, error_since=error_since, retrying=True)
                 if not long_outage_logged and now - error_since >= LONG_OUTAGE_SECONDS:
@@ -13529,16 +13584,25 @@ def cmd_lease(a):
 
 
 def cmd_stop(a):
+    reason = getattr(a, "reason", None) or "manual"
     _write_text(spath("watchman.stopped"), iso(time.time()))
     killed = _kill_watch(_watch_pid())
     still = _watch_pid() is not None
-    log_event("stop", killed_pid=killed, still_running=still)
+    log_event("stop", killed_pid=killed, still_running=still,
+              reason=reason)
     if still:
         out({"ok": False, "killed_pid": killed, "still_running": True,
-             "error": "watchman is still running after SIGTERM/SIGKILL"})
+             "error": "watchman is still running after SIGTERM/SIGKILL",
+             "side_chat_notice": _side_chat_notice(
+                 "failed", "failure", pid=killed,
+                 detail="بعد از دستور توقف هنوز در حال اجراست")})
         sys.exit(1)
     out({"ok": True, "killed_pid": killed, "still_running": False,
-         "next": "Disable the watchdog hook now."})
+         "side_chat_notice": _side_chat_notice(
+             "stopped", reason, pid=killed),
+         "next": "Relay side_chat_notice to the side chat. Disable "
+                 "the watchdog hook now (unless this stop is part of "
+                 "an install/update restart)."})
 
 
 def _bot_state_dir(bot):
@@ -13606,7 +13670,10 @@ def cmd_watchmen_ensure(a):
                             "running": _watch_pid_in(sdir, bot)
                             is not None}
         out({"ok": True, "version": VERSION, "handoff": results,
-             "next": "NOW start both as background commands in this "
+             "side_chat_notice": _side_chat_notice(
+                 "stopped", "handoff", bot="both"),
+             "next": "Relay side_chat_notice to the side chat, then "
+                     "NOW start both as background commands in this "
                      "chat: `python3 bin/telegram.py watch` and "
                      "`python3 bin/telegram.py --bot file watch`, "
                      "then verify `status` for both. Pending "
@@ -13682,7 +13749,23 @@ def cmd_watchmen_ensure(a):
             "stopped_marker": os.path.exists(
                 os.path.join(sdir, "watchman.stopped"))}
     ok = all(r["running"] for r in results.values())
+    reason = getattr(a, "reason", None) or (
+        "update" if a.restart else "restart")
+    actions = {r["action"] for r in results.values()}
+    if not ok:
+        notice = _side_chat_notice(
+            "failed", "failure", bot="both",
+            detail="؛ ".join(
+                f"{b}: {'وصل' if r['running'] else 'قطع'}"
+                for b, r in results.items()))
+    elif actions == {"already-running"}:
+        notice = _side_chat_notice("already-running", reason, bot="both")
+    elif "restarted" in actions:
+        notice = _side_chat_notice("restarted", reason, bot="both")
+    else:
+        notice = _side_chat_notice("started", reason, bot="both")
     out({"ok": ok, "version": VERSION, "watchmen": results,
+         "side_chat_notice": notice,
          "note": ("Both watchmen verified running (detached). "
                   "They deliver to the inbox and exit on a message; "
                   "the agent must now run watchmen-ensure --handoff "
@@ -13726,20 +13809,31 @@ def _decide_hook(now, dry, reset):
             _write_json_file(hpath, hs)
         return {"action": action, "reason": reason, "details": details}
 
-    if os.path.exists(spath("watchman.stopped")):
+    # Monitor BOTH watchmen (v3.9.14 root fix): the hook used to check
+    # only main, so a dead file-bot watchman (pending message, no
+    # reply) was invisible while main stayed fresh.
+    file_dir = _bot_state_dir("file")
+    file_configured = os.path.isfile(os.path.join(file_dir, "state.json"))
+    file_stopped = os.path.exists(os.path.join(file_dir, "watchman.stopped"))
+    file_pid = _watch_pid_in(file_dir, "file") if file_configured else None
+    file_age = _age(os.path.join(file_dir, "watchman.heartbeat"), now)
+    file_ok = (not file_configured or file_stopped or file_pid is not None
+               or (file_age is not None and file_age < HB_STALE))
+    if os.path.exists(spath("watchman.stopped")) and file_ok:
         hs["failures"] = 0
         hs["last_wake"] = 0
         return done("silent", "intentionally-stopped")
-    if ((load_state().get("session") or {}).get("rotating_until") or 0) > now:
+    if ((load_state().get("session") or {}).get("rotating_until") or 0) > now and file_ok:
         hs["failures"] = 0
         hs["last_wake"] = 0
         return done("silent", "rotating")
     age = _age(spath("watchman.heartbeat"), now)
-    if age is not None and age < HB_STALE:
+    main_stopped = os.path.exists(spath("watchman.stopped"))
+    if (main_stopped or (age is not None and age < HB_STALE)) and file_ok:
         hs["failures"] = 0
         hs["last_wake"] = 0
         return done("silent", "heartbeat-fresh", age=age)
-    if _watch_pid() is not None:
+    if _watch_pid() is not None and file_ok:
         # A live watchman process is never a restart failure, even if
         # its heartbeat file is momentarily stale (long poll / wake
         # hand-over). Counting it killed the hook during normal work.
@@ -13766,7 +13860,9 @@ def _decide_hook(now, dry, reset):
                     restarts_last_hour=len(hs["restarts"]), age=age)
     hs["restarts"].append(now)
     hs["last_wake"] = now
-    return done("wake", "watchman-stale", age=age,
+    bot = "file" if not file_ok and (main_stopped or _watch_pid()) else "main"
+    return done("wake", "watchman-stale", age=age, bot=bot,
+                file_age=file_age,
                 restarts_last_hour=len(hs["restarts"]))
 
 
@@ -17804,7 +17900,10 @@ def build_parser():
     sp = add("lease", cmd_lease, "extend the lease of delivered messages (long jobs)")
     sp.add_argument("--upto", type=int, default=None)
     sp.add_argument("--ids", default=None, metavar="ID,ID")
-    add("stop", cmd_stop, "stop the watchman; the watchdog stays quiet")
+    sp = add("stop", cmd_stop, "stop the watchman; the watchdog stays quiet")
+    sp.add_argument("--reason", default="manual",
+                    choices=sorted(WATCHMAN_NOTICE_REASONS),
+                    help="why it stops (shown in the side-chat notice)")
     add("status", cmd_status, "watchman, session and hook status")
     sp = add("watchmen-ensure", cmd_watchmen_ensure,
              "start/restart BOTH watchmen and verify both running "
@@ -17813,6 +17912,9 @@ def build_parser():
     sp.add_argument("--restart", action="store_true",
                     help="stop both first, clear stopped markers, "
                          "spawn both, verify pids + fresh heartbeat")
+    sp.add_argument("--reason", default=None,
+                    choices=sorted(WATCHMAN_NOTICE_REASONS),
+                    help="why it (re)starts (side-chat notice)")
     sp.add_argument("--handoff", action="store_true",
                     help="stop detached watchmen so the agent can "
                          "start both watch commands as background "
