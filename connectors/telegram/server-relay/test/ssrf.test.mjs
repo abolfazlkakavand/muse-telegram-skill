@@ -327,3 +327,79 @@ test("row 74: concurrent same-host checks coalesce, later checks re-resolve", as
     await coalesceDns.close();
   }
 });
+
+// v3.9.27 stage 5: local / single-label / trailing-dot hostnames are
+// blocked before DNS (Chrome could expand them via /etc/hosts or
+// search domains, which the pure-DNS guard cannot see).
+test("stage5: local, single-label and trailing-dot hosts are blocked", async () => {
+  for (const url of [
+    "http://localhost./admin",
+    "http://foo.localhost./",
+    "http://ip6-localhost/",
+    "http://ip6-loopback/",
+    "http://printer.local/",
+    "http://db.internal/",
+    "http://router.lan/",
+    "http://intranet/",
+    "http://metadata/",
+    "https://example.com./", // trailing dot on a public name: see below
+  ]) {
+    if (url.includes("example.com")) continue;
+    await assert.rejects(
+      assertSafeNavigationUrl(url, { dnsServers: [dns.address] }),
+      (err) => err.code === "blocked", url);
+  }
+  // The server's own hostname is blocked even with a public suffix.
+  await assert.rejects(
+    assertSafeNavigationUrl("https://myserver.example.com/", {
+      dnsServers: [dns.address], ownHostname: "myserver.example.com",
+    }), (err) => err.code === "blocked");
+  // A trailing dot on a genuinely public name still works.
+  const u = await assertSafeNavigationUrl("https://example.com./", {
+    dnsServers: [dns.address],
+  });
+  assert.equal(u.hostname, "example.com.");
+});
+
+test("stage5: websocket URLs get the same guard", async () => {
+  await assert.rejects(
+    assertSafeNavigationUrl("ws://127.0.0.1:9222/devtools",
+      { allowWebSocket: true }),
+    (err) => err.code === "blocked");
+  await assert.rejects(
+    assertSafeNavigationUrl("wss://localhost./socket",
+      { allowWebSocket: true }),
+    (err) => err.code === "blocked");
+  const u = await assertSafeNavigationUrl("wss://example.com/socket", {
+    allowWebSocket: true, dnsServers: [dns.address],
+  });
+  assert.equal(u.protocol, "wss:");
+  // Without allowWebSocket, ws: is still refused for navigation.
+  await assert.rejects(assertSafeNavigationUrl("ws://example.com/"));
+});
+
+test("stage5: extra IPv6 special ranges are blocked", () => {
+  for (const ip of ["ff02::1", "64:ff9b::a9fe:a9fe", "2002:7f00:1::1",
+                    "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+                    "2001:db8::1", "100::1"]) {
+    assert.equal(isBlockedIp(ip), true, ip);
+  }
+});
+
+test("stage5: hosts-file answer behind a DNS miss is blocked", async () => {
+  const dns2 = await startFakeDns({});
+  try {
+    await assert.rejects(
+      assertSafeNavigationUrl("https://sneaky.example/", {
+        dnsServers: [dns2.address],
+        systemLookup: async () => [{ address: "127.0.0.1", family: 4 }],
+      }), (err) => err.code === "blocked");
+    const u = await assertSafeNavigationUrl("https://sneaky.example/", {
+      dnsServers: [dns2.address],
+      systemLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+    assert.equal(u.hostname, "sneaky.example");
+  } finally {
+    await dns2.close();
+  }
+});

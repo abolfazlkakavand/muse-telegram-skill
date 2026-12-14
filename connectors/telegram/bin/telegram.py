@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.26"
+VERSION = "3.9.27"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -9767,7 +9767,11 @@ def _relay_health(relay):
             "version": version if isinstance(version, str) else None,
             "chrome": data.get("chrome") is True,
             "chrome_mode": data.get("chrome_mode")
-            if isinstance(data.get("chrome_mode"), str) else None}
+            if isinstance(data.get("chrome_mode"), str) else None,
+            "panel_initdata_configured":
+                data.get("panel_initdata_configured") is True,
+            "egress_firewall_configured":
+                data.get("egress_firewall_configured") is True}
 
 
 def cmd_file_bot(a):
@@ -9952,11 +9956,29 @@ def cmd_doctor(a):
             health = _relay_health(relay)
             entry.update({"reachable": True, "version": health["version"],
                           "chrome": health["chrome"],
-                          "chrome_mode": health["chrome_mode"]})
+                          "chrome_mode": health["chrome_mode"],
+                          "panel_initdata_configured":
+                              health["panel_initdata_configured"],
+                          "egress_firewall_configured":
+                              health["egress_firewall_configured"]})
             add(f"relay version ({relay['name']})",
                 bool(health["ok"] and health["version"]),
                 health["version"] or "reachable, but no version reported "
                                        "(relay needs updating)")
+            # Warnings, not failures: the browser keeps working, but
+            # /panel stays closed without the HMAC secret and the
+            # egress firewall is the only DNS-rebinding-proof layer.
+            add(f"relay panel secret ({relay['name']})", True,
+                "configured" if health["panel_initdata_configured"]
+                else "WARNING: TELEGRAM_INITDATA_SECRET_HEX is not set "
+                     "on the relay — /panel is closed (fail-closed) "
+                     "until it is configured "
+                     "(docs/server-browser-setup.md section 11)")
+            add(f"relay egress firewall ({relay['name']})", True,
+                "configured" if health["egress_firewall_configured"]
+                else "WARNING: Chrome egress firewall not reported — "
+                     "apply hooks/browser-egress-firewall.sh on the "
+                     "relay server and set EGRESS_FIREWALL_ACTIVE=1")
         except CliError as exc:
             entry["error"] = scrub(exc)
             add(f"relay version ({relay['name']})", False,

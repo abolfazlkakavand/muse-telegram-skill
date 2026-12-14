@@ -22,8 +22,9 @@ outside world:
   status snapshot (`POST /panel/snapshot`, Bearer secret) and
   registers the paired owner id + a 2-hour panel-token hash; the page
   reads it back (`POST /panel/data`) only with that token plus
-  Telegram `initData` for the owner (plus Telegram's HMAC signature
-  when `TELEGRAM_INITDATA_SECRET_HEX` is configured). See
+  Telegram `initData` for the owner with Telegram's HMAC signature
+  verified against `TELEGRAM_INITDATA_SECRET_HEX` (mandatory for the
+  panel since v3.9.27 — without it `/panel` fails closed). See
   `lib/panel.js` for the auth design. Snapshot + refresh button,
   zero model tokens, no live ticking.
 
@@ -55,9 +56,12 @@ never forced on remote/Notte tabs),
 `SESSION_TTL_MS` (default 24h idle), `TOKEN_TTL_MS` (default 2h),
 `AUTH_MAX_FAILURES` / `AUTH_WINDOW_MS` / `AUTH_LOCK_MS` (lockout
 defaults: 5 failures in 5 min lock an IP out for 15 min),
-`TELEGRAM_INITDATA_SECRET_HEX` / `TELEGRAM_OWNER_ID` (optional initData
-binding — only the HMAC-SHA256("WebAppData", bot token) value, never
-the token itself),
+`TELEGRAM_INITDATA_SECRET_HEX` (required for `/panel`; also binds the
+WebApp socket — only the HMAC-SHA256("WebAppData", bot token) value,
+never the token itself) / `TELEGRAM_OWNER_ID`,
+`EGRESS_FIREWALL_ACTIVE=1` (set after applying
+`hooks/browser-egress-firewall.sh`; reported on `/health` so `doctor`
+warns honestly when it is missing),
 `SCREENCAST_QUALITY` / `SCREENCAST_MAX_WIDTH` /
 `SCREENCAST_MAX_HEIGHT` (live frame JPEG, performance-first
 defaults 60 and 896x630 for comfortable unzoomed readability; raise them on a stronger server),
@@ -144,23 +148,33 @@ sessions, but Chrome is left running and the relay re-attaches to it.
   are rotated on `POST /sessions/<id>/refresh-token`. Failed auth is
   rate-limited: 5 failures in 5 minutes locks an IP out for 15
   minutes (HTTP 429 / WS 4429). Comparisons are timing-safe.
-- Optional initData binding (`TELEGRAM_INITDATA_SECRET_HEX` +
-  `TELEGRAM_OWNER_ID`): the WebApp must also prove with Telegram's
+- InitData binding (`TELEGRAM_INITDATA_SECRET_HEX` +
+  `TELEGRAM_OWNER_ID`): mandatory for `/panel` (fail-closed without
+  the secret); the WebApp must also prove with Telegram's
   signature that the owner's account opened it. The relay holds only
   the HMAC-SHA256("WebAppData", bot token) value — never the token itself.
 - Dashboard (`/panel`): the static page holds no data or secrets.
   `POST /panel/snapshot` needs the Bearer secret; `POST /panel/data`
   needs the short-lived panel token (only its SHA-256 hash is kept,
   in memory) plus `initData` bound to the registered owner id, and
-  Telegram's signature too when the initData secret is configured
-  (1-hour replay window). Failed panel auth counts toward the IP
+  Telegram's signature (1-hour replay window); without
+  `TELEGRAM_INITDATA_SECRET_HEX` the panel is closed, not unsigned. Failed panel auth counts toward the IP
   lockout; tokens/initData travel in POST bodies and are never logged.
 - SSRF guard: the browser is never sent to loopback, private
   (RFC1918), CGNAT, link-local (incl. `169.254.169.254`), multicast,
   reserved or the relay's own host; hostnames are resolved and every
   answer checked. Subresource requests are paused before dispatch
-  (`Fetch.enable` on http/https) and checked the same way, so a page
-  cannot fetch a private address the navigation guard never saw. The
+  (`Fetch.enable` on http/https/ws/wss) and checked the same way, so
+  a page cannot fetch a private address the navigation guard never
+  saw. Local names (`localhost.`, `ip6-localhost`, `*.local` /
+  `*.internal`, single-label names Chrome could expand via /etc/hosts
+  or search domains, the server's own hostname) are blocked before
+  DNS, a pure-DNS miss is re-checked through the system NSS lookup,
+  and page WebSockets also get `Network.setBlockedURLs` plus a
+  `webSocketCreated` guard. The kernel egress firewall
+  (`hooks/browser-egress-firewall.sh`, dedicated Chrome user) is the
+  DNS-rebinding-proof layer; `doctor` warns until
+  `EGRESS_FIREWALL_ACTIVE=1` is reported. The
   final URL is checked again after navigation (redirects into the
   private range pull the browser back to `about:blank`). Honest
   remainder: Chrome resolves DNS itself on the navigation path, so

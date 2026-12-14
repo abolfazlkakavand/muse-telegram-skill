@@ -44,6 +44,10 @@ function buildInitData({ userId = OWNER,
   return new URLSearchParams([...params.entries(), ["hash", hash]]).toString();
 }
 
+// v3.9.27: the HMAC secret is mandatory — authorize with it by default.
+const authorize = (panel, body, opts = {}) => authorizePanel(panel, body,
+  { initDataSecretHex: SECRET_HEX, ...opts });
+
 function pushedPanel(nowMs = Date.now()) {
   const panel = blankPanel();
   const r = applyPanelPush(panel, {
@@ -58,7 +62,7 @@ function pushedPanel(nowMs = Date.now()) {
 
 test("panel: owner with token + fresh initData is authorized", () => {
   const panel = pushedPanel();
-  const v = authorizePanel(panel,
+  const v = authorize(panel,
     { init_data: buildInitData(), panel_token: TOKEN });
   assert.equal(v.ok, true);
   assert.equal(v.userId, OWNER);
@@ -73,7 +77,7 @@ test("panel: wrong token, missing token and missing initData fail", () => {
     { init_data: "", panel_token: TOKEN },
     null, "x", [],
   ]) {
-    const v = authorizePanel(panel, body);
+    const v = authorize(panel, body);
     assert.equal(v.ok, false, JSON.stringify(body));
     assert.equal(v.status, 401);
   }
@@ -81,12 +85,12 @@ test("panel: wrong token, missing token and missing initData fail", () => {
 
 test("panel: a different Telegram user is rejected even with the token", () => {
   const panel = pushedPanel();
-  const v = authorizePanel(panel, {
+  const v = authorize(panel, {
     init_data: buildInitData({ userId: STRANGER }), panel_token: TOKEN });
   assert.equal(v.ok, false);
   // And when the operator pinned TELEGRAM_OWNER_ID to someone else,
   // the registered owner alone is not enough either.
-  const v2 = authorizePanel(panel,
+  const v2 = authorize(panel,
     { init_data: buildInitData(), panel_token: TOKEN },
     { envOwnerId: String(STRANGER) });
   assert.equal(v2.ok, false);
@@ -96,34 +100,43 @@ test("panel: expired token and stale initData are rejected (replay window)", () 
   const now = Date.now();
   const panel = pushedPanel(now);
   const later = now + 2 * 60 * 60 * 1000 + 1000;
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: buildInitData({ authDate: Math.floor(later / 1000) }),
       panel_token: TOKEN }, { nowMs: later }).ok, false);
   const stale = buildInitData({
     authDate: Math.floor(now / 1000) - 3 * 60 * 60 });
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: stale, panel_token: TOKEN }, { nowMs: now }).ok, false);
 });
 
 test("panel: with the initData secret configured, forged initData fails", () => {
   const panel = pushedPanel();
   const opts = { initDataSecretHex: SECRET_HEX };
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: buildInitData(), panel_token: TOKEN }, opts).ok, true);
   // Forged signature (attacker knows the owner id, not the bot token).
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: buildInitData({ sign: false }), panel_token: TOKEN },
     opts).ok, false);
   // Genuinely signed but older than the 1-hour signed window: replay
   // of a captured initData must not work while the token still lives.
   const old = buildInitData({
     authDate: Math.floor(Date.now() / 1000) - 90 * 60 });
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: old, panel_token: TOKEN }, opts).ok, false);
   // Tampered user id breaks the signature.
   const tampered = buildInitData().replace("Owner", "Mallory");
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: tampered, panel_token: TOKEN }, opts).ok, false);
+});
+
+test("panel: without the HMAC secret the panel fails closed", () => {
+  const panel = pushedPanel();
+  const body = { init_data: buildInitData(), panel_token: TOKEN };
+  assert.equal(authorizePanel(panel, body).ok, false);
+  assert.equal(authorizePanel(panel, body,
+    { initDataSecretHex: "zz" }).ok, false);
+  assert.equal(authorize(panel, body).ok, true);
 });
 
 test("panel: rotating the token retires the old one; refresh keeps it", () => {
@@ -132,7 +145,7 @@ test("panel: rotating the token retires the old one; refresh keeps it", () => {
   assert.equal(applyPanelPush(panel,
     { owner_id: OWNER, snapshot: { skill_version: "3.8.0", n: 2 } }).ok,
     true);
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: buildInitData(), panel_token: TOKEN }).ok, true);
   // A fresh /panel mint rotates: the old token dies at once.
   const fresh = "fresh-panel-token-0123456789abcdef00";
@@ -140,9 +153,9 @@ test("panel: rotating the token retires the old one; refresh keeps it", () => {
     owner_id: OWNER, snapshot: { skill_version: "3.8.0" },
     panel_token_hash: panelTokenHash(fresh),
     panel_token_expires_at: Date.now() + 60 * 60 * 1000 }).ok, true);
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: buildInitData(), panel_token: TOKEN }).ok, false);
-  assert.equal(authorizePanel(panel,
+  assert.equal(authorize(panel,
     { init_data: buildInitData(), panel_token: fresh }).ok, true);
 });
 
@@ -172,13 +185,13 @@ test("panel: push validation (shape, size, expiry, owner change)", () => {
   const p2 = pushedPanel();
   assert.equal(applyPanelPush(p2,
     { owner_id: STRANGER, snapshot: {} }).ok, true);
-  assert.equal(authorizePanel(p2, {
+  assert.equal(authorize(p2, {
     init_data: buildInitData({ userId: STRANGER }),
     panel_token: TOKEN }).ok, false);
 });
 
 test("panel: no snapshot yet is panel_not_ready, not unauthorized", () => {
-  const v = authorizePanel(blankPanel(),
+  const v = authorize(blankPanel(),
     { init_data: buildInitData(), panel_token: TOKEN });
   assert.deepEqual([v.ok, v.status, v.error],
                    [false, 404, "panel_not_ready"]);
@@ -204,6 +217,8 @@ before(async () => {
       RELAY_SECRET: SECRET,
       CHROME_BIN: "definitely-not-a-real-browser",
       CHROME_PROFILE: path.join(tmp, "profile"),
+      TELEGRAM_INITDATA_SECRET_HEX: SECRET_HEX,
+      TELEGRAM_OWNER_ID: String(OWNER),
     },
     stdio: "ignore",
   });
@@ -259,7 +274,7 @@ test("panel http: snapshot push needs the relay secret", async () => {
   assert.equal(ok.status, 200);
   const out = await ok.json();
   assert.equal(out.panel, true);
-  assert.equal(out.version, "3.9.26");
+  assert.equal(out.version, "3.9.27");
 });
 
 test("panel http: refresh tap -> watchman status -> fresh snapshot -> data", async () => {
@@ -307,7 +322,7 @@ test("panel http: owner reads the snapshot; stranger and bad token cannot", asyn
   assert.equal(good.status, 200);
   const data = await good.json();
   assert.equal(data.snapshot.skill_version, "3.8.0");
-  assert.equal(data.relay_version, "3.9.26");
+  assert.equal(data.relay_version, "3.9.27");
   assert.ok(data.snapshot_at);
   // The relay secret and the token hash never come back to the page.
   const raw = JSON.stringify(data);
