@@ -305,93 +305,87 @@ navigate, tabs) always act on the active tab too.
   Note: the WebApp page is loaded by your phone, not by Telegram's
   servers, so the webhook port list (443/80/88/8443) does not apply here.
 
-## 11. Bind the WebApp and panel to your Telegram account (initData check)
+## 11. Panel secret + egress firewall (one step)
 
-The session link (id + token) guards the WebApp; this step adds a
-second check: the relay also verifies Telegram's own signature
-(`initData`), so even if a session link ever leaks, only your
-Telegram account can open the socket. Since v3.9.27 the same secret
-is **mandatory for `/panel`**: without
-`TELEGRAM_INITDATA_SECRET_HEX` the panel fails closed (an unsigned
+Since v3.9.27 the panel secret is mandatory: without
+`TELEGRAM_INITDATA_SECRET_HEX`, `/panel` fails closed (an unsigned
 initData claim is never authorization) and `doctor` warns, while the
-browser relay itself keeps running.
+browser relay itself keeps running. The egress firewall is the
+kernel layer that stops a page reaching the server's own network
+even if DNS flips public -> private between check and connect
+(DNS rebinding) or a WebSocket slips past the in-code guards. That
+needs Chrome running as a **dedicated user** different from the
+relay service user — blocking the relay user's own egress would also
+block relay -> Chrome CDP on loopback and break the browser.
 
-A session token is valid for 2 hours from creation. Even a WebApp
-you are actively using is cut at 2 hours (the socket closes with
-4401 "token expired") — open a fresh browser from the bot for a new
-link. This is deliberate: the token lifetime is a security property,
-so activity does not extend it.
-
-Telegram's official Mini App algorithm signs `initData` with the key
-`HMAC-SHA256(key = "WebAppData", msg = bot token)`. The relay must
-NEVER hold the bot token itself — only that HMAC value (as hex),
-which can verify signatures but cannot call the Bot API:
+Do both in one step on the browser server:
 
 ```sh
-set +o history   # keep the token out of the shell history
-node -e "const c=require('crypto');let t='';process.stdin.on('data',d=>t+=d).on('end',()=>console.log(c.createHmac('sha256','WebAppData').update(t.trim()).digest('hex')))"
-# paste the bot token, then Ctrl-D — copy only the 64-hex output, never the token itself
-set -o history
+cd ~/browser-relay && git pull
+sudo OWNER_ID=<your Telegram user id> bash connectors/telegram/hooks/browser-relay-hardening.sh
 ```
 
-Get the token from @BotFather (`/mybots` → your bot → API Token).
-Then add the HMAC value to the root-only environment file
-(`/etc/muse-browser-relay.env`, mode 0600 — never the world-readable
-unit file) and the owner id to the service file, and restart the relay:
+What it does, in order:
 
-```
-# /etc/muse-browser-relay.env
-TELEGRAM_INITDATA_SECRET_HEX=<the 64-hex HMAC value>
-# service file, [Service] section
-Environment=TELEGRAM_OWNER_ID=<your Telegram user id>
-```
+1. Backs up the relay unit, env file and any previous hardening
+   files under `/var/backups/muse-browser-relay-hardening/<time>/`.
+2. Asks for the **main bot token** with hidden terminal input (get
+   it from @BotFather; never paste it in chat). It computes only
+   `HMAC-SHA256(key="WebAppData", msg=token)`, stores that 64-hex
+   value in the root-only `/etc/muse-browser-relay.env` (mode 0600),
+   and unsets the token. The relay never holds the bot token itself:
+   the HMAC can verify Telegram signatures but cannot call the
+   Bot API.
+3. Creates the `muse-chrome` system user and **copies** the existing
+   Chrome profile to `/home/muse-chrome/chrome-profile` (logins are
+   preserved; the original profile is left untouched for rollback).
+4. Installs `muse-chrome.service` running headed Chrome under Xvfb
+   with the same flags/geometry as the relay launch (1280x900
+   window, stock compositing, 2 raster threads), so browser size,
+   touch and zoom behaviour do not change. CDP stays on
+   `127.0.0.1` only.
+5. Adds a relay drop-in: `CHROME_EXTERNAL=1` (the relay attaches to
+   that Chrome and **never spawns a fallback** as the relay user —
+   a fallback would bypass the firewall), the new profile path,
+   `TELEGRAM_OWNER_ID`, and `EGRESS_FIREWALL_ACTIVE=1`.
+6. Applies the nftables egress rules for `muse-chrome` only:
+   loopback/private/CGNAT/link-local (incl. `169.254.169.254`)/
+   multicast/reserved destinations are dropped, allowing only DNS
+   to the systemd-resolved stub (`127.0.0.53:53`).
+7. Restarts Chrome + relay and verifies `/health` reports
+   `chrome: true`, `panel_initdata_configured: true` and
+   `egress_firewall_configured: true`, the firewall table is live,
+   and the dedicated user cannot reach loopback itself.
 
-`TELEGRAM_OWNER_ID` is optional: without it, any genuine Telegram
-account with the link can connect; with it, only yours can. Your user
-id is the id of your private chat with the bot.
+Any failure after changes begin rolls back automatically to the
+backed-up unit/env/firewall state. Manual rollback and verify:
 
 ```sh
-sudo systemctl restart muse-browser-relay
+sudo bash connectors/telegram/hooks/browser-relay-hardening.sh --rollback
+sudo bash connectors/telegram/hooks/browser-relay-hardening.sh --verify
+sudo bash connectors/telegram/hooks/browser-egress-firewall.sh --rollback   # firewall only
 ```
 
-(The old variable `TELEGRAM_BOT_TOKEN_SHA256` held SHA256(bot token):
-that is the login-widget scheme and does NOT verify a Mini App
-initData — the relay refuses to start if it is set. Recompute the
-value with the command above and use the new name.)
-
-## 12. Egress firewall (DNS-rebinding-proof layer)
-
-The relay blocks local/private destinations in code (navigation
-guard, Fetch interception incl. ws/wss, `Network.setBlockedURLs`,
-local/single-label/trailing-dot hostnames), but Chrome resolves DNS
-itself, so a name flipping public -> private between check and
-connect can only be stopped in the kernel. That needs Chrome running
-as a **dedicated user** different from the relay service user —
-blocking the relay user's own egress would also block relay -> Chrome
-CDP on loopback and break the browser, so the script refuses that.
-
-```sh
-sudo useradd --system --create-home --shell /usr/sbin/nologin muse-chrome
-# point Chrome at a profile that user owns (service file):
-#   Environment=CHROME_PROFILE=/home/muse-chrome/chrome-profile
-# and launch Chrome as that user (e.g. a CHROME_BIN wrapper using
-# runuser/sudo -u muse-chrome with a narrow sudoers rule), then:
-cd ~/browser-relay
-sudo CHROME_USER=muse-chrome bash connectors/telegram/hooks/browser-egress-firewall.sh          # dry run: prints rules
-sudo CHROME_USER=muse-chrome bash connectors/telegram/hooks/browser-egress-firewall.sh --apply  # installs nftables rules
-```
-
-The rules drop that user's traffic to loopback/private/CGNAT/
-link-local (incl. `169.254.169.254`)/multicast/reserved ranges,
-allowing only DNS to the systemd-resolved stub (`127.0.0.53:53`).
-After applying, add `Environment=EGRESS_FIREWALL_ACTIVE=1` to the
-relay service and restart it so `doctor` reports it. On AWS, also
+After it succeeds, test in Telegram: `/panel` opens the dashboard,
+then open the server browser and check zoom/touch. On AWS, also
 require IMDSv2 with hop limit 1 for the instance
 (`aws ec2 modify-instance-metadata-options --http-tokens required
 --http-put-response-hop-limit 1 --instance-id <id>`) so metadata
-credentials cannot be reached through a forwarded hop. Until the
-dedicated-user step is done, `doctor` keeps warning honestly — the
-in-code guards still apply, this layer is defense in depth.
+credentials cannot be reached through a forwarded hop.
+
+Notes:
+
+- A session token is valid for 2 hours from creation, even while
+  actively used (the socket closes with 4401 "token expired") — open
+  a fresh browser from the bot for a new link. Deliberate security
+  property; activity does not extend it.
+- `TELEGRAM_OWNER_ID` binds initData to your account only. Your user
+  id is the id of your private chat with the bot.
+- The old variable `TELEGRAM_BOT_TOKEN_SHA256` held SHA256(bot
+  token): that is the login-widget scheme and does NOT verify a
+  Mini App initData — the relay refuses to start if it is set.
+- Until hardening is done, `doctor` keeps warning honestly — the
+  in-code SSRF guards still apply; this layer is defense in depth.
 
 ## Why no nginx here
 

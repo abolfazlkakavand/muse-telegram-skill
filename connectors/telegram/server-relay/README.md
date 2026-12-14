@@ -59,7 +59,7 @@ defaults: 5 failures in 5 min lock an IP out for 15 min),
 `TELEGRAM_INITDATA_SECRET_HEX` (required for `/panel`; also binds the
 WebApp socket — only the HMAC-SHA256("WebAppData", bot token) value,
 never the token itself) / `TELEGRAM_OWNER_ID`,
-`EGRESS_FIREWALL_ACTIVE=1` (set after applying
+`CHROME_EXTERNAL=1` (Chrome owned by `muse-chrome.service` under the dedicated firewall user; relay attaches only, never spawns a fallback), `EGRESS_FIREWALL_ACTIVE=1` (set after applying
 `hooks/browser-egress-firewall.sh`; reported on `/health` so `doctor`
 warns honestly when it is missing),
 `SCREENCAST_QUALITY` / `SCREENCAST_MAX_WIDTH` /
@@ -174,7 +174,7 @@ sessions, but Chrome is left running and the relay re-attaches to it.
   `webSocketCreated` guard. The kernel egress firewall
   (`hooks/browser-egress-firewall.sh`, dedicated Chrome user) is the
   DNS-rebinding-proof layer; `doctor` warns until
-  `EGRESS_FIREWALL_ACTIVE=1` is reported. The
+  `CHROME_EXTERNAL=1` (Chrome owned by `muse-chrome.service` under the dedicated firewall user; relay attaches only, never spawns a fallback), `EGRESS_FIREWALL_ACTIVE=1` is reported. The
   final URL is checked again after navigation (redirects into the
   private range pull the browser back to `about:blank`). Honest
   remainder: Chrome resolves DNS itself on the navigation path, so

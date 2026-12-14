@@ -52,6 +52,14 @@
 //   CHROME_BIN       default google-chrome
 //   CHROME_PORT      default 9222 (localhost only)
 //   CHROME_PROFILE   default ./chrome-profile (logins persist here)
+//   CHROME_EXTERNAL  "1": Chrome is owned by a separate systemd
+//                    service/user (muse-chrome.service). The relay
+//                    only attaches to its localhost CDP port and
+//                    NEVER spawns a fallback Chrome as the relay
+//                    user — that fallback would bypass the egress
+//                    firewall. Session creation waits briefly for
+//                    the external service to come back, then fails
+//                    honestly with chrome_unavailable.
 //   CHROME_HEADED    default on: Chrome runs HEADED under a virtual
 //                    display (Xvfb, spawned by the relay) so it looks
 //                    like a normal desktop browser — Google sign-in
@@ -165,7 +173,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.9.32";
+const RELAY_VERSION = "3.9.33";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -175,6 +183,9 @@ const CHROME_BIN = process.env.CHROME_BIN || "google-chrome";
 const CHROME_PORT = Number(process.env.CHROME_PORT || 9222);
 const CHROME_PROFILE = process.env.CHROME_PROFILE
   || path.join(__dirname, "chrome-profile");
+const CHROME_EXTERNAL = process.env.CHROME_EXTERNAL === "1";
+const CHROME_EXTERNAL_WAIT_MS = Math.max(0,
+  Number(process.env.CHROME_EXTERNAL_WAIT_MS || 15000) || 0);
 // Row 72: headed by default (see the env docs at the top). Headless
 // Chrome is what Google sign-in refuses; a headed Chrome under Xvfb
 // presents like a normal desktop browser. The fallback to headless
@@ -647,7 +658,26 @@ async function ensureChrome() {
     // Re-attached to a Chrome this relay did not spawn: its launch
     // flags/environment are unknown (see chromeLaunchedWithTimezone).
     chromeLaunchedWithTimezone = false;
+    if (CHROME_EXTERNAL) chromeMode = "external";
     return true;
+  }
+  if (CHROME_EXTERNAL) {
+    // Hardened deployment: Chrome belongs to muse-chrome.service
+    // running as the dedicated firewall user. Wait for systemd to
+    // restart it, but never spawn Chrome as the relay user: that
+    // process would sit outside the egress rules and silently undo
+    // the firewall. Failing the session is the honest outcome.
+    const deadline = Date.now() + CHROME_EXTERNAL_WAIT_MS;
+    while (Date.now() < deadline) {
+      await sleep(Math.min(300, Math.max(1, deadline - Date.now())));
+      if (await chromeVersion()) {
+        chromeLaunchedWithTimezone = false;
+        chromeMode = "external";
+        return true;
+      }
+    }
+    log("external Chrome service did not answer on CDP; not spawning a fallback");
+    return false;
   }
   // --no-sandbox is only needed when Chrome runs as root: Chrome
   // refuses to start as root with the sandbox on. The relay service
