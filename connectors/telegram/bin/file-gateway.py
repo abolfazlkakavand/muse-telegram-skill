@@ -37,7 +37,7 @@ MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
 CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
-GATEWAY_VERSION = "3.9.24"
+GATEWAY_VERSION = "3.9.25"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -554,7 +554,9 @@ def _fetch_send_inner(body):
                         total=total, state="sending")
             _spool_write_meta(op_id, meta)
             _progress_set(op_id, phase="sending", bytes=0, total=total,
-                          cancel_requested=False)
+                          cancel_requested=bool(
+                              (_progress_get(op_id) or {})
+                              .get("cancel_requested")))
             def _spool_chunks(path=src_path):
                 with open(path, "rb") as fh:
                     yield from iter(lambda: fh.read(CHUNK), b"")
@@ -630,7 +632,9 @@ def _fetch_send_inner(body):
                     _spool_write_meta(op_id, meta)
                     _progress_set(op_id, phase="fetching",
                                   bytes=resume_from, total=total,
-                                  cancel_requested=False)
+                                  cancel_requested=bool(
+                                      (_progress_get(op_id) or {})
+                                      .get("cancel_requested")))
                     spool_fh = open(spool_path, mode)
                     got = [resume_from]
 
@@ -680,7 +684,10 @@ def _fetch_send_inner(body):
                     got = 0
                     last_report = 0.0
                     _progress_set(op_id, phase="downloading", bytes=0,
-                                  total=None, cancel_requested=False)
+                                  total=None,
+                                  cancel_requested=bool(
+                                      (_progress_get(op_id) or {})
+                                      .get("cancel_requested")))
                     with open(spool_path, "wb") as fh:
                         while True:
                             if (_progress_get(op_id) or {}).get(
@@ -985,8 +992,18 @@ def _upload_send(body):
                               f"{meta['total']} bytes")
     op_id = "upload:" + upload_id
     with _LargeSlot(op_id):
+        # Preserve a cancel tapped before this send started.
         _progress_set(op_id, phase="sending", bytes=0,
-                      total=meta["total"], cancel_requested=False)
+                      total=meta["total"],
+                      cancel_requested=bool(
+                          (_progress_get(op_id) or {})
+                          .get("cancel_requested")))
+        if (_progress_get(op_id) or {}).get("cancel_requested"):
+            meta.update(state="cancelled",
+                        expires_at=time.time()
+                        + SPOOL_RETENTION_SECONDS)
+            _upload_write_meta(meta)
+            raise FetchError(499, "cancelled")
         def chunks():
             with open(dp, "rb") as fh:
                 yield from iter(lambda: fh.read(CHUNK), b"")
@@ -1119,9 +1136,10 @@ class Handler(BaseHTTPRequestHandler):
                                 op_id):
                 return self._json(400, {"ok": False,
                                         "description": "bad operation"})
-            _progress_set(op_id, cancel_requested=True)
+            want = body.get("cancel_requested", True)
+            _progress_set(op_id, cancel_requested=bool(want))
             return self._json(200, {"ok": True, "operation_id": op_id,
-                                    "cancel_requested": True})
+                                    "cancel_requested": bool(want)})
         if self.path in ("/fetch-send", "/fetch-probe"):
             length = int(self.headers.get("Content-Length") or 0)
             if length > 65536:
