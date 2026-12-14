@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.20"
+VERSION = "3.9.21"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -349,7 +349,8 @@ OWNER_CONFIRM_MAX = 50
 LEDGER_MAX = 500
 LEDGER_TTL = 30 * 24 * 3600
 _OPERATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
-READ_ONLY_METHODS = ("getMe", "getUpdates", "getFile", "getWebhookInfo", "getChatMember")
+READ_ONLY_METHODS = ("getMe", "getUpdates", "getFile", "getWebhookInfo", "getChatMember",
+                     "getUserProfilePhotos")
 WATCH_ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
                          "my_chat_member", "poll", "poll_answer"]
 # Callback prefixes only the watchman itself may create. An agent-made
@@ -4256,6 +4257,87 @@ def cmd_me(a):
     out({"ok": True, "id": me.get("id"), "username": me.get("username"),
          "name": first_name,
          "can_join_groups": me.get("can_join_groups")})
+
+
+def _profile_photo_info(me=None):
+    me = me or api("getMe", retry=False)
+    photos = api("getUserProfilePhotos",
+                 {"user_id": me.get("id"), "offset": 0, "limit": 1},
+                 retry=False) or {}
+    sizes = []
+    try:
+        sizes = photos.get("photos", [[]])[0]
+    except (AttributeError, IndexError, TypeError):
+        sizes = []
+    largest = max(sizes, key=lambda x: x.get("file_size") or 0) \
+        if sizes else {}
+    return {"bot": BOT_NAME, "id": me.get("id"),
+            "username": me.get("username"),
+            "profile_photos": photos.get("total_count", 0),
+            "profile_photo_file_id": largest.get("file_id")}
+
+
+def cmd_profile_photo(a):
+    """Set this bot's profile photo, then verify it via Telegram.
+
+    File bot goes through the gateway, so an old gateway returns a clear
+    Persian update hint instead of a raw method error.
+    """
+    if a.check_only:
+        try:
+            out({"ok": True, **_profile_photo_info()})
+        except CliError as exc:
+            if "method not allowed" in str(exc).lower():
+                raise CliError(
+                    "گیت‌وی سرور قدیمی است و بررسی عکس پروفایل را "
+                    "پشتیبانی نمی‌کند؛ اول گیت‌وی را روی سرور آپدیت کن.",
+                    5, hint="references/file-bot.md: Updating the gateway")
+            raise
+        return
+    if not a.file:
+        raise CliError("give --file ~/workspace/photo.jpg or --check-only", 2)
+    real = safe_file(a.file, PHOTO_MAX)
+    ext = os.path.splitext(real)[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png"):
+        raise CliError("profile photo must be JPG or PNG", 2)
+    with open(real, "rb") as fh:
+        content = fh.read()
+    is_jpeg = content.startswith(b"\xff\xd8\xff")
+    is_png = content.startswith(b"\x89PNG\r\n\x1a\n")
+    if not (is_jpeg or is_png):
+        raise CliError("profile photo content is not JPG/PNG", 2)
+    ctype = "image/jpeg" if is_jpeg else "image/png"
+    digest = hashlib.sha256(content).hexdigest()
+    payload = {"bot": BOT_NAME, "sha256": digest,
+               "file": os.path.basename(real), "bytes": len(content)}
+    operation_id = _validate_operation_id(getattr(a, "operation_id", None)) \
+        or f"profile-photo:{BOT_NAME}:{digest[:24]}"
+    done = _ledger_completed(operation_id, "setMyProfilePhoto", payload)
+    require_confirm(a, {"action": "setMyProfilePhoto", **payload})
+    if done:
+        out({"ok": True, "duplicate": True, **_profile_photo_info()})
+        return
+    _ledger_begin(operation_id, "setMyProfilePhoto", payload)
+    try:
+        api("setMyProfilePhoto",
+            {"photo": json.dumps({"type": "static",
+                                  "photo": "attach://profile_photo"})},
+            timeout=120, retry=False,
+            multipart=("profile_photo", os.path.basename(real),
+                       content, ctype))
+        info = _profile_photo_info()
+    except CliError as exc:
+        if exc.extra.get("error_code") is not None:
+            _ledger_forget(operation_id)
+        if "method not allowed" in str(exc).lower():
+            raise CliError(
+                "گیت‌وی سرور قدیمی است و تنظیم عکس پروفایل را پشتیبانی "
+                "نمی‌کند؛ اول گیت‌وی را روی سرور آپدیت کن، بعد همین "
+                "دستور را دوباره اجرا کن.", 5,
+                hint="references/file-bot.md: Updating the gateway")
+        raise
+    _ledger_complete(operation_id, info)
+    out({"ok": True, "set": True, **info})
 
 
 def cmd_pair(a):
@@ -17786,6 +17868,12 @@ def build_parser():
                          "(preferred; no raw secret stored). Without it, "
                          "the gateway secret is read from stdin.")
     add("doctor", cmd_doctor, "diagnose credential, connection, state")
+    sp = add("profile-photo", cmd_profile_photo,
+             "set/verify this bot's profile photo")
+    confirm(sp); operation(sp)
+    sp.add_argument("--file", help="JPG/PNG under ~/workspace")
+    sp.add_argument("--check-only", action="store_true",
+                    help="only verify current profile photo")
     sp = add("pair", cmd_pair, "create a one-time pairing code (owner only)")
     approval(sp); operation(sp)
     sp = add("pair-wait", cmd_pair_wait, "wait for the /pair message")

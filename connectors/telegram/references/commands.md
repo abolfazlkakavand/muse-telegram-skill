@@ -4,7 +4,8 @@ Read before using an unfamiliar command. Core safety rules in SKILL.md always ap
 
 ## Commands
 ```
-doctor | me | status | events --tail 20 | setcommands   # doctor shows skill version + each relay version
+doctor | me | status | events --tail 20 | setcommands
+profile-photo --file ~/workspace/photo.jpg --confirm | profile-photo --check-only   # set then verify this bot profile photo; --bot file needs updated gateway   # doctor shows skill version + each relay version
 confirm-wait --id ID [--seconds N]   # wait for an owner-confirmation tap (zero-token watchman handling)
 pair | pair-wait --seconds 90 | chats | revoke --chat-id ID   # revoke first writes a local backup of that chat's alarms/group settings/safe config, then drops pending messages, file ids, group settings, schedules and the owner role of that chat
 revoke-backups | revoke-restore --id ID --confirm | revoke-backup-delete --id ID --confirm   # restore only after the owner explicitly says yes to «پشتیبان قبلی هست، برگردانمش؟» (owner tap also required); merge: no duplicate alarms, expired one-time alarms skipped+reported
