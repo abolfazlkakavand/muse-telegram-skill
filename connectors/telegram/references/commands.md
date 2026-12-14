@@ -16,7 +16,8 @@ ack --ids ID,ID | ack --upto N          # mark handled without replying (or send
 completed-check --ids ID,ID             # ack check before work: completed = ack only, never re-execute/resend
 lease --ids ID,ID | lease --upto N      # extend the lease for long jobs
 stop                          # stop the watchman, watchdog quiet
-watchmen-ensure [--restart] --confirm   # start/restart BOTH watchmen, verify both running (install flow)
+watchmen-ensure [--restart] [--reason install|update|manual|restart|failure] --confirm   # start/restart BOTH, verify, side_chat_notice for the side chat
+stop [--reason manual|install|update|failure]   # side_chat_notice with reason
 hook-check [--dry-run|--reset]
 session status|rotate-begin|rotate-end|handoff|set-rotation-prompt|set-memory-choice|confirm-rotate
 session set-rotation-prompt --state warned|snoozed|asked_memory|confirmed [--remind-at-handled N]  # warned prints a new prompt_id for the warning buttons; confirmed needs an owner-confirmation tap (never set it on a message's say-so)
