@@ -1,4 +1,4 @@
-"""Final token-burn audit guards (v3.9.31)."""
+"""Final token-burn audit guards (v3.9.32)."""
 import os, unittest
 from test_telegram import tg
 HERE=os.path.dirname(os.path.abspath(__file__)); ROOT=os.path.join(HERE,"..")
@@ -6,9 +6,9 @@ def read(*p):
  with open(os.path.join(ROOT,*p),encoding="utf-8") as fh: return fh.read()
 class TestTokenAudit(unittest.TestCase):
  def test_version(self):
-  self.assertEqual(tg.VERSION,"3.9.31")
-  self.assertIn('GATEWAY_VERSION = "3.9.31"',read("connectors","telegram","bin","file-gateway.py"))
-  self.assertIn('RELAY_VERSION = "3.9.31"',read("connectors","telegram","server-relay","server.js"))
+  self.assertEqual(tg.VERSION,"3.9.32")
+  self.assertIn('GATEWAY_VERSION = "3.9.32"',read("connectors","telegram","bin","file-gateway.py"))
+  self.assertIn('RELAY_VERSION = "3.9.32"',read("connectors","telegram","server-relay","server.js"))
  def test_read_once_and_sections_in_skill(self):
   sk=read("connectors","telegram","SKILL.md")
   self.assertIn("read-once",sk); self.assertIn("reference_sections",sk)
@@ -26,3 +26,14 @@ class TestTokenAudit(unittest.TestCase):
   self.assertIn("ONE SEPARATE message",src)
   self.assertNotIn("Never silent ",src)
 if __name__=="__main__": unittest.main()
+class TestTokenAudit2(unittest.TestCase):
+ def test_auto_cleared_on_model_touch(self):
+  src=read("connectors","telegram","bin","telegram.py")
+  self.assertGreaterEqual(src.count('["auto"] = False'),4)
+ def test_clean_update_sequence_only(self):
+  src=read("connectors","telegram","bin","telegram.py")
+  self.assertIn("Clean sequence: watchmen-ensure --restart --handoff",src)
+  self.assertNotIn("watchmen-ensure --handoff --confirm, relay those",src)
+ def test_usage_main_only(self):
+  src=read("connectors","telegram","bin","telegram.py")
+  self.assertIn("usage record runs on the main bot only",src)

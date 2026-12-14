@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.31"
+VERSION = "3.9.32"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -367,8 +367,13 @@ def cmd_notices(a):
         for x in sorted(selected, key=_notice_sort_key):
             if _send_watchman_notice(x["bot"], x):
                 telegram_sent.append(x["id"])
-    out({"ok": True, "telegram_sent": telegram_sent,
-         "pending_side_notices": _pending_side_notices()})
+    pend = _pending_side_notices()
+    body = {"ok": True, "telegram_sent": telegram_sent,
+            "pending_notice_count": len(pend),
+            "pending_notice_ids": [x["id"] for x in pend]}
+    if a.action == "list":
+        body["pending_side_notices"] = pend
+    out(body)
 
 def _send_bot_text(bot,text):
     global BOT_NAME;old=BOT_NAME
@@ -7399,6 +7404,9 @@ def cmd_status_start(a):
             # status-start is a model heartbeat: it proves the model
             # is still working this task (see the _due lease rule).
             existing["model_heartbeat_at"] = time.time()
+            existing["auto"] = False  # model owns it now: no 60s stale
+            if label != existing.get("label"):
+                existing["pending_label"] = label
             st["live_statuses"][task_id] = existing
         save_state(st)
     if existing is not None:
@@ -7448,6 +7456,7 @@ def cmd_status_start(a):
         if task_id in st.get("live_statuses", {}):
             existing = st["live_statuses"][task_id]
             existing["model_heartbeat_at"] = now
+            existing["auto"] = False
             st["live_statuses"][task_id] = existing
             save_state(st)
             _ledger_complete(operation_id,
@@ -7550,6 +7559,7 @@ def cmd_status_update(a):
         # status-update is a model heartbeat (see _due lease rule);
         # the watchman's own timer refresh never sets this.
         rec["model_heartbeat_at"] = now
+        rec["auto"] = False
         st["live_statuses"][task_id] = rec
         if rec.get("cancel_requested"):
             save_state(st)
@@ -7621,6 +7631,7 @@ def cmd_status_check(a):
         if rec is not None:
             # status-check is a model heartbeat (see _due lease rule).
             rec["model_heartbeat_at"] = time.time()
+            rec["auto"] = False
             st["live_statuses"][task_id] = rec
         save_state(st)
     if rec is None:
@@ -10450,7 +10461,8 @@ def gather_status():
                     "rotate_after": cfg(st, "rotate_after"),
                     "rotating": (s.get("rotating_until") or 0) > now},
         "pending_unacked": _waiting_count(st),
-        "pending_side_notices": _pending_side_notices(),
+        "pending_notice_count": len(_pending_side_notices()),
+        "pending_notice_ids": [x["id"] for x in _pending_side_notices()],
         "held_messages": len(st["delivered"]) - _waiting_count(st),
         "paired_chats": len(st["allowed_chats"]),
         "scheduled_count": len(st.get("schedules", [])),
@@ -15051,6 +15063,9 @@ def _ensure_usage_reset_wake(st, weekly_reset, now=None):
 
 
 def _usage_record(a):
+    if BOT_NAME != "main":
+        raise CliError("usage record runs on the main bot only", 2,
+                       hint="Drop --bot file; alerts/reset wake are main-bot state.")
     hint = ("usage record --weekly-pct N --weekly-reset <ISO> "
             "--token-pct N --tokens-left <TEXT>")
     if a.weekly_pct is None:
@@ -18289,12 +18304,13 @@ def _cmd_update_install_locked(a):
              "(Termius) اجرا کن:\n"
              f"`{RELAY_UPDATE_COMMAND}`")
     out(dict(result, ok=True,
-             next="Run watchmen-ensure --restart --reason update --confirm "
-                  "for BOTH bots, relay EACH side_chat_notices text as its "
-                  "OWN separate message (never combine bots/events) to "
-                  "the Muse side chat and ack via notices ack, then "
-                  "watchmen-ensure --handoff --confirm, relay those "
-                  "notices too, start both background watches."))
+             next="Clean sequence: watchmen-ensure --restart --handoff "
+                  "--reason update --confirm; relay EACH stopped notice "
+                  "separately in seq order, then one notices ack "
+                  "--ids id1,id2; start both background watches in the "
+                  "Telegram bot 3 side chat; watchmen-ensure "
+                  "--announce-running --reason update --confirm; relay "
+                  "EACH started notice separately, then one ack."))
 
 
 def cmd_update_install(a):
