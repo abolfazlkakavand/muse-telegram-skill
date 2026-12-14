@@ -4,7 +4,7 @@ spec=importlib.util.spec_from_file_location("tg",ROOT/"connectors/telegram/bin/t
 tg=importlib.util.module_from_spec(spec); sys.modules["tg"]=tg; spec.loader.exec_module(tg)
 def read(p): return (ROOT/"connectors/telegram"/p).read_text()
 class T(unittest.TestCase):
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.22")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.23")
  def test_probe_403_old_gateway_falls_back(self):
   orig=tg._file_gateway_config; orig_open=tg._gateway_open
   tg._file_gateway_config=lambda: ("https://x:2096",None,None)

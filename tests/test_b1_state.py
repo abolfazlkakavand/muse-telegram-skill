@@ -200,8 +200,12 @@ class TestV310Leftovers(W):                                # item 21
         self.pair()
         self.fake.updates.append(msg(10, 111, "hi"))
         self.watch()
+        # Future ids are rejected (v3.9.23): acking one would
+        # silently drop that message when it arrives.
         code, res, _ = self.run_cli("ack", "--ids", "10,999,1000")
-        self.assertEqual((code, res["acked"], res["unknown_ids"]), (0, 1, [999, 1000]))
+        self.assertNotEqual(code, 0)
+        code, res, _ = self.run_cli("ack", "--ids", "10,9")
+        self.assertEqual((code, res["acked"], res["unknown_ids"]), (0, 1, [9]))
 
 
 class TestScrubRawTokens(W):                               # item 31
