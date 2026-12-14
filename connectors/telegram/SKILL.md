@@ -123,4 +123,4 @@ Never start a background `watch` on the plain path (it holds `watchman.lock`; th
 - hooks/watchman-watchdog.sh
 
 ## Maturity
-🧪 Draft, v3.9.35. 
+🧪 Draft, v3.9.36. 
