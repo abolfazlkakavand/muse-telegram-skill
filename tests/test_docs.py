@@ -73,7 +73,7 @@ class TestDocs(unittest.TestCase):
         with open(os.path.join(SKILL_DIR, "SKILL.md"),
                   encoding="utf-8") as fh:
             core = fh.read()
-        self.assertLess(len(core), 35800)  # token budget, tightened v3.9.31
+        self.assertLess(len(core), 35800)  # token budget, tightened v3.9.32
         refs = sorted(os.listdir(os.path.join(SKILL_DIR, "references")))
         self.assertEqual(refs, ["alarms.md", "browser.md", "commands.md", "file-bot.md",
                                 "groups.md", "rotation-memory-usage.md",
