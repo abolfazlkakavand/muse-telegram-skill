@@ -22,9 +22,11 @@
 //     POST /panel/data. The skill pushes a minimized status snapshot
 //     (POST /panel/snapshot, Bearer RELAY_SECRET) and registers the
 //     paired owner id + a short-lived panel-token hash; the page must
-//     present that token and Telegram initData for the owner (plus
-//     Telegram's HMAC signature when TELEGRAM_INITDATA_SECRET_HEX is
-//     configured). See lib/panel.js for the full auth design. No new
+//     present that token and Telegram initData for the owner, with
+//     Telegram's HMAC signature verified against
+//     TELEGRAM_INITDATA_SECRET_HEX (mandatory for /panel since
+//     v3.9.27 — without it the panel fails closed, the browser keeps
+//     working). See lib/panel.js for the full auth design. No new
 //     port, no conflict with /app, /health, the API or /ws.
 //
 // Security rules (do not weaken them):
@@ -84,10 +86,12 @@
 //   AUTH_MAX_FAILURES / AUTH_WINDOW_MS / AUTH_LOCK_MS
 //                    failed-auth lockout: defaults 5 failures in 5 min
 //                    lock the IP out for 15 min (HTTP 429 / WS 4429)
-//   TELEGRAM_INITDATA_SECRET_HEX  optional: hex of HMAC-SHA256(key =
+//   TELEGRAM_INITDATA_SECRET_HEX  hex of HMAC-SHA256(key =
 //                    "WebAppData", msg = bot token); turns on initData
-//                    validation for the WebApp socket (the token itself
-//                    NEVER goes on this server). The old name
+//                    validation for the WebApp socket and is REQUIRED
+//                    for /panel data/refresh (fail-closed without it;
+//                    the browser relay still runs). The token itself
+//                    NEVER goes on this server. The old name
 //                    TELEGRAM_BOT_TOKEN_SHA256 held SHA256(bot token),
 //                    which is the login-widget scheme and does NOT
 //                    verify a Mini App initData — it is refused now.
@@ -130,6 +134,11 @@
 //                    uncapped). Ack pacing enforces them so a
 //                    repainting page cannot make Chrome encode at
 //                    display rate on a small server.
+//   EGRESS_FIREWALL_ACTIVE  "1" when the operator applied the Chrome
+//                    egress firewall (hooks/browser-egress-firewall.sh);
+//                    reported on /health so doctor can warn honestly
+//                    when it is not applied. The relay never changes
+//                    firewall rules itself.
 //   ALLOW_LOCAL_CDP_URL  test-only: "1" lets a remote session use a
 //                    loopback ws:// CDP URL (the fake remote Chrome
 //                    in the tests). Never set in production: a
@@ -156,7 +165,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Release version. Bump together with VERSION in ../bin/telegram.py for
 // every release; tests assert that they match. "-dev" = newer than the
 // last published release.
-const RELAY_VERSION = "3.9.26";
+const RELAY_VERSION = "3.9.27";
 
 const RELAY_HOST = process.env.RELAY_HOST || "127.0.0.1";
 const RELAY_PORT = Number(process.env.RELAY_PORT || 3000);
@@ -476,11 +485,12 @@ const FETCH_CHECK_TIMEOUT_MS = 5000;
 // One paused in-page request: apply the same IP/DNS check as the
 // navigation guard, then continue or fail it. Every path answers the
 // pause — a request left unanswered would hang the page — and nothing
-// here logs a URL (logs carry only ids and the time). Non-http(s)
-// requests (data:, blob:, ...) cannot reach the network and flow
-// through unchecked. Page-initiated WebSockets are NOT covered:
-// the Fetch domain has no hook for them (a residual gap — the
-// browser's own private-network protections still apply).
+// here logs a URL (logs carry only ids and the time). Non-network
+// requests (data:, blob:, ...) flow through unchecked. Page
+// WebSocket handshakes (ws:/wss:) are checked the same way when
+// Chrome pauses them here, and additionally guarded per tab with
+// Network.setBlockedURLs + Network.webSocketCreated (see addTab),
+// because Fetch interception of handshakes is not guaranteed.
 async function handleFetchPaused(cdp, params) {
   const requestId = params && params.requestId;
   if (!requestId) return;
@@ -498,7 +508,8 @@ async function handleFetchPaused(cdp, params) {
   };
   try {
     const url = (params.request && params.request.url) || "";
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+    if (!url.startsWith("http://") && !url.startsWith("https://")
+        && !url.startsWith("ws://") && !url.startsWith("wss://")) {
       await cont();
       return;
     }
@@ -521,7 +532,7 @@ async function handleFetchPaused(cdp, params) {
     // resolve to a private/metadata address is still blocked.
     const fetchStartedAt = RELAY_FETCH_DEBUG ? Date.now() : 0;
     const verdict = await Promise.race([
-      assertSafeNavigationUrl(url, SSRF_OPTS).then(
+      assertSafeNavigationUrl(url, { ...SSRF_OPTS, allowWebSocket: true }).then(
         () => ({ allowed: true }),
         (err) => ({
           allowed: false,
@@ -544,6 +555,26 @@ async function handleFetchPaused(cdp, params) {
     else await fail();
   } catch {
     await fail();
+  }
+}
+
+// A page opened a WebSocket: apply the SSRF check to its URL. Only a
+// definitive "blocked" verdict acts (pull the tab to about:blank,
+// which tears the socket down); unresolvable/transient verdicts are
+// left alone so a flaky DNS cannot kill a legitimate page. The URL
+// itself is never logged — host only.
+async function guardPageWebSocket(cdp, url) {
+  if (!url || (!url.startsWith("ws://") && !url.startsWith("wss://"))) return;
+  try {
+    await assertSafeNavigationUrl(url, { ...SSRF_OPTS, allowWebSocket: true });
+  } catch (err) {
+    if (!err || err.code !== "blocked") return;
+    let host = "?";
+    try { host = new URL(url).hostname; } catch { /* keep ? */ }
+    log(`blocked page websocket to ${host}`);
+    try {
+      await cdp.send("Page.navigate", { url: "about:blank" });
+    } catch { /* tab gone */ }
   }
 }
 
@@ -1715,10 +1746,43 @@ async function finishTab(session, targetId, cdp, url) {
     patterns: [
       { urlPattern: "http://*", requestStage: "Request" },
       { urlPattern: "https://*", requestStage: "Request" },
+      { urlPattern: "ws://*", requestStage: "Request" },
+      { urlPattern: "wss://*", requestStage: "Request" },
     ],
   });
   cdp.on("Fetch.requestPaused", (params) => {
     void handleFetchPaused(cdp, params);
+  });
+  // WebSocket guard (v3.9.27): Fetch may not pause handshakes, so
+  // also (1) tell Chrome itself to block local/private URL patterns
+  // before connecting, and (2) watch Network.webSocketCreated and
+  // pull the tab to about:blank if a page socket targets a blocked
+  // host/address (definitive verdict only — a transient DNS failure
+  // does not kill a legitimate page). Best-effort: a remote Chrome
+  // that refuses Network.setBlockedURLs still has the Fetch guard.
+  try {
+    await cdp.send("Network.enable", {
+      maxTotalBufferSize: 0, maxResourceBufferSize: 0,
+      maxPostDataSize: 0,
+    });
+    const localPatterns = [];
+    for (const scheme of ["http", "https", "ws", "wss"]) {
+      for (const host of ["localhost", "*.localhost", "ip6-localhost",
+                          "ip6-loopback", "*.local", "*.internal",
+                          "127.*", "10.*", "192.168.*", "169.254.*",
+                          "[::1]", "[fe80::*]", "[fc*::*]", "[fd*::*]"]) {
+        localPatterns.push(`${scheme}://${host}/*`);
+      }
+      for (let i = 16; i <= 31; i++) {
+        localPatterns.push(`${scheme}://172.${i}.*/*`);
+      }
+    }
+    await cdp.send("Network.setBlockedURLs", { urls: localPatterns });
+  } catch (err) {
+    log(`websocket blocked-urls guard unavailable: ${err.message || err}`);
+  }
+  cdp.on("Network.webSocketCreated", (params) => {
+    void guardPageWebSocket(cdp, params && params.url);
   });
   const tab = {
     id: targetId,
@@ -4006,6 +4070,11 @@ async function handleApi(req, res) {
       // Chrome this relay did not launch). Not sensitive, and it is
       // how the owner confirms the headed mode took after a pull.
       chrome_mode: chrome ? chromeMode : "unknown",
+      // Booleans only (no secret material): doctor warns when the
+      // panel HMAC secret or the egress firewall is not configured.
+      panel_initdata_configured: INITDATA_REQUIRED,
+      egress_firewall_configured:
+        process.env.EGRESS_FIREWALL_ACTIVE === "1",
       uptime_seconds: Math.floor(process.uptime()),
     });
     return;

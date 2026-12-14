@@ -21,10 +21,14 @@
 //        - initData is present, fresh (auth_date within 2 hours),
 //          and its user id is exactly the registered owner id (and
 //          TELEGRAM_OWNER_ID too, when that env is set);
-//        - when TELEGRAM_INITDATA_SECRET_HEX is configured on the
-//          relay, Telegram's HMAC signature over initData also
-//          verifies (1-hour window) — a forged or replayed-stale
-//          initData is then rejected even with a valid panel token.
+//        - TELEGRAM_INITDATA_SECRET_HEX is configured on the relay
+//          (mandatory since v3.9.27: without it the panel fails
+//          closed — an unsigned initData user claim is never enough)
+//          and Telegram's HMAC signature over initData verifies
+//          (1-hour window) — a forged or replayed-stale initData is
+//          rejected even with a valid panel token. The browser relay
+//          itself keeps running without the secret; only /panel
+//          data/refresh are disabled until it is configured.
 //      Possession of the token proves the request came through the
 //      owner's private chat; the initData owner check binds it to
 //      the owner's Telegram account inside the Mini App. Neither
@@ -195,13 +199,13 @@ export function authorizePanel(panel, body, opts = {}) {
     return deny;
   }
   const secretHex = String(opts.initDataSecretHex || "").trim();
-  if (secretHex) {
-    // The operator configured Telegram signature verification: it is
-    // mandatory, with the tighter 1-hour replay window.
-    const v = verifyInitData(body.init_data, secretHex, panel.ownerId,
-                             nowMs, PANEL_INITDATA_SIGNED_MAX_AGE_MS);
-    if (!v.ok) return deny;
-  }
+  // Mandatory (v3.9.27): no configured HMAC secret => fail closed.
+  // The unsigned initData user id is a client-supplied claim; the
+  // panel token alone must not turn it into authorization.
+  if (!/^[0-9a-fA-F]{64}$/.test(secretHex)) return deny;
+  const v = verifyInitData(body.init_data, secretHex, panel.ownerId,
+                           nowMs, PANEL_INITDATA_SIGNED_MAX_AGE_MS);
+  if (!v.ok) return deny;
   return { ok: true, userId: parsed.userId };
 }
 

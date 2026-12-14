@@ -305,12 +305,16 @@ navigate, tabs) always act on the active tab too.
   Note: the WebApp page is loaded by your phone, not by Telegram's
   servers, so the webhook port list (443/80/88/8443) does not apply here.
 
-## 11. Optional: bind the WebApp to your Telegram account (initData check)
+## 11. Bind the WebApp and panel to your Telegram account (initData check)
 
-By default the session link (id + token) is the only thing guarding
-the WebApp. This step adds a second check: the relay also verifies
-Telegram's own signature (`initData`), so even if a session link ever
-leaks, only your Telegram account can open the socket.
+The session link (id + token) guards the WebApp; this step adds a
+second check: the relay also verifies Telegram's own signature
+(`initData`), so even if a session link ever leaks, only your
+Telegram account can open the socket. Since v3.9.27 the same secret
+is **mandatory for `/panel`**: without
+`TELEGRAM_INITDATA_SECRET_HEX` the panel fails closed (an unsigned
+initData claim is never authorization) and `doctor` warns, while the
+browser relay itself keeps running.
 
 A session token is valid for 2 hours from creation. Even a WebApp
 you are actively using is cut at 2 hours (the socket closes with
@@ -354,6 +358,40 @@ sudo systemctl restart muse-browser-relay
 that is the login-widget scheme and does NOT verify a Mini App
 initData — the relay refuses to start if it is set. Recompute the
 value with the command above and use the new name.)
+
+## 12. Egress firewall (DNS-rebinding-proof layer)
+
+The relay blocks local/private destinations in code (navigation
+guard, Fetch interception incl. ws/wss, `Network.setBlockedURLs`,
+local/single-label/trailing-dot hostnames), but Chrome resolves DNS
+itself, so a name flipping public -> private between check and
+connect can only be stopped in the kernel. That needs Chrome running
+as a **dedicated user** different from the relay service user —
+blocking the relay user's own egress would also block relay -> Chrome
+CDP on loopback and break the browser, so the script refuses that.
+
+```sh
+sudo useradd --system --create-home --shell /usr/sbin/nologin muse-chrome
+# point Chrome at a profile that user owns (service file):
+#   Environment=CHROME_PROFILE=/home/muse-chrome/chrome-profile
+# and launch Chrome as that user (e.g. a CHROME_BIN wrapper using
+# runuser/sudo -u muse-chrome with a narrow sudoers rule), then:
+cd ~/browser-relay
+sudo CHROME_USER=muse-chrome bash connectors/telegram/hooks/browser-egress-firewall.sh          # dry run: prints rules
+sudo CHROME_USER=muse-chrome bash connectors/telegram/hooks/browser-egress-firewall.sh --apply  # installs nftables rules
+```
+
+The rules drop that user's traffic to loopback/private/CGNAT/
+link-local (incl. `169.254.169.254`)/multicast/reserved ranges,
+allowing only DNS to the systemd-resolved stub (`127.0.0.53:53`).
+After applying, add `Environment=EGRESS_FIREWALL_ACTIVE=1` to the
+relay service and restart it so `doctor` reports it. On AWS, also
+require IMDSv2 with hop limit 1 for the instance
+(`aws ec2 modify-instance-metadata-options --http-tokens required
+--http-put-response-hop-limit 1 --instance-id <id>`) so metadata
+credentials cannot be reached through a forwarded hop. Until the
+dedicated-user step is done, `doctor` keeps warning honestly — the
+in-code guards still apply, this layer is defense in depth.
 
 ## Why no nginx here
 

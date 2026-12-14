@@ -21,6 +21,7 @@
 
 import dns from "node:dns/promises";
 import net from "node:net";
+import os from "node:os";
 
 const BLOCKED_V4 = [
   [[0, 0, 0, 0], 8],       // 0.0.0.0/8 "this network"
@@ -94,6 +95,13 @@ function v6Blocked(groups) {
   if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true; // ::1 loopback
   if (groups[0] >= 0xfe80 && groups[0] <= 0xfebf) return true; // fe80::/10 link-local
   if (groups[0] >= 0xfc00 && groups[0] <= 0xfdff) return true; // fc00::/7 unique-local
+  if (groups[0] >= 0xff00) return true; // ff00::/8 multicast
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b) return true; // NAT64 64:ff9b::/96 (+ local-use 64:ff9b:1::/48)
+  if (groups[0] === 0x2002) return true; // 6to4 2002::/16 (embeds an IPv4)
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) return true; // Teredo 2001::/32
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true; // documentation
+  if (groups[0] === 0x2001 && (groups[1] & 0xfff0) === 0x0010) return true; // ORCHID
+  if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true; // discard 100::/64
   // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d):
   // judge the embedded IPv4 address.
   if (groups.slice(0, 5).every((g) => g === 0)
@@ -293,7 +301,53 @@ function ssrfError(message, code) {
 // (see the row-68 tests).
 const MAX_URL_LENGTH = 8192;
 
-export async function assertSafeNavigationUrl(urlString, { blockedHosts = [], dnsServers } = {}) {
+
+export function normalizeHostname(host) {
+  let h = String(host || "").trim().toLowerCase();
+  if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
+  return h.replace(/\.+$/, "");
+}
+
+const LOCAL_SUFFIXES = [".localhost", ".local", ".internal", ".home.arpa",
+  ".lan", ".intranet", ".corp", ".home", ".localdomain"];
+const LOCAL_NAMES = new Set(["localhost", "ip6-localhost", "ip6-loopback",
+  "broadcasthost", "localdomain"]);
+
+// Hostnames that must never be resolved by Chrome at all: local names,
+// single-label names (which Chrome/NSS can expand through /etc/hosts or
+// search domains — the pure-DNS guard cannot see those answers), the
+// server's own hostname, and operator-blocked hosts. Trailing dots are
+// normalized first, so "localhost." cannot slip past.
+export function isLocalOrBlockedHostname(host, blockedHosts = [],
+                                         ownHostname = os.hostname()) {
+  const h = normalizeHostname(host);
+  if (!h) return true;
+  if (net.isIP(h)) return isBlockedIp(h);
+  if (LOCAL_NAMES.has(h)) return true;
+  if (LOCAL_SUFFIXES.some((suffix) => h.endsWith(suffix))) return true;
+  if (!h.includes(".")) return true; // single-label: hosts/search-domain risk
+  const own = normalizeHostname(ownHostname);
+  if (own && (h === own || h === `${own}.local`)) return true;
+  return blockedHosts.some((b) => h === normalizeHostname(b));
+}
+
+async function systemLookupAddresses(host, injected) {
+  const lookup = injected || ((h) => dns.lookup(h, { all: true, verbatim: true }));
+  try {
+    const result = await Promise.race([
+      Promise.resolve().then(() => lookup(host)),
+      new Promise((resolve) => {
+        const t = setTimeout(() => resolve([]), 2000);
+        if (typeof t.unref === "function") t.unref();
+      }),
+    ]);
+    if (!Array.isArray(result)) return [];
+    return result.map((a) => (typeof a === "string" ? a : a && a.address))
+      .filter(Boolean);
+  } catch { return []; }
+}
+
+export async function assertSafeNavigationUrl(urlString, { blockedHosts = [], dnsServers, allowWebSocket = false, systemLookup, ownHostname } = {}) {
   if (typeof urlString !== "string" || urlString.length === 0
       || urlString.length > MAX_URL_LENGTH) {
     throw new Error("bad url");
@@ -304,24 +358,21 @@ export async function assertSafeNavigationUrl(urlString, { blockedHosts = [], dn
   } catch {
     throw new Error("bad url");
   }
-  if (u.protocol !== "http:" && u.protocol !== "https:") {
-    throw new Error("only http(s) allowed");
+  const schemes = allowWebSocket
+    ? ["http:", "https:", "ws:", "wss:"] : ["http:", "https:"];
+  if (!schemes.includes(u.protocol)) {
+    throw new Error(allowWebSocket ? "only http(s)/ws(s) allowed" : "only http(s) allowed");
   }
   // WHATWG URLs keep the brackets on an IPv6 literal hostname
   // ("[::1]"); strip them before the IP check, or a loopback
   // literal slips past as an unresolvable name.
-  const rawHost = u.hostname.toLowerCase();
-  const host = rawHost.startsWith("[") && rawHost.endsWith("]")
-    ? rawHost.slice(1, -1) : rawHost;
-  if (host === "localhost" || host.endsWith(".localhost")) {
-    throw ssrfError("blocked host", "blocked");
-  }
-  for (const b of blockedHosts) {
-    if (host === String(b).toLowerCase()) throw ssrfError("blocked host", "blocked");
-  }
+  const host = normalizeHostname(u.hostname);
   if (net.isIP(host)) {
     if (isBlockedIp(host)) throw ssrfError("blocked address", "blocked");
     return u;
+  }
+  if (isLocalOrBlockedHostname(host, blockedHosts, ownHostname)) {
+    throw ssrfError("blocked host", "blocked");
   }
   let addrs;
   try {
@@ -329,7 +380,24 @@ export async function assertSafeNavigationUrl(urlString, { blockedHosts = [], dn
   } catch {
     throw ssrfError("cannot resolve host", "unresolvable");
   }
-  if (!addrs || addrs.length === 0) throw ssrfError("cannot resolve host", "unresolvable");
+  if (!addrs || addrs.length === 0) {
+    // Pure DNS saw nothing, but Chrome uses NSS (/etc/hosts, mDNS,
+    // search domains). Mirror that lookup before declaring the name
+    // unresolvable, so a hosts-file entry pointing at a private
+    // address is a definitive block, not a fail-open. Skipped when a
+    // caller pinned explicit DNS servers (tests), unless it injects
+    // a system lookup of its own.
+    if ((!dnsServers && !process.env.SSRF_DNS_SERVERS) || systemLookup) {
+      const sys = await systemLookupAddresses(host, systemLookup);
+      if (sys.length > 0) {
+        for (const address of sys) {
+          if (isBlockedIp(address)) throw ssrfError("blocked address", "blocked");
+        }
+        return u;
+      }
+    }
+    throw ssrfError("cannot resolve host", "unresolvable");
+  }
   for (const a of addrs) {
     if (isBlockedIp(a.address)) throw ssrfError("blocked address", "blocked");
   }

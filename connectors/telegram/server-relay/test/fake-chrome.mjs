@@ -209,6 +209,7 @@ export async function startFakeChrome(opts = {}) {
     "Emulation.setTimezoneOverride",
     "Emulation.setPageScaleFactor",
     "Fetch.enable", "Fetch.continueRequest", "Fetch.failRequest",
+    "Network.enable", "Network.setBlockedURLs",
   ]);
 
   let historySeq = 0;

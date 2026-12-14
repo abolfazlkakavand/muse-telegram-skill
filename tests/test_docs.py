@@ -53,6 +53,7 @@ class TestDocs(unittest.TestCase):
         self.assertEqual(sorted(files),
                          ["SKILL.md", "bin/file-gateway.py", "bin/telegram.py",
                           "data/countries.json",
+                          "hooks/browser-egress-firewall.sh",
                           "hooks/file-bot-server-update.sh",
                           "hooks/file-bot-setup.sh",
                           "hooks/watchman-watchdog.sh",

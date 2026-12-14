@@ -112,7 +112,10 @@ test("Fetch.enable is sent for every new tab", async () => {
   const enable = fake.calls.filter((c) => c.method === "Fetch.enable").at(-1);
   assert.deepEqual(
     enable.params.patterns.map((p) => p.urlPattern).sort(),
-    ["http://*", "https://*"]);
+    ["http://*", "https://*", "ws://*", "wss://*"]);
+  // WebSocket guard layers are armed per tab too.
+  assert.ok(fake.calls.some((c) => c.method === "Network.setBlockedURLs"
+    && c.params.urls.some((u) => u.startsWith("ws://localhost"))));
 });
 
 // The happy path must not break: a normal in-page request to a public
@@ -174,6 +177,19 @@ test("an in-page request to an unresolvable hostname is let through", async () =
 // BlockedByClient. (Exercised implicitly: the unresolvable test
 // above already covers the fail-open path; a hung DNS server would
 // take 4 s per family and is not simulated here.)
+
+test("a page websocket to a private/local host is failed, public flows", async () => {
+  const created = await createSession(BASE, "https://example.com");
+  const session = await getSession(BASE, created.session_id);
+  const tabId = session.active_tab_id;
+  for (const url of ["ws://127.0.0.1:9222/devtools", "ws://localhost./x",
+                     "wss://printer.local/x", "ws://intranet/x"]) {
+    assert.equal(await fake.emitInPageRequest(tabId, url), "failed", url);
+  }
+  assert.equal(
+    await fake.emitInPageRequest(tabId, "wss://example.com/socket"),
+    "continued");
+});
 
 // Non-http(s) requests cannot reach the network: they flow through
 // without a check (and without a pointless DNS lookup).
