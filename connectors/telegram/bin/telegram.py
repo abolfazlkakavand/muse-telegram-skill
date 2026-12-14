@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.34"
+VERSION = "3.9.35"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",

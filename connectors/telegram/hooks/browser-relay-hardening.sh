@@ -468,10 +468,13 @@ done
 curl -s --max-time 2 "http://127.0.0.1:$CHROME_PORT_VALUE/json/version" >/dev/null
 
 CHROME_USER="$CHROME_USER" bash "$FIREWALL_SCRIPT" --apply
-systemctl restart muse-browser-relay.service
+echo "restarting relay (can take up to ~90s; do not Ctrl-C unless it exceeds 3 minutes)…"
+timeout 120 systemctl restart muse-browser-relay.service
+echo "relay restarted; verifying… (up to ~2 minutes)"
 
-for _ in $(seq 1 40); do
+for i in $(seq 1 40); do
   curl -sk --max-time 2 "$(health_url)" >/dev/null 2>&1 && break
+  [ $((i % 10)) -eq 0 ] && echo "waiting for relay /health… ${i}/40"
   sleep 0.5
 done
 verify_all

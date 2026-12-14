@@ -12,9 +12,9 @@ def read(rel):
 
 class HardeningEnvDiscovery(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.34")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.34")
-        self.assertIn('RELAY_VERSION = "3.9.34"',
+        self.assertEqual(tg.VERSION, "3.9.35")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.35")
+        self.assertIn('RELAY_VERSION = "3.9.35"',
                       read("connectors/telegram/server-relay/server.js"))
 
     def discover(self, unit_text, dropins=None, extra_env=None):
