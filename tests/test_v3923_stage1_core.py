@@ -6,7 +6,7 @@ OWNER = 111
 
 class TestStage1(V396):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.29")
+        self.assertEqual(tg.VERSION, "3.9.30")
 
     def test_nested_state_lock_no_deadlock(self):
         # status-start called _ledger_complete inside state_lock;
