@@ -16,5 +16,5 @@ class T(unittest.TestCase):
    self.assertTrue(c["duplicate"]);self.assertEqual(tg._pending_side_notices(),[])
    d2=tg._side_chat_notice("started","update",bot="file",pid=9447)
    self.assertFalse(d2["duplicate"])
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.33")
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.34")
 if __name__=="__main__":unittest.main()
