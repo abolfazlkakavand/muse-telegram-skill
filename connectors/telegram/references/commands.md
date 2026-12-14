@@ -16,6 +16,7 @@ ack --ids ID,ID | ack --upto N          # mark handled without replying (or send
 completed-check --ids ID,ID             # ack check before work: completed = ack only, never re-execute/resend
 lease --ids ID,ID | lease --upto N      # extend the lease for long jobs
 stop                          # stop the watchman, watchdog quiet
+notices list | notices ack --ids ID,ID   # pending side-chat notices
 watchmen-ensure [--restart] [--reason install|update|manual|restart|failure] --confirm   # start/restart BOTH, verify, side_chat_notice for the side chat
 stop [--reason manual|install|update|failure]   # side_chat_notice with reason
 hook-check [--dry-run|--reset]
