@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.18"
+VERSION = "3.9.19"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -139,9 +139,11 @@ def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
         lines.append(f"جزئیات: {detail}")
     notice = {"target": "telegram_side_chat", "event": event, "bot": bot,
             "reason": reason, "text": "\n".join(lines),
-            "relay": ("Relay `text` verbatim to the Telegram side chat "
-                      "now (chat.send_message to that chat; if you ARE "
-                      "the side chat, post it here). Never silent "
+            "relay": ("Relay `text` verbatim as ONE SEPARATE message to the "
+                      "Telegram side chat now (one chat.send_message per "
+                      "notice; if you ARE the side chat, post it as its "
+                      "own message). NEVER combine two bots, or stop+start, "
+                      "in one message. Never silent "
                       "stop/start. Then run `notices ack --ids <id>` "
                       "so it is not relayed twice.")}
     try:
@@ -13759,7 +13761,8 @@ def cmd_watchmen_ensure(a):
             _send_watchman_notice(n["bot"], n)
         out({"ok": True, "version": VERSION, "handoff": results,
              "side_chat_notices": notices,
-             "next": "Relay EACH side_chat_notices text to the side chat, then "
+             "next": "Relay EACH side_chat_notices text as its OWN separate "
+                     "side-chat message (never combine bots/events), then "
                      "NOW start both as background commands in this "
                      "chat: `python3 bin/telegram.py watch` and "
                      "`python3 bin/telegram.py --bot file watch`, "
@@ -17618,7 +17621,8 @@ def cmd_update_install(a):
              f"`{RELAY_UPDATE_COMMAND}`")
     out(dict(result, ok=True,
              next="Run watchmen-ensure --restart --reason update --confirm "
-                  "for BOTH bots, relay EACH side_chat_notices text to "
+                  "for BOTH bots, relay EACH side_chat_notices text as its "
+                  "OWN separate message (never combine bots/events) to "
                   "the Muse side chat and ack via notices ack, then "
                   "watchmen-ensure --handoff --confirm, relay those "
                   "notices too, start both background watches."))
