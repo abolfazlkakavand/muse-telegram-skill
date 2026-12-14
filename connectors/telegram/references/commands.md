@@ -17,8 +17,8 @@ ack --ids ID,ID | ack --upto N          # mark handled without replying (or send
 completed-check --ids ID,ID             # ack check before work: completed = ack only, never re-execute/resend
 lease --ids ID,ID | lease --upto N      # extend the lease for long jobs
 stop                          # stop the watchman, watchdog quiet
-notices list | notices ack --ids ID,ID   # pending side-chat notices
-watchmen-ensure [--restart] [--reason install|update|manual|restart|failure] --confirm   # start/restart BOTH, verify, side_chat_notice for the side chat
+notices list | notices ack --ids ID   # relay side chat FIRST in seq order; ack then sends Telegram
+watchmen-ensure [--restart] [--handoff] [--announce-running] [--reason install|update|manual|restart|failure] --confirm   # clean update: --restart --handoff, side-chat start, --announce-running
 stop [--reason manual|install|update|failure]   # side_chat_notice with reason
 hook-check [--dry-run|--reset]
 session status|rotate-begin|rotate-end|handoff|set-rotation-prompt|set-memory-choice|confirm-rotate

@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.21"
+VERSION = "3.9.22"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -145,8 +145,9 @@ def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
                       "notice; if you ARE the side chat, post it as its "
                       "own message). NEVER combine two bots, or stop+start, "
                       "in one message. Never silent "
-                      "stop/start. Then run `notices ack --ids <id>` "
-                      "so it is not relayed twice.")}
+                      "stop/start. Relay in seq order FIRST, then run "
+                      "`notices ack --ids <id>`; ack sends that same "
+                      "notice to Telegram after the side chat.")}
     try:
         notice["id"], notice["duplicate"] = _queue_side_notice(notice)
     except Exception:
@@ -217,13 +218,20 @@ def _queue_side_notice(notice):
         items = _load_notices(bot)
         if any(x.get("id") == nid for x in items):
             return nid, True
+        seq = time.time_ns()
+        notice["seq"] = seq
         items.append({"id": nid, "bot": bot, "event": notice["event"],
                       "reason": notice["reason"], "pid": notice.get("pid"),
                       "version": notice.get("version") or VERSION,
                       "text": notice["text"], "at": time.time(),
+                      "seq": seq,
                       "acked": False, "telegram_sent": False})
         _save_notices(bot, items)
     return nid, False
+
+def _notice_sort_key(x):
+    return (x.get("seq") or int((x.get("at") or 0) * 1e9),
+            x.get("bot") or "")
 
 def _claim_telegram_notice(bot, nid):
     if not nid:
@@ -281,20 +289,32 @@ def _pending_side_notices():
     out = []
     for bot in ("main", "file"):
         out += [x for x in _load_notices(bot) if not x.get("acked")]
-    return out
+    return sorted(out, key=_notice_sort_key)
 
 def cmd_notices(a):
+    telegram_sent = []
     if a.action == "ack":
         ids = {x for x in (a.ids or "").split(",") if x}
+        selected = []
         for bot in ("main", "file"):
             with _notice_lock(bot):
                 items = _load_notices(bot)
                 for x in items:
                     if x.get("id") in ids:
+                        if not x.get("acked"):
+                            selected.append(dict(x))
                         x["acked"] = True
                         x["acked_at"] = time.time()
                 _save_notices(bot, items)
-    out({"ok": True, "pending_side_notices": _pending_side_notices()})
+        # Correct sequence (owner rule): the agent relays the notice in
+        # the app side chat FIRST, then ack flushes that same notice to
+        # Telegram. The CLI used to send Telegram synchronously before
+        # returning, so Telegram always appeared before the side chat.
+        for x in sorted(selected, key=_notice_sort_key):
+            if _send_watchman_notice(x["bot"], x):
+                telegram_sent.append(x["id"])
+    out({"ok": True, "telegram_sent": telegram_sent,
+         "pending_side_notices": _pending_side_notices()})
 
 def _send_bot_text(bot,text):
     global BOT_NAME;old=BOT_NAME
@@ -13860,9 +13880,7 @@ def cmd_stop(a):
         sys.exit(1)
     _notice = (_side_chat_notice("stopped", reason, pid=killed)
                if killed else None)
-    if _notice and not _notice.get("duplicate"):
-        _send_watchman_notice(BOT_NAME, _notice)
-    elif _notice and _notice.get("duplicate"):
+    if _notice and _notice.get("duplicate"):
         _notice = None
     out({"ok": True, "killed_pid": killed, "still_running": False,
          "side_chat_notice": _notice,
@@ -13935,13 +13953,13 @@ def cmd_watchmen_ensure(a):
             results[bot] = {"stopped_pid": pid,
                             "running": _watch_pid_in(sdir, bot)
                             is not None}
+        notice_reason = (getattr(a, "reason", None) or "handoff") \
+            if getattr(a, "restart", False) else "handoff"
         notices = [n for n in (
-            _side_chat_notice("stopped", "handoff", bot=b,
+            _side_chat_notice("stopped", notice_reason, bot=b,
                               pid=results[b]["stopped_pid"])
             for b in ("main", "file")
             if results[b]["stopped_pid"]) if not n.get("duplicate")]
-        for n in notices:
-            _send_watchman_notice(n["bot"], n)
         out({"ok": True, "version": VERSION, "handoff": results,
              "side_chat_notices": notices,
              "next": "Relay EACH side_chat_notices text as its OWN separate "
@@ -14026,15 +14044,16 @@ def cmd_watchmen_ensure(a):
         "update" if a.restart else "restart")
     notices = []
     for b, r in results.items():
-        if r["action"] == "already-running" and r["running"]:
+        if r["action"] == "already-running" and r["running"] \
+                and not getattr(a, "announce_running", False):
             continue
-        ev = r["action"] if r["running"] else "failed"
+        ev = ("started" if r["action"] == "already-running"
+              else r["action"]) if r["running"] else "failed"
         n = _side_chat_notice(ev, reason if r["running"] else "failure",
                               bot=b, pid=r.get("pid"))
         if n.get("duplicate"):
             continue
         notices.append(n)
-        _send_watchman_notice(b, n)
     out({"ok": ok, "version": VERSION, "watchmen": results,
          "side_chat_notices": notices,
          "note": ("Both watchmen verified running (detached). "
@@ -18234,7 +18253,13 @@ def build_parser():
     sp.add_argument("--handoff", action="store_true",
                     help="stop detached watchmen so the agent can "
                          "start both watch commands as background "
-                         "commands in the chat (wake delivery)")
+                         "commands in the chat (wake delivery); with "
+                         "--restart this is the clean update sequence: "
+                         "stopped notices, side-chat start, then "
+                         "--announce-running started notices")
+    sp.add_argument("--announce-running", action="store_true",
+                    help="queue started notices for already-running "
+                         "watchmen (after side-chat background start)")
     sp = add("hook-check", cmd_hook_check, "watchdog decision (used by the hook script)")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--reset", action="store_true", help="clear restart counters")

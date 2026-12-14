@@ -6,8 +6,8 @@ tg=load("tg_profile",ROOT/"bin/telegram.py")
 gw=load("gw_profile",ROOT/"bin/file-gateway.py")
 class T(unittest.TestCase):
  def test_gateway_allowlist_and_version(self):
-  self.assertEqual(tg.VERSION,"3.9.21")
-  self.assertEqual(gw.GATEWAY_VERSION,"3.9.21")
+  self.assertEqual(tg.VERSION,"3.9.22")
+  self.assertEqual(gw.GATEWAY_VERSION,"3.9.22")
   self.assertIn("setMyProfilePhoto",gw.ALLOWED_METHODS)
   self.assertIn("getUserProfilePhotos",gw.ALLOWED_METHODS)
  def test_set_then_verify(self):
