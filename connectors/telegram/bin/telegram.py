@@ -5630,6 +5630,9 @@ def cmd_send(a):
             for btn in row:
                 if "url" in btn:
                     btn_preview.append({"label": btn["text"], "url": btn["url"]})
+                elif "web_app" in btn:
+                    btn_preview.append({"label": btn["text"],
+                                        "web_app": btn["web_app"]})
                 else:
                     btn_preview.append({"label": btn["text"], "callback_data": btn["callback_data"]})
     operation_id = _validate_operation_id(getattr(a, "operation_id", None))
@@ -12611,7 +12614,7 @@ def _panel_update_info(upd, now=None):
     latest = upd.get("latest_version")
     last_check = upd.get("last_check")
     info = {
-        "current_version": VERSION,
+        "current_version": _installed_skill_version(),
         "latest_version": None,
         "available": False,
         "pending": bool(upd.get("pending")),
@@ -12619,13 +12622,13 @@ def _panel_update_info(upd, now=None):
         "stale": True,
         "last_check": iso(last_check) if last_check else None,
     }
-    if latest and version_newer(latest, VERSION):
+    if latest and version_newer(latest, _installed_skill_version()):
         info.update(latest_version=latest, available=True,
                     state="available")
     elif latest and parse_version(latest) is not None \
-            and parse_version(latest) == parse_version(VERSION):
+            and parse_version(latest) == parse_version(_installed_skill_version()):
         info.update(latest_version=latest, state="up_to_date")
-    elif latest and version_newer(VERSION, latest):
+    elif latest and version_newer(_installed_skill_version(), latest):
         info["state"] = "ahead_of_cache"
     if last_check and now - float(last_check) < UPDATE_CHECK_INTERVAL \
             and info["state"] in ("available", "up_to_date"):
@@ -12646,7 +12649,7 @@ def _refresh_update_cache_if_stale(now=None):
         now = time.time() if now is None else now
         upd = load_state().get("update") or _blank_update()
         latest = upd.get("latest_version")
-        provably_stale = bool(latest and version_newer(VERSION, latest))
+        provably_stale = bool(latest and version_newer(_installed_skill_version(), latest))
         never_checked = not latest and not upd.get("last_check")
         if not (provably_stale or never_checked):
             return False
@@ -12924,7 +12927,7 @@ def _checkupdate_result_text(report):
     elif report.get("update_available"):
         lines = [f"نسخهٔ جدید {_ltr(latest)} اومده ولی پیام نصبش "
                  "ارسال نشد؛ کمی بعد دوباره /checkupdate رو بزن."]
-    elif latest and parse_version(latest) == parse_version(VERSION):
+    elif latest and parse_version(latest) == parse_version(_installed_skill_version()):
         lines = [f"آخرین نسخه نصبه ✅ نسخه {_ltr(VERSION)}"]
     elif latest:
         lines = [f"نسخهٔ فعلی {_ltr(VERSION)} از آخرین نسخهٔ "
@@ -14091,8 +14094,23 @@ def cmd_watch(a):
         log_event("watch_start", pid=os.getpid(), gap_s=gap_s)
         username_synced = _remember_bot_username(timeout=5.0)
         menu_synced = _sync_bot_commands(force=False, timeout=5.0)
+        _script_mtime = None
+        try:
+            _script_mtime = os.stat(os.path.abspath(__file__)).st_mtime
+        except Exception:
+            pass
         while not stopping:
             loops += 1
+            try:
+                _mtime = os.stat(os.path.abspath(__file__)).st_mtime
+            except Exception:
+                _mtime = _script_mtime
+            if _mtime != _script_mtime:
+                _script_mtime = _mtime
+                if _installed_skill_version() != VERSION:
+                    os.execv(sys.executable,
+                             [sys.executable, os.path.abspath(__file__)]
+                             + sys.argv[1:])
             if a.max_loops and loops > a.max_loops:
                 out({"ok": True, "event": "idle"})
                 return
@@ -17822,7 +17840,7 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
         st = load_state()
         upd = st["update"]
         save_state(st)
-    report = {"ok": True, "current_version": VERSION,
+    report = {"ok": True, "current_version": _installed_skill_version(),
               "latest_version": upd.get("latest_version"),
               "update_available": False, "notified": False,
               "checked": False, "dry_run": dry_run}
@@ -17834,7 +17852,7 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
             report["skipped"] = "checked recently"
             report["update_available"] = bool(
                 upd.get("latest_version")
-                and version_newer(upd["latest_version"], VERSION))
+                and version_newer(upd["latest_version"], _installed_skill_version()))
             return report
     try:
         release = _fetch_latest_release()
@@ -17852,11 +17870,11 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
     report["html_url"] = release["html_url"]
     report["latest_source"] = release.get("source")
     report["latest_commit_sha"] = release.get("commit_sha")
-    available = version_newer(release["version"], VERSION)
+    available = version_newer(release["version"], _installed_skill_version())
     report["update_available"] = available
     if not available:
         report["note"] = ("up to date" if parse_version(release["version"])
-                          == parse_version(VERSION)
+                          == parse_version(_installed_skill_version())
                           else "current build is ahead of the latest "
                                "version on main/release (dev build); nothing to install")
     relay_infos = _relay_update_info(load_state(), release["version"])
@@ -17877,7 +17895,7 @@ def _update_check(now=None, notify=True, force=False, dry_run=False,
         upd["html_url"] = release["html_url"]
         pend = upd.get("pending")
         if pend and (pend.get("expires", 0) < now
-                     or not version_newer(pend.get("version"), VERSION)):
+                     or not version_newer(pend.get("version"), _installed_skill_version())):
             upd["pending"] = None
             pend = None
         # A newer release supersedes a still-unanswered notify for an
@@ -18055,11 +18073,11 @@ def cmd_update_status(a):
     st = load_state()
     upd = st["update"]
     pend = upd.get("pending")
-    out({"ok": True, "current_version": VERSION,
+    out({"ok": True, "current_version": _installed_skill_version(),
          "latest_version": upd.get("latest_version"),
          "update_available": bool(
              upd.get("latest_version")
-             and version_newer(upd["latest_version"], VERSION)),
+             and version_newer(upd["latest_version"], _installed_skill_version())),
          "last_check": iso(upd["last_check"]) if upd.get("last_check")
          else None,
          "suppressed_version": upd.get("suppressed_version"),
