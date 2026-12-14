@@ -78,6 +78,11 @@ RULES="$(cat <<EOF
 table inet muse_browser_egress {
   chain output {
     type filter hook output priority 0; policy accept;
+    # Replies to connections other users opened to Chrome (the relay's
+    # CDP client on loopback) must pass, or /health reports chrome:NO
+    # and the browser is unreachable. Established/related only: Chrome
+    # still cannot OPEN a connection to loopback/private addresses.
+    meta skuid $CHROME_UID ct state established,related accept
     # The systemd-resolved stub is the one loopback service Chrome
     # legitimately needs (DNS only, port 53).
     meta skuid $CHROME_UID ip daddr 127.0.0.53 udp dport 53 accept
