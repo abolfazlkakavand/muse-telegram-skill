@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.16"
+VERSION = "3.9.17"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -9517,6 +9517,17 @@ def _effective_bot_commands_fa(st=None):
     return cmds
 
 
+def _live_browser_configured(st=None):
+    if st is None: st=load_state()
+    return bool(_relays(st) or cfg(st, "notte_configured"))
+
+def _browser_unconfigured_text():
+    bot = "ربات فایل" if BOT_NAME == "file" else "این ربات"
+    return (f"🌐 مرورگر زنده برای {bot} تنظیم نشده است.\n\n"
+            "• دستور /openmebrowser روی این ربات کار نمی‌کند.\n"
+            "• برای مرورگر زنده از ربات اصلی استفاده کن، یا بگو برای همین ربات هم راه‌اندازی کنم.\n"
+            "• با /browser فقط می‌توانم مرورگر عکس‌دار میوز را باز کنم؛ اگر همان را می‌خواهی بگو «مرورگر عکس‌دار باز کن».")
+
 def _menu_plan(st=None):
     """Scoped menus: default + private get the full menu, groups a
     minimal one; each in English (fallback) and Persian (language_code
@@ -11133,6 +11144,14 @@ def _apply(updates, include_edited=False, max_chars=4000, info=None, native=True
                     private_only_ignored += 1
                     continue
                 m["owner_command"] = "browser"
+                m["browser_setup"] = {
+                    "bot": BOT_NAME,
+                    "relay_configured": bool(_relays(st)),
+                    "notte_configured": bool(cfg(st, "notte_configured")),
+                    "live_configured": _live_browser_configured(st),
+                    "guidance_fa": (None if _live_browser_configured(st)
+                                    else _browser_unconfigured_text()),
+                }
                 st["delivered"][str(m["update_id"])] = {
                     "msg": m, "n": 0, "until": 0, "arrived_at": now}
                 new.append(m)
@@ -11602,8 +11621,11 @@ def _native_openmebrowser(m):
     st = load_state()
     kinds = _open_browsers(st)
     if not kinds:
-        _say(cid, "مرورگری باز نیست. اول با /browser بازش کن، "
-                  "بعد /openmebrowser مستقیم واردش می‌شه.")
+        if not _live_browser_configured(st):
+            _say(cid, _browser_unconfigured_text())
+        else:
+            _say(cid, "مرورگری باز نیست. اول با /browser بازش کن، "
+                      "بعد /openmebrowser مستقیم واردش می‌شه.")
         return
     if len(kinds) > 1:
         _send_browser_choice(cid, kinds, "open")
@@ -11804,7 +11826,9 @@ def _native_closemebrowser(m):
     st = load_state()
     kinds = _open_browsers(st)
     if not kinds:
-        _say(cid, "مرورگری باز نیست — چیزی برای بستن نیست.")
+        _say(cid, _browser_unconfigured_text()
+             if not _live_browser_configured(st)
+             else "مرورگری باز نیست — چیزی برای بستن نیست.")
         return
     if len(kinds) > 1:
         _send_browser_choice(cid, kinds, "close")
