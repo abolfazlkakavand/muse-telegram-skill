@@ -51,7 +51,7 @@ class TestDocs(unittest.TestCase):
         block = text.split("## Files", 1)[1].split("\n## ", 1)[0]
         files = re.findall(r"^- (\S+)$", block, re.M)
         self.assertEqual(sorted(files),
-                         ["SKILL.md", "bin/file-gateway.py", "bin/telegram.py",
+                         ["SKILL.md", "bin/file-gateway.py", "bin/jalali.py", "bin/telegram.py",
                           "data/countries.json",
                           "hooks/browser-egress-firewall.sh",
                           "hooks/file-bot-server-update.sh",
@@ -73,7 +73,7 @@ class TestDocs(unittest.TestCase):
         with open(os.path.join(SKILL_DIR, "SKILL.md"),
                   encoding="utf-8") as fh:
             core = fh.read()
-        self.assertLess(len(core), 37000)  # v3.8.7 speed round 2
+        self.assertLess(len(core), 36700)  # token budget, tightened v3.9.30
         refs = sorted(os.listdir(os.path.join(SKILL_DIR, "references")))
         self.assertEqual(refs, ["alarms.md", "browser.md", "commands.md", "file-bot.md",
                                 "groups.md", "rotation-memory-usage.md",

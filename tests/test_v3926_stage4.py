@@ -12,8 +12,8 @@ UPDATE = open(os.path.join(ROOT, "hooks",
 
 class TestStage4(FileBot):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.29")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.29")
+        self.assertEqual(tg.VERSION, "3.9.30")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.30")
 
     def test_no_old_username_and_pinned_hash(self):
         for root, _d, files in os.walk(os.path.join(ROOT, "..", "..")):
