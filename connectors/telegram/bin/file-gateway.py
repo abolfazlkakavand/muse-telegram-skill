@@ -37,7 +37,7 @@ MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
 CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
-GATEWAY_VERSION = "3.9.27"
+GATEWAY_VERSION = "3.9.28"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -49,6 +49,17 @@ _PROGRESS_TTL = 3600
 _LARGE_SEND_SEM = threading.BoundedSemaphore(1)
 LARGE_QUEUE_TIMEOUT = 3600
 UPLOAD_CHUNK_MAX = 16 * 1024 * 1024
+# Stage 6: per-upload locks so concurrent init/chunk/send for the
+# same upload_id can never interleave (double append, truncate a
+# live upload, or deliver the same upload twice).
+_UPLOAD_LOCKS = {}
+_UPLOAD_LOCKS_GUARD = threading.Lock()
+_CLAIM_LOCK = threading.Lock()
+
+
+def _upload_lock(upload_id):
+    with _UPLOAD_LOCKS_GUARD:
+        return _UPLOAD_LOCKS.setdefault(upload_id, threading.Lock())
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")
 VIDEO_CTYPES = ("video/mp4", "video/quicktime", "video/x-m4v")
 
@@ -97,6 +108,15 @@ ALLOWED_METHODS = {
     "getUserProfilePhotos",
 }
 SEND_METHODS = {m for m in ALLOWED_METHODS if m.startswith("send")}
+# Stage 6: the owner-chat restriction covers every mutating method
+# that carries a chat_id (not only small JSON send*), including
+# multipart bodies. Read-only methods (getChatMember etc.) and
+# leaveChat (group cleanup) stay unrestricted.
+OWNER_CHAT_METHODS = SEND_METHODS | {
+    "editMessageText", "editMessageReplyMarkup", "deleteMessage",
+    "pinChatMessage", "unpinChatMessage", "stopPoll",
+    "forwardMessage", "copyMessage", "sendChatAction",
+    "setMessageReaction"}
 
 
 def _local_conn():
@@ -413,7 +433,7 @@ def _validate_public_https(url):
     return host, str(ips[0]), path
 
 
-def _open_fetch(url, redirects=5, range_from=None):
+def _open_fetch(url, redirects=5, range_from=None, if_range=None):
     """GET an https URL through the SSRF guard, following redirects
     only after re-validating each hop. Returns (response, final_url).
     The body is streamed by the caller; nothing touches disk here."""
@@ -431,6 +451,12 @@ def _open_fetch(url, redirects=5, range_from=None):
                    "Connection": "close"}
         if range_from:
             headers["Range"] = f"bytes={range_from}-"
+            if if_range:
+                # Resume only if the origin file is unchanged; a
+                # changed ETag/Last-Modified makes the origin answer
+                # 200 with the whole new file instead of a 206 tail
+                # that would corrupt the retained partial.
+                headers["If-Range"] = if_range
         conn.request("GET", path, headers=headers)
         resp = conn.getresponse()
         if resp.status in (301, 302, 303, 307, 308):
@@ -441,12 +467,61 @@ def _open_fetch(url, redirects=5, range_from=None):
                 raise FetchError(502, "redirect without location")
             url = urllib.parse.urljoin(url, location)
             continue
+        if resp.status == 416 and range_from:
+            # Range not satisfiable: keep the Content-Range total so
+            # the caller can tell "partial is already complete" from
+            # "partial is stale" instead of retrying forever.
+            crange = resp.getheader("Content-Range") or ""
+            resp.read(65536)
+            conn.close()
+            raise FetchError(416, crange)
         if resp.status not in (200, 206):
             resp.read(65536)
             conn.close()
             raise FetchError(502, f"download failed: HTTP {resp.status}")
         return resp, conn, url
     raise FetchError(502, "too many redirects")
+
+
+def _parse_content_range(value):
+    """(start, end, total) from a Content-Range header; any part may
+    be None ('bytes */123' -> (None, None, 123))."""
+    m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", (value or "").strip())
+    if m:
+        return (int(m.group(1)), int(m.group(2)),
+                None if m.group(3) == "*" else int(m.group(3)))
+    m = re.fullmatch(r"bytes \*/(\d+)", (value or "").strip())
+    if m:
+        return (None, None, int(m.group(1)))
+    return (None, None, None)
+
+
+def _resume_response_ok(resp, resume_from, expected_total, stored_etag):
+    """A 206 is only appended to the retained partial when it really
+    continues THAT file: Content-Range starts exactly at the partial
+    size, the total matches the retained total (when known), the
+    declared length fits, and the ETag still matches the one stored
+    with the partial. Anything else must restart from zero rather
+    than splice two different files together."""
+    if resp.status != 206:
+        return False
+    start, end, total = _parse_content_range(
+        resp.getheader("Content-Range"))
+    if start != resume_from or end is None or end < start:
+        return False
+    if total is not None and end >= total:
+        return False
+    if expected_total is not None and total is not None \
+            and total != expected_total:
+        return False
+    length = resp.getheader("Content-Length")
+    if length and length.isdigit() \
+            and int(length) != end - start + 1:
+        return False
+    etag = resp.getheader("ETag")
+    if stored_etag and etag and etag != stored_etag:
+        return False
+    return True
 
 
 def _safe_filename(name, url, content_disposition=""):
@@ -615,14 +690,21 @@ def _fetch_send_inner(body):
     op_id = str(body.get("operation_id") or "")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", op_id):
         op_id = "fetch-" + uuid.uuid4().hex
-    existing = _progress_get(op_id)
-    if existing and existing.get("phase") == "done" \
-            and not body.get("resend"):
-        return dict(existing["result"], duplicate=True,
-                    operation_id=op_id)
-    if existing and existing.get("phase") in ("downloading",
-                                              "sending", "fetching"):
-        raise FetchError(409, "this fetch is already running")
+    with _CLAIM_LOCK:
+        existing = _progress_get(op_id)
+        if existing and existing.get("phase") == "done" \
+                and not body.get("resend"):
+            return dict(existing["result"], duplicate=True,
+                        operation_id=op_id)
+        if existing and existing.get("phase") in ("downloading",
+                                                  "sending", "fetching"):
+            raise FetchError(409, "this fetch is already running")
+        # Claim atomically: a concurrent same-operation request can
+        # no longer slip between the check and the first progress
+        # write and deliver the file a second time.
+        _progress_set(op_id, phase="downloading", bytes=0,
+                      cancel_requested=bool(
+                          (existing or {}).get("cancel_requested")))
     _spool_prune(protect_op=op_id)
     url_sha = hashlib.sha256(url.encode()).hexdigest()
     now = time.time()
@@ -630,13 +712,37 @@ def _fetch_send_inner(body):
             "url_sha256": url_sha, "state": "downloading",
             "created_at": now, "finished_at": None,
             "expires_at": None, "bytes": 0, "total": None,
-            "filename": None, "ctype": "application/octet-stream"}
+            "filename": None, "ctype": "application/octet-stream",
+            "caption": caption, "etag": None, "last_modified": None,
+            "message_id": None}
     spool_path, _ = _spool_paths(op_id)
     sent_as, fallback_reason = "document", None
     os.makedirs(SPOOL_DIR, mode=0o700, exist_ok=True)
     reusable = None if body.get("force_refetch") else \
         _spool_find(url_sha, chat_id)
     try:
+        if reusable and reusable.get("state") == "sent" \
+                and reusable.get("message_id") \
+                and reusable.get("caption") == caption \
+                and not body.get("resend") \
+                and not body.get("force_refetch"):
+            # Same file + same caption already delivered inside
+            # retention, even under a different operation_id: a
+            # retry must not deliver it again. A new caption is a
+            # new, legitimate send and falls through to resend.
+            out = {"ok": True,
+                   "message_id": reusable["message_id"],
+                   "message_ids": reusable.get("message_ids"),
+                   "parts": reusable.get("parts"),
+                   "bytes": reusable.get("bytes"),
+                   "filename": reusable.get("filename"),
+                   "via_bot": "file", "operation_id": op_id,
+                   "from_spool": True, "duplicate": True,
+                   "sent_as": reusable.get("sent_as") or "document",
+                   "video_fallback_reason": None,
+                   "spool_retained_seconds": SPOOL_RETENTION_SECONDS}
+            _progress_set(op_id, phase="done", result=out)
+            return out
         if reusable and reusable.get("state") in ("sent", "complete"):
             # Re-request inside retention: resend from spool, no
             # re-download; retention extends another 10 minutes.
@@ -665,6 +771,8 @@ def _fetch_send_inner(body):
                 reusable["expires_at"] = time.time() \
                     + SPOOL_RETENTION_SECONDS
                 reusable["finished_at"] = time.time()
+                reusable["caption"] = caption
+                reusable["message_id"] = result.get("message_id")
                 _spool_write_meta(reusable["operation_id"], reusable)
                 _spool_delete(meta)
             filename = meta["filename"]
@@ -678,12 +786,64 @@ def _fetch_send_inner(body):
                     and reusable.get("bytes", 0) > 0 \
                     and reusable["bytes"] < reusable["total"]:
                 resume_from = int(reusable["bytes"])
-            resp, conn, final_url = _open_fetch(
-                url, range_from=resume_from or None)
+            stored_etag = (reusable or {}).get("etag")
+            if_range = stored_etag or (reusable or {}).get(
+                "last_modified")
             try:
-                if resume_from and resp.status == 206:
-                    total = reusable["total"]
+                resp, conn, final_url = _open_fetch(
+                    url, range_from=resume_from or None,
+                    if_range=if_range if resume_from else None)
+            except FetchError as exc:
+                if exc.code != 416 or not resume_from:
+                    raise
+                _st, _en, range_total = _parse_content_range(
+                    exc.description)
+                if range_total is not None \
+                        and range_total == resume_from:
+                    # The retained partial IS the whole file (the
+                    # last bytes landed before the drop): mark it
+                    # complete and send from spool, no re-download
+                    # and no endless 416 retry.
+                    reusable.update(state="complete",
+                                    total=range_total,
+                                    bytes=range_total,
+                                    finished_at=time.time(),
+                                    expires_at=time.time()
+                                    + SPOOL_RETENTION_SECONDS)
+                    _spool_write_meta(reusable["operation_id"],
+                                      reusable)
+                    _progress_set(op_id, phase="queued")
+                    body2 = dict(body)
+                    body2.pop("force_refetch", None)
+                    return _fetch_send_inner(body2)
+                # Stale partial (origin shrank/changed): discard it
+                # and fetch the whole file once, from zero.
+                _spool_delete(reusable)
+                reusable = None
+                resume_from = 0
+                resp, conn, final_url = _open_fetch(url)
+            try:
+                if resume_from and _resume_response_ok(
+                        resp, resume_from, reusable.get("total"),
+                        stored_etag):
+                    _st, _en, range_total = _parse_content_range(
+                        resp.getheader("Content-Range"))
+                    total = range_total if range_total is not None \
+                        else reusable["total"]
                     mode = "ab"
+                elif resume_from and resp.status == 206:
+                    # Invalid continuation (wrong start/total/ETag):
+                    # never splice it onto the partial. Restart the
+                    # whole download once.
+                    conn.close()
+                    _spool_delete(reusable)
+                    reusable = None
+                    resume_from = 0
+                    resp, conn, final_url = _open_fetch(url)
+                    mode = "wb"
+                    length = resp.getheader("Content-Length")
+                    total = int(length) if length and length.isdigit() \
+                        else None
                 else:
                     resume_from = 0
                     mode = "wb"
@@ -706,7 +866,11 @@ def _fetch_send_inner(body):
                                     r"[A-Za-z0-9!#$&^_.+-]+", ctype):
                     ctype = "application/octet-stream"
                 meta.update(filename=filename, ctype=ctype,
-                            total=total, bytes=resume_from)
+                            total=total, bytes=resume_from,
+                            etag=resp.getheader("ETag")
+                            or (stored_etag if resume_from else None),
+                            last_modified=resp.getheader(
+                                "Last-Modified"))
                 if resume_from:
                     src_path, _ = _spool_paths(
                         reusable["operation_id"])
@@ -776,14 +940,14 @@ def _fetch_send_inner(body):
                 else:
                     # Unknown size: spool first (one network
                     # transfer), then stream spool -> Telegram.
-                    got = 0
+                    got = resume_from
                     last_report = 0.0
-                    _progress_set(op_id, phase="downloading", bytes=0,
-                                  total=None,
+                    _progress_set(op_id, phase="downloading",
+                                  bytes=resume_from, total=total,
                                   cancel_requested=bool(
                                       (_progress_get(op_id) or {})
                                       .get("cancel_requested")))
-                    with open(spool_path, "wb") as fh:
+                    with open(spool_path, mode) as fh:
                         while True:
                             if (_progress_get(op_id) or {}).get(
                                     "cancel_requested"):
@@ -804,6 +968,14 @@ def _fetch_send_inner(body):
                                 _progress_set(op_id,
                                               phase="downloading",
                                               bytes=got, total=None)
+                    if total is not None and got != total:
+                        # Short read: keep the partial for a validated
+                        # resume; never send/split an incomplete file
+                        # as if it were whole.
+                        meta["bytes"] = got
+                        raise FetchError(
+                            502, "download incomplete: "
+                            f"{got} of {total} bytes")
                     meta.update(bytes=got, total=got, state="sending")
                     _spool_write_meta(op_id, meta)
                     _progress_set(op_id, phase="sending", bytes=0,
@@ -895,6 +1067,10 @@ def _fetch_send_inner(body):
     # send), never mid-send.
     if not from_spool or reusable["operation_id"] == op_id:
         meta.update(state="sent", bytes=sent, total=sent,
+                    caption=caption, sent_as=sent_as,
+                    message_id=result.get("message_id"),
+                    message_ids=result.get("message_ids"),
+                    parts=result.get("parts"),
                     finished_at=time.time(),
                     expires_at=time.time() + SPOOL_RETENTION_SECONDS)
         _spool_write_meta(op_id, meta)
@@ -961,7 +1137,7 @@ def _upload_prune(now=None):
     return _spool_prune(now=now)
 
 
-def _upload_init(body):
+def _upload_init_inner(body):
     if not OWNER_CHAT_ID:
         raise FetchError(403, "OWNER_CHAT_ID is not configured")
     if str(body.get("chat_id") or "") != OWNER_CHAT_ID:
@@ -1004,6 +1180,13 @@ def _upload_init(body):
             "total": total, "state": "uploading", "resumed": False}
 
 
+def _upload_init(body):
+    # Serialized per upload_id: two concurrent inits can no longer
+    # both see "no existing upload" and truncate each other's file.
+    with _upload_lock(str(body.get("upload_id") or "")):
+        return _upload_init_inner(body)
+
+
 def _upload_status(upload_id):
     meta = _upload_meta(upload_id)
     if not meta:
@@ -1016,7 +1199,7 @@ def _upload_status(upload_id):
             "sent_as": meta.get("sent_as")}
 
 
-def _upload_chunk(upload_id, offset, data):
+def _upload_chunk_inner(upload_id, offset, data):
     meta = _upload_meta(upload_id)
     if not meta or meta.get("state") not in ("uploading", "complete",
                                              "failed"):
@@ -1026,7 +1209,16 @@ def _upload_chunk(upload_id, offset, data):
     dp, _ = _upload_paths(upload_id)
     current = os.path.getsize(dp) if os.path.isfile(dp) else 0
     if offset < current:
-        # Retry of a chunk whose response was lost: already stored.
+        # Retry of a chunk whose response was lost: already stored —
+        # but only if the bytes really match what is on disk. A
+        # different chunk at an old offset is corruption, not a
+        # duplicate, and must not be silently acked.
+        with open(dp, "rb") as fh:
+            fh.seek(offset)
+            stored = fh.read(len(data))
+        if stored != data:
+            raise FetchError(409, "chunk content mismatch at "
+                                  f"offset {offset}")
         return {"ok": True, "upload_id": upload_id,
                 "offset": current, "duplicate_chunk": True}
     if offset != current:
@@ -1043,6 +1235,13 @@ def _upload_chunk(upload_id, offset, data):
             "offset": current + len(data), "total": meta["total"]}
 
 
+def _upload_chunk(upload_id, offset, data):
+    # Serialized per upload_id: two chunks at the same offset can no
+    # longer both pass the offset check and both append.
+    with _upload_lock(upload_id):
+        return _upload_chunk_inner(upload_id, offset, data)
+
+
 def _upload_send(body):
     """Send a fully uploaded spool file to Telegram (queued, one at a
     time). Retrying this after a failure resends from spool — no
@@ -1052,19 +1251,41 @@ def _upload_send(body):
             != OWNER_CHAT_ID:
         raise FetchError(403, "chat not allowed")
     upload_id = str(body.get("upload_id") or "")
-    meta = _upload_meta(upload_id)
-    if not meta:
-        raise FetchError(404, "unknown upload")
-    if meta.get("state") == "sent" and meta.get("message_id"):
-        return {"ok": True, "upload_id": upload_id, "duplicate": True,
-                "message_id": meta["message_id"],
-                "sent_as": meta.get("sent_as"),
-                "bytes": meta["total"], "via_bot": "file"}
-    dp, _ = _upload_paths(upload_id)
-    size = os.path.getsize(dp) if os.path.isfile(dp) else 0
-    if size != meta["total"]:
-        raise FetchError(409, f"upload incomplete: {size} of "
-                              f"{meta['total']} bytes")
+    # Claim atomically under the per-upload lock. A concurrent send
+    # of the same upload waits for the first one's outcome and then
+    # returns the same message_id as a duplicate — it never sends
+    # the file a second time.
+    deadline = time.time() + LARGE_QUEUE_TIMEOUT
+    while True:
+        with _upload_lock(upload_id):
+            meta = _upload_meta(upload_id)
+            if not meta:
+                raise FetchError(404, "unknown upload")
+            if meta.get("state") == "sent" and meta.get("message_id"):
+                return {"ok": True, "upload_id": upload_id,
+                        "duplicate": True,
+                        "message_id": meta["message_id"],
+                        "sent_as": meta.get("sent_as"),
+                        "bytes": meta["total"], "via_bot": "file"}
+            if meta.get("state") != "sending":
+                dp, _ = _upload_paths(upload_id)
+                size = os.path.getsize(dp) if os.path.isfile(dp) else 0
+                if size != meta["total"]:
+                    raise FetchError(
+                        409, f"upload incomplete: {size} of "
+                        f"{meta['total']} bytes")
+                meta.update(state="sending", updated_at=time.time())
+                _upload_write_meta(meta)
+                break
+            stale = time.time() - (meta.get("updated_at") or 0) \
+                > LARGE_QUEUE_TIMEOUT + 60
+            if stale:
+                meta.update(state="failed", updated_at=time.time())
+                _upload_write_meta(meta)
+                continue
+        if time.time() > deadline:
+            raise FetchError(409, "this upload send is already running")
+        time.sleep(0.2)
     op_id = "upload:" + upload_id
     with _LargeSlot(op_id):
         # Preserve a cancel tapped before this send started.
@@ -1090,7 +1311,7 @@ def _upload_send(body):
                 want_video=(meta.get("method") == "sendVideo"
                             or _is_video(meta["filename"],
                                          meta.get("ctype"))))
-        except FetchError:
+        except BaseException:
             meta.update(state="failed",
                         expires_at=time.time()
                         + SPOOL_RETENTION_SECONDS)
@@ -1273,20 +1494,36 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY:
             return self._json(413, {"ok": False, "description": "too large"})
         ctype = self.headers.get("Content-Type", "application/json")
-        # Owner-chat restriction for JSON sends (multipart chat_id is
-        # checked by the skill; gateway secret holders are trusted here).
+        # Owner-chat restriction (stage 6): JSON of any size class
+        # and multipart alike. The skill always puts scalar fields
+        # (chat_id first) before file parts, so the chat_id is in
+        # the first 256 KiB; a mutating call whose chat_id cannot be
+        # found there fails closed instead of bypassing the check.
         head = b""
-        if OWNER_CHAT_ID and method in SEND_METHODS \
-                and ctype.startswith("application/json") and length <= 65536:
-            head = self.rfile.read(length)
-            try:
-                chat_id = str(json.loads(head).get("chat_id", ""))
-            except Exception:
-                chat_id = ""
+        if OWNER_CHAT_ID and method in OWNER_CHAT_METHODS:
+            if ctype.startswith("application/json"):
+                if length > 4 * 1024 * 1024:
+                    return self._json(413, {"ok": False,
+                                            "description": "too large"})
+                head = self.rfile.read(length)
+                try:
+                    chat_id = str(json.loads(head).get("chat_id", ""))
+                except Exception:
+                    chat_id = ""
+                length = 0
+            elif ctype.startswith("multipart/form-data"):
+                head = self.rfile.read(min(length, 262144))
+                length -= len(head)
+                mchat = re.search(
+                    rb'name="chat_id"\r\n\r\n([^\r\n]+)', head)
+                chat_id = mchat.group(1).decode(
+                    "utf-8", "replace").strip() if mchat else ""
+            else:
+                return self._json(403, {"ok": False, "description":
+                                        "chat not allowed"})
             if chat_id != OWNER_CHAT_ID:
                 return self._json(403, {"ok": False,
                                         "description": "chat not allowed"})
-            length = 0
         # >50MB multipart sends join the one-at-a-time large queue.
         slot = _LargeSlot() if length > 50 * 1024 * 1024 else None
         if slot is not None:
