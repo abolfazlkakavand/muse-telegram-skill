@@ -24,3 +24,10 @@ class PanelFix(Base):
    self.assertIn("Message Masner Class support daily 18:00",texts)
    self.assertNotIn("Old",texts)
 if __name__=="__main__":unittest.main()
+class WebAppButton(Base):
+ def test_send_web_app_button_preview(self):
+  self.pair(chat=111,uid=1)
+  code,res,_=self.run_cli("send","--chat-id","111","--text","open","--button","🌐 مرورگر سرور|web_app:https://example.com/app","--confirm")
+  self.assertEqual(code,0,res)
+  btn=self.fake.sent[-1]["reply_markup"]["inline_keyboard"][0][0]
+  self.assertEqual(btn["web_app"]["url"],"https://example.com/app")

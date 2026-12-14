@@ -64,7 +64,7 @@ class TestCheckupdateMain(Base):
         # The exact tester scenario: 3.9.8 installed, Release 3.9.6,
         # main 3.9.30. Explicit check must notify, not say "ahead".
         self.pair(OWNER)
-        with mock.patch.object(tg, "VERSION", "3.9.8"), \
+        with mock.patch.object(tg, "_installed_skill_version", return_value="3.9.8"), \
              mock.patch.object(tg, "_fetch_main_branch_update",
                                return_value=candidate("3.9.36", "main")), \
              mock.patch.object(tg, "_fetch_latest_github_release",
