@@ -1,4 +1,4 @@
-"""Stage 7: docs/optimization guards (v3.9.36)."""
+"""Stage 7: docs/optimization guards (v3.9.37)."""
 import os
 import unittest
 
@@ -47,10 +47,10 @@ class TestStage7(unittest.TestCase):
             ROOT, ".github", "dependabot.yml")))
 
     def test_version_bumped_everywhere(self):
-        self.assertEqual(tg.VERSION, "3.9.36")
-        self.assertIn('GATEWAY_VERSION = "3.9.36"',
+        self.assertEqual(tg.VERSION, "3.9.37")
+        self.assertIn('GATEWAY_VERSION = "3.9.37"',
                       read("connectors", "telegram", "bin", "file-gateway.py"))
-        self.assertIn('RELAY_VERSION = "3.9.36"',
+        self.assertIn('RELAY_VERSION = "3.9.37"',
                       read("connectors", "telegram", "server-relay", "server.js"))
 
 
