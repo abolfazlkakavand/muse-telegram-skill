@@ -5,7 +5,7 @@ class T(unittest.TestCase):
  def test_side_first_then_telegram_seq_order(self):
   with tempfile.TemporaryDirectory() as d:
    tg._bot_state_dir=lambda bot:str(pathlib.Path(d)/bot)
-   sent=[];tg._send_watchman_notice=lambda bot,n:(sent.append((bot,n["event"],n["seq"])),True)[1]
+   sent=[];tg._send_watchman_notice=lambda bot,n:(sent.append((bot,n["event"],n["seq"])),tg._finish_telegram_notice(bot,n["id"],True),True)[2]
    outs=[];tg.out=outs.append
    # file event first, main second: pending must keep event order,
    # not main-before-file grouping.
@@ -19,5 +19,5 @@ class T(unittest.TestCase):
    self.assertEqual(tg._pending_side_notices(),[])
    tg.cmd_notices(A())  # repeat ack sends nothing again
    self.assertEqual(len(sent),2)
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.22")
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.23")
 if __name__=="__main__":unittest.main()

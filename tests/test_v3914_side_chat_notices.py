@@ -4,7 +4,7 @@ SRC=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
 spec=importlib.util.spec_from_file_location("tg",ROOT/"connectors/telegram/bin/telegram.py")
 tg=importlib.util.module_from_spec(spec); spec.loader.exec_module(tg)
 class T(unittest.TestCase):
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.22")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.23")
  def test_notice_install_stop(self):
   n=tg._side_chat_notice("stopped","install",bot="main",pid=123,pending=0)
   self.assertEqual(n["target"],"telegram_side_chat")

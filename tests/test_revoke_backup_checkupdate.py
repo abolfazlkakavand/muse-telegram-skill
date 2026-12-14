@@ -368,7 +368,7 @@ class TestCheckUpdate(RevokeBase):
                                   b["rich_message"]["markdown"]]), 1)
 
     def test_version_is_370(self):
-        self.assertEqual(tg.VERSION, "3.9.22")
+        self.assertEqual(tg.VERSION, "3.9.23")
 
 
 class TestRecoveryRepair(RevokeBase):

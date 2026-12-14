@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.22"
+VERSION = "3.9.23"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -167,11 +167,13 @@ def _ltr(text):
 
 
 def _notice_key(notice):
+    # Stable event identity only: text carries pending/detail counts
+    # that vary between duplicate reports of the SAME transition and
+    # used to defeat dedupe.
     raw = json.dumps([notice.get("bot"), notice.get("event"),
                       notice.get("reason"), notice.get("pid"),
-                      notice.get("version") or VERSION,
-                      notice.get("text")], ensure_ascii=False,
-                     sort_keys=True)
+                      notice.get("version") or VERSION],
+                     ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 def _notice_path(bot):
@@ -180,31 +182,60 @@ def _notice_path(bot):
     return os.path.join(d, "side-notices.json")
 
 def _load_notices(bot):
-    try:
-        items = json.load(open(_notice_path(bot)))
-    except Exception:
-        items = []
-    return [x for x in items if isinstance(x, dict) and x.get("id")]
+    """Pending notices + acked tombstones. A corrupt queue file must
+    never silently wipe both (lost notices AND lost dedupe): fall
+    back to the .bak copy written by _save_notices and quarantine
+    the corrupt file for inspection."""
+    path = _notice_path(bot)
+    for candidate in (path, path + ".bak"):
+        try:
+            with open(candidate, encoding="utf-8") as fh:
+                items = json.load(fh)
+        except FileNotFoundError:
+            continue
+        except Exception:
+            if candidate == path:
+                try:
+                    os.replace(path, path + f".corrupt-{int(time.time())}")
+                except OSError:
+                    pass
+            continue
+        if isinstance(items, list):
+            return [x for x in items
+                    if isinstance(x, dict) and x.get("id")]
+    return []
 
 def _save_notices(bot, items):
     path = _notice_path(bot)
+    # Prune only ACKED tombstones; a pending notice is never dropped
+    # to make room (that was a silent-loss path at 500 entries).
+    pending = [x for x in items if not x.get("acked")]
+    acked = [x for x in items if x.get("acked")][-500:]
+    keep = sorted(pending + acked, key=_notice_sort_key)
     tmp = path + f".tmp-{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(items[-500:], ensure_ascii=False))
+        fh.write(json.dumps(keep, ensure_ascii=False))
+        fh.flush()
+        os.fsync(fh.fileno())
+    if os.path.exists(path):
+        try:
+            shutil.copyfile(path, path + ".bak")
+        except OSError:
+            pass
     os.replace(tmp, path)
+    try:
+        dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 @contextmanager
 def _notice_lock(bot):
-    path = _notice_path(bot) + ".lock"
-    fh = open(path, "a+")
-    try:
-        if fcntl:
-            fcntl.flock(fh, fcntl.LOCK_EX)
+    with _flock(_notice_path(bot) + ".lock"):
         yield
-    finally:
-        if fcntl:
-            fcntl.flock(fh, fcntl.LOCK_UN)
-        fh.close()
 
 def _queue_side_notice(notice):
     """Exactly once per bot/event/reason/PID/version/text.
@@ -233,16 +264,36 @@ def _notice_sort_key(x):
     return (x.get("seq") or int((x.get("at") or 0) * 1e9),
             x.get("bot") or "")
 
+NOTICE_TELEGRAM_MAX_ATTEMPTS = 3
+NOTICE_CLAIM_TTL_SECONDS = 120
+
+
 def _claim_telegram_notice(bot, nid):
+    """Claim the Telegram leg exactly once per attempt. A claim left
+    by a crashed sender expires (the notice is retried, bounded),
+    instead of burning the notice forever; a sent notice is never
+    claimed again."""
     if not nid:
         return True
+    now = time.time()
     with _notice_lock(bot):
         items = _load_notices(bot)
         for x in items:
             if x.get("id") == nid:
-                if x.get("telegram_sent") or x.get("telegram_claimed"):
+                if x.get("telegram_sent"):
+                    return False
+                claimed_at = x.get("telegram_claimed_at")
+                if x.get("telegram_claimed") and _is_num(claimed_at) \
+                        and now - float(claimed_at) \
+                        < NOTICE_CLAIM_TTL_SECONDS:
+                    return False
+                if int(x.get("telegram_attempts") or 0) \
+                        >= NOTICE_TELEGRAM_MAX_ATTEMPTS:
                     return False
                 x["telegram_claimed"] = True
+                x["telegram_claimed_at"] = now
+                x["telegram_attempts"] = \
+                    int(x.get("telegram_attempts") or 0) + 1
                 _save_notices(bot, items)
                 return True
     return True
@@ -255,9 +306,10 @@ def _finish_telegram_notice(bot, nid, sent):
         for x in items:
             if x.get("id") == nid:
                 x["telegram_sent"] = bool(sent)
-                # A failed/unknown send is not retried automatically:
-                # exactly-once reporting beats a possible duplicate.
-                x["telegram_claimed"] = True
+                # Definite failure releases the claim for a bounded
+                # retry on the next ack; success is final.
+                x["telegram_claimed"] = bool(sent)
+                x["telegram_claimed_at"] = None
         _save_notices(bot, items)
 
 def _send_watchman_notice(bot, notice):
@@ -301,10 +353,17 @@ def cmd_notices(a):
                 items = _load_notices(bot)
                 for x in items:
                     if x.get("id") in ids:
-                        if not x.get("acked"):
+                        if not x.get("acked") or (
+                                not x.get("telegram_sent")
+                                and int(x.get("telegram_attempts") or 0)
+                                < NOTICE_TELEGRAM_MAX_ATTEMPTS):
+                            # First ack, or bounded retry of the
+                            # Telegram leg after a definite failure /
+                            # crashed claim (side chat already has it;
+                            # acked stays True so it is not re-relayed).
                             selected.append(dict(x))
                         x["acked"] = True
-                        x["acked_at"] = time.time()
+                        x["acked_at"] = x.get("acked_at") or time.time()
                 _save_notices(bot, items)
         # Correct sequence (owner rule): the agent relays the notice in
         # the app side chat FIRST, then ack flushes that same notice to
@@ -1424,16 +1483,50 @@ def state_dir():
     return base
 
 
+_FLOCK_HELD = {}
+_FLOCK_LOCKS = {}
+_FLOCK_GUARD = threading.Lock()
+
+
 @contextmanager
 def _flock(name):
-    fd = os.open(os.path.join(state_dir(), name), os.O_RDWR | os.O_CREAT, 0o600)
-    fh = os.fdopen(fd, "a+")
+    """flock, reentrant within this process/thread.
+
+    flock locks are per open-file-description: a second flock on a
+    new fd in the SAME process blocks forever. Nested state_lock()
+    (e.g. status-start calling _ledger_complete inside the lock)
+    deadlocked the whole bot. A per-path RLock makes nesting in one
+    thread free; only the outermost entry flocks."""
+    path = os.path.abspath(name if os.path.isabs(name)
+                           else os.path.join(state_dir(), name))
+    with _FLOCK_GUARD:
+        rlock = _FLOCK_LOCKS.setdefault(path, threading.RLock())
+    rlock.acquire()
     try:
-        if fcntl is not None:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-        yield
+        held = _FLOCK_HELD.get(path)
+        if held is None:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            fh = os.fdopen(fd, "a+")
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh, fcntl.LOCK_EX)
+            except BaseException:
+                fh.close()
+                raise
+            _FLOCK_HELD[path] = [fh, 1]
+        else:
+            held[1] += 1
+        try:
+            yield
+        finally:
+            held = _FLOCK_HELD.get(path)
+            if held is not None:
+                held[1] -= 1
+                if held[1] <= 0:
+                    del _FLOCK_HELD[path]
+                    held[0].close()
     finally:
-        fh.close()
+        rlock.release()
 
 
 def state_lock():
@@ -2388,15 +2481,66 @@ def _normalize_state(raw, issues=None):
     st["seen_files"] = seen_files
     dl = st.get("delivered")
     delivered = {}
+    # Poison-record guard: a malformed delivered msg (missing
+    # update_id/chat_id, wrong field types) used to crash _deliver
+    # on every watchman run, wedging delivery forever because owner
+    # messages are never dropped. Sanitize known fields; a record
+    # that cannot be made safe is quarantined as a placeholder the
+    # agent can ack, never a crash loop.
+    def _sanitize_msg(key, msg):
+        if not isinstance(msg, dict):
+            return None
+        chat_id = msg.get("chat_id")
+        if not _is_int(chat_id) or chat_id == 0:
+            return None
+        out = dict(msg)
+        out["update_id"] = int(key)
+        out["chat_id"] = chat_id
+        if not isinstance(out.get("chat_type"), str):
+            out["chat_type"] = "private" if chat_id > 0 else "group"
+        for f in ("text", "caption"):
+            if f in out and not isinstance(out[f], str):
+                out[f] = str(out[f]) if out[f] is not None else ""
+        if "from" in out and not isinstance(out["from"], dict):
+            out.pop("from", None)
+        if isinstance(out.get("from"), dict):
+            frm = dict(out["from"])
+            if "id" in frm and not _is_int(frm["id"]):
+                frm.pop("id", None)
+            out["from"] = frm
+        for f in ("attachments",):
+            if f in out and not isinstance(out[f], list):
+                out[f] = []
+            elif isinstance(out.get(f), list):
+                out[f] = [x for x in out[f] if isinstance(x, dict)]
+        for f in ("pair_pending", "callback", "forward_origin",
+                  "group_reply_choice", "poll_closed", "revoke_backup"):
+            if f in out and out[f] is not None \
+                    and not isinstance(out[f], dict):
+                out.pop(f, None)
+        out["from_owner"] = bool(out.get("from_owner"))
+        return out
     if isinstance(dl, dict):
         for k, d in dl.items():
             if not (_is_ascii_uint(k) and isinstance(d, dict)):
                 issues.append("delivered")
                 continue
-            if "msg" in d and not isinstance(d["msg"], dict):
-                issues.append("delivered")
-                continue
             d = dict(d)
+            if "msg" in d:
+                clean_msg = _sanitize_msg(k, d.get("msg"))
+                if clean_msg is None:
+                    # Quarantine: keep the id ackable, drop the
+                    # poisonous payload, never crash delivery.
+                    issues.append("delivered.poison")
+                    d["msg"] = {"update_id": int(k), "chat_id": 0,
+                                "chat_type": "private",
+                                "text": "", "from_owner": False,
+                                "poison_quarantined": True}
+                    d["held"] = True
+                else:
+                    if clean_msg != d["msg"]:
+                        issues.append("delivered.sanitized")
+                    d["msg"] = clean_msg
             if not (_is_int(d.get("n")) and d["n"] >= 0):
                 issues.append("delivered.n")
                 d["n"] = 0
@@ -5472,7 +5616,17 @@ def _ack_plan(a):
     if ids is not None and upto is not None:
         raise CliError("use either --ack-ids or --ack-upto, not both", 2)
     if ids is not None:
-        return {"ids": _parse_ids(ids)}
+        parsed = _parse_ids(ids)
+        top = _known_top(load_state())
+        future = [i for i in parsed if i > top]
+        if future:
+            raise CliError(
+                f"update id {future[0]} is higher than any update "
+                f"this skill has seen ({top})", 2,
+                hint="Use the ack_ids value printed with the messages; "
+                     "acking a future id would silently drop that "
+                     "message when it arrives.")
+        return {"ids": parsed}
     if upto is not None:
         _check_upto(upto)
         return {"upto": upto}
@@ -10274,6 +10428,15 @@ def _ack(upto=None, ids=None):
         done = []
         unknown = []
         if want is not None:
+            top = _known_top(st)
+            future = sorted(int(k) for k in want if int(k) > top)
+            if future:
+                raise CliError(
+                    f"update id {future[0]} is higher than any update "
+                    f"this skill has seen ({top})", 2,
+                    hint="Use the ack_ids value printed with the "
+                         "messages; acking a future id would "
+                         "silently drop that message when it arrives.")
             done = [k for k in delivered if k in want]
             unknown = sorted(int(k) for k in want if k not in delivered)
         else:
@@ -11617,6 +11780,16 @@ def _owner_delivery_stale(st, d, m, now):
             continue
         if rec.get("state") not in ("starting", "running", "cancel_requested"):
             continue
+        hb0 = rec.get("model_heartbeat_at")
+        if not rec.get("auto") and (
+                not _is_num(hb0)
+                or now - float(hb0) < LEASE_LIVE_STATUS_CAP_SECONDS):
+            # A status the MODEL started is proof of long work in
+            # progress; silent stretches (builds, downloads) far
+            # exceed 60s without a status-update. Redelivering here
+            # duplicated execution mid-job. The 2h lease cap in
+            # _lease_extended_by_live_status still bounds it.
+            return False
         hb = rec.get("model_heartbeat_at")
         if _is_num(hb) and now - float(hb) < OWNER_STALE_REDELIVER_SECONDS:
             return False
@@ -13917,6 +14090,25 @@ def _watch_pid_in(sdir, bot):
     return pid
 
 
+def _stop_watchman_verified(sdir, bot):
+    """SIGTERM, then SIGKILL, rechecking after each. Returns
+    (stopped_pid, still_pid). Never assume the kill worked."""
+    pid = _watch_pid_in(sdir, bot)
+    if not pid:
+        return None, None
+    for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+        deadline = time.time() + wait_s
+        while time.time() < deadline:
+            if _watch_pid_in(sdir, bot) != pid:
+                return pid, _watch_pid_in(sdir, bot)
+            time.sleep(0.1)
+    return pid, _watch_pid_in(sdir, bot)
+
+
 def cmd_watchmen_ensure(a):
     """Restart/verify BOTH watchmen reliably (install flow, v3.9.13).
 
@@ -13939,20 +14131,12 @@ def cmd_watchmen_ensure(a):
         results = {}
         for bot in ("main", "file"):
             sdir = _bot_state_dir(bot)
-            pid = _watch_pid_in(sdir, bot)
-            if pid:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
-                for _ in range(50):
-                    if _watch_pid_in(sdir, bot) != pid:
-                        break
-                    time.sleep(0.1)
-            _unlink(os.path.join(sdir, "watchman.stopped"))
+            pid, still = _stop_watchman_verified(sdir, bot)
+            if still is None:
+                _unlink(os.path.join(sdir, "watchman.stopped"))
             results[bot] = {"stopped_pid": pid,
-                            "running": _watch_pid_in(sdir, bot)
-                            is not None}
+                            "running": still is not None,
+                            "still_pid": still}
         notice_reason = (getattr(a, "reason", None) or "handoff") \
             if getattr(a, "restart", False) else "handoff"
         notices = [n for n in (
@@ -13960,7 +14144,8 @@ def cmd_watchmen_ensure(a):
                               pid=results[b]["stopped_pid"])
             for b in ("main", "file")
             if results[b]["stopped_pid"]) if not n.get("duplicate")]
-        out({"ok": True, "version": VERSION, "handoff": results,
+        handoff_ok = all(not r["running"] for r in results.values())
+        out({"ok": handoff_ok, "version": VERSION, "handoff": results,
              "side_chat_notices": notices,
              "next": "Relay EACH side_chat_notices text as its OWN separate "
                      "side-chat message (never combine bots/events), then "
@@ -13969,6 +14154,8 @@ def cmd_watchmen_ensure(a):
                      "`python3 bin/telegram.py --bot file watch`, "
                      "then verify `status` for both. Pending "
                      "messages redeliver to the new watchmen."})
+        if not handoff_ok:
+            sys.exit(5)
         return
     bots = ["main"]
     file_dir = _bot_state_dir("file")
@@ -13983,22 +14170,22 @@ def cmd_watchmen_ensure(a):
         pid = _watch_pid_in(sdir, bot)
         stopped = os.path.exists(os.path.join(sdir, "watchman.stopped"))
         action = "already-running"
+        stopped_pid = None
         if a.restart and pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-            for _ in range(50):
-                if _watch_pid_in(sdir, bot) != pid:
-                    break
-                time.sleep(0.1)
-            pid = _watch_pid_in(sdir, bot)
-            if pid:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                time.sleep(0.5)
+            stopped_pid, still = _stop_watchman_verified(sdir, bot)
+            if still is not None:
+                # False success guard: the old watchman survived
+                # SIGKILL; do NOT spawn a second one or report ok.
+                results[bot] = {"running": True, "pid": still,
+                                "action": "failed",
+                                "heartbeat_age_s": _age(os.path.join(
+                                    sdir, "watchman.heartbeat")),
+                                "alive_age_s": _age(os.path.join(
+                                    sdir, "watchman.alive")),
+                                "stopped_marker": stopped,
+                                "error": "old watchman still running "
+                                         "after SIGKILL"}
+                continue
             pid = None
             action = "restarted"
         if pid is None:
@@ -14036,14 +14223,21 @@ def cmd_watchmen_ensure(a):
         hb_age = _age(os.path.join(sdir, "watchman.heartbeat"))
         results[bot] = {
             "running": pid is not None, "pid": pid, "action": action,
+            "stopped_pid": stopped_pid,
             "heartbeat_age_s": hb_age, "alive_age_s": alive_age,
             "stopped_marker": os.path.exists(
                 os.path.join(sdir, "watchman.stopped"))}
-    ok = all(r["running"] for r in results.values())
+    ok = all(r["running"] and r["action"] != "failed"
+             for r in results.values())
     reason = getattr(a, "reason", None) or (
         "update" if a.restart else "restart")
     notices = []
     for b, r in results.items():
+        if r.get("stopped_pid") and r["action"] == "restarted":
+            n = _side_chat_notice("stopped", reason, bot=b,
+                                  pid=r["stopped_pid"])
+            if not n.get("duplicate"):
+                notices.append(n)
         if r["action"] == "already-running" and r["running"] \
                 and not getattr(a, "announce_running", False):
             continue
