@@ -115,8 +115,9 @@ Do NOT start a background `watch` on the plain path: a background watchman holds
 - bin/telegram.py
 - bin/file-gateway.py
 - hooks/file-bot-setup.sh
+- hooks/file-bot-server-update.sh
 - data/countries.json
 - hooks/watchman-watchdog.sh
 
 ## Maturity
-🧪 Draft, version 3.9.25. 
+🧪 Draft, version 3.9.26. 

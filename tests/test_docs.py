@@ -53,6 +53,7 @@ class TestDocs(unittest.TestCase):
         self.assertEqual(sorted(files),
                          ["SKILL.md", "bin/file-gateway.py", "bin/telegram.py",
                           "data/countries.json",
+                          "hooks/file-bot-server-update.sh",
                           "hooks/file-bot-setup.sh",
                           "hooks/watchman-watchdog.sh",
                           "references/alarms.md",
@@ -111,9 +112,12 @@ class TestDocs(unittest.TestCase):
         self.assertNotIn("Python 3.8+", tg.__doc__)
 
     def test_install_prompt_is_pinned_to_a_full_commit(self):
-        self.assertRegex(
-            read("README.md"),
-            r"/muse-telegram-skill/[0-9a-f]{40}/connectors/telegram/SKILL\.md")
+        # Owner-approved short form: latest from main, new username.
+        self.assertIn(
+            "Install the latest version of this connector: "
+            "https://raw.githubusercontent.com/abolfazlmsr/"
+            "muse-telegram-skill/main/connectors/telegram/SKILL.md",
+            read("README.md"))
 
     def test_nobody_claims_an_ownerless_group_is_heard(self):
         for name in ("README.md", "SECURITY.md", os.path.join("connectors", "telegram", "SKILL.md")):
