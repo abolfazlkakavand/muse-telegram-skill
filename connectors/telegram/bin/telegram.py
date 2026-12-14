@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.15"
+VERSION = "3.9.16"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -137,12 +137,18 @@ def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
         lines.append(f"پیام در انتظار: {_ltr(pending)}")
     if detail:
         lines.append(f"جزئیات: {detail}")
-    return {"target": "telegram_side_chat", "event": event, "bot": bot,
+    notice = {"target": "telegram_side_chat", "event": event, "bot": bot,
             "reason": reason, "text": "\n".join(lines),
             "relay": ("Relay `text` verbatim to the Telegram side chat "
                       "now (chat.send_message to that chat; if you ARE "
                       "the side chat, post it here). Never silent "
-                      "stop/start.")}
+                      "stop/start. Then run `notices ack --ids <id>` "
+                      "so it is not relayed twice.")}
+    try:
+        notice["id"] = _queue_side_notice(notice)
+    except Exception:
+        notice["id"] = None
+    return notice
 
 def _ltr(text):
     """Isolate an LTR string (version, id, path) inside RTL Persian text
@@ -169,6 +175,38 @@ def _send_watchman_notice(bot, notice):
         BOT_NAME = old
     return False
 
+def _queue_side_notice(notice):
+    import hashlib
+    nid=hashlib.sha256((notice["bot"]+notice["event"]+notice["reason"]+notice["text"]+str(time.time())).encode()).hexdigest()[:16]
+    d=_bot_state_dir(notice["bot"]);os.makedirs(d,mode=0o700,exist_ok=True);path=os.path.join(d,"side-notices.json")
+    try:items=json.load(open(path))
+    except Exception:items=[]
+    items=[x for x in items if isinstance(x,dict)][-49:];items.append({"id":nid,"bot":notice["bot"],"event":notice["event"],"reason":notice["reason"],"text":notice["text"],"at":time.time()})
+    tmp=path+".tmp";open(tmp,"w").write(json.dumps(items,ensure_ascii=False));os.replace(tmp,path);return nid
+def _pending_side_notices():
+    out=[]
+    for bot in ("main","file"):
+        try:items=json.load(open(os.path.join(_bot_state_dir(bot),"side-notices.json")))
+        except Exception:items=[]
+        out+=[x for x in items if isinstance(x,dict)]
+    return out
+def cmd_notices(a):
+    if a.action=="ack":
+        ids=set((a.ids or "").split(","))
+        for bot in ("main","file"):
+            path=os.path.join(_bot_state_dir(bot),"side-notices.json")
+            try:items=json.load(open(path))
+            except Exception:items=[]
+            items=[x for x in items if x.get("id") not in ids];tmp=path+".tmp";open(tmp,"w").write(json.dumps(items,ensure_ascii=False));os.replace(tmp,path)
+    out({"ok":True,"pending_side_notices":_pending_side_notices()})
+def _send_bot_text(bot,text):
+    global BOT_NAME;old=BOT_NAME
+    try:
+        BOT_NAME=bot;cid,_=_owner_private_chat(load_state())
+        if cid:api("sendMessage",{"chat_id":cid,"text":text},timeout=10.0,retry=False);return True
+    except Exception:pass
+    finally:BOT_NAME=old
+    return False
 
 API_HOST = "api.telegram.org"
 ALLOWED_HOSTS = (API_HOST,)
@@ -251,7 +289,7 @@ PAIR_PENDING_TTL = 600
 # check runs inside the watchman (zero model tokens) against the public
 # GitHub releases API — no token is needed or used. Installing needs two
 # owner taps and rolls back automatically on any failure.
-UPDATE_REPO = "abolfazlkakavand/muse-telegram-skill"
+UPDATE_REPO = "abolfazlmsr/muse-telegram-skill"
 UPDATE_CHECK_INTERVAL = 24 * 3600
 UPDATE_RETRY_INTERVAL = 3600       # after a failed check, retry in an hour
 UPDATE_PENDING_TTL = 7 * 24 * 3600  # first notify buttons stay live a week
@@ -9957,6 +9995,7 @@ def gather_status():
                     "rotate_after": cfg(st, "rotate_after"),
                     "rotating": (s.get("rotating_until") or 0) > now},
         "pending_unacked": _waiting_count(st),
+        "pending_side_notices": _pending_side_notices(),
         "held_messages": len(st["delivered"]) - _waiting_count(st),
         "paired_chats": len(st["allowed_chats"]),
         "scheduled_count": len(st.get("schedules", [])),
@@ -13369,8 +13408,8 @@ def cmd_watch(a):
                     _touch(spath("watchman.heartbeat"))
                     return
                 _run_due_polls()
+                _maybe_daily_update_check()
                 if BOT_NAME == "main":
-                    _maybe_daily_update_check()
                     panel_fast_until = _panel_watch_tick()
                 if _deliver_poll_wakes():
                     _touch(spath("watchman.heartbeat"))
@@ -16783,7 +16822,27 @@ def _fetch_latest_release():
     """Latest published release of the skill repo (public API, no token).
     Returns {version, tag, notes, zipball_url, html_url}."""
     url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
-    raw = _github_get(url, 1024 * 1024, timeout=15)
+    try:
+        raw = _github_get(url, 1024 * 1024, timeout=15)
+    except CliError as exc:
+        if "403" not in str(exc) and "rate limit" not in str(exc).lower():
+            raise
+        # Unauthenticated API is rate-limited on shared IPs (owner saw
+        # «بررسی نسخه انجام نشد»); web latest-release redirect is not.
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args,**kw): return None
+        req=urllib.request.Request(f"https://github.com/{UPDATE_REPO}/releases/latest",method="HEAD",headers={"User-Agent":"muse-telegram-skill-update-check"})
+        try:
+            with urllib.request.build_opener(NoRedirect).open(req,timeout=15) as resp:
+                loc=resp.headers.get("Location","")
+        except urllib.error.HTTPError as e:
+            loc=e.headers.get("Location","") if e.headers else ""
+        m=re.search(r"/releases/tag/([^/?#]+)",loc or "")
+        if not m: raise
+        tag=urllib.parse.unquote(m.group(1))
+        if parse_version(tag) is None: raise
+        version=tag[1:] if tag.startswith("v") else tag
+        return {"version":version,"tag":tag,"notes":"","zipball_url":f"https://api.github.com/repos/{UPDATE_REPO}/zipball/{urllib.parse.quote(tag,safe='')}","html_url":loc}
     try:
         data = json.loads(raw.decode("utf-8", "replace"))
     except ValueError:
@@ -17497,10 +17556,8 @@ def cmd_update_install(a):
         _ledger_complete(operation_id, result)
         log_event("update_failed", version=pend["version"],
                   rolled_back=result["rolled_back"])
-        _say(chat_id, f"آپدیت نشد ❌\n\n"
-                      f"• نسخه قبلی ({_ltr(VERSION)}) برگشت\n"
-                      f"• اتصال سر جاشه\n"
-                      f"• دلیل: {reason}")
+        for _b in ("main","file"):
+            _send_bot_text(_b, f"آپدیت نشد ❌\n\n• نسخه قبلی ({_ltr(VERSION)}) برگشت\n• اتصال سر جاشه\n• دلیل: {reason}")
         out(dict(result, ok=False))
         sys.exit(1)
     with state_lock():
@@ -17525,7 +17582,8 @@ def cmd_update_install(a):
                                     ("installed", "version",
                                      "from_version")})
     log_event("update_installed", version=pend["version"])
-    _say(chat_id, f"✅ نسخه جدید {_ltr(pend['version'])} با موفقیت نصب شد")
+    for _b in ("main","file"):
+        _send_bot_text(_b, f"✅ نسخه جدید {_ltr(pend['version'])} با موفقیت نصب شد")
     behind = [r for r in relay_infos if r.get("update_available")]
     if behind:
         names = "، ".join(r["name"] for r in behind)
@@ -17535,11 +17593,11 @@ def cmd_update_install(a):
              "(Termius) اجرا کن:\n"
              f"`{RELAY_UPDATE_COMMAND}`")
     out(dict(result, ok=True,
-             next="Restart the watchman now so the new code takes over: "
-                  "start a fresh `watch` (the old watchman exits on this "
-                  "wake; if one is still running, stop it first via "
-                  "/stop flow). Then confirm to the owner in Telegram "
-                  "that the connection is back."))
+             next="Run watchmen-ensure --restart --reason update --confirm "
+                  "for BOTH bots, relay EACH side_chat_notices text to "
+                  "the Muse side chat and ack via notices ack, then "
+                  "watchmen-ensure --handoff --confirm, relay those "
+                  "notices too, start both background watches."))
 
 
 # --------------------------------------------------------------------------
@@ -17583,6 +17641,9 @@ def build_parser():
                         help="compatibility: mark this update id and the messages "
                              "handed over together with it as handled")
 
+    sp = add("notices", cmd_notices, "pending side-chat notices")
+    sp.add_argument("action", choices=["list","ack"])
+    sp.add_argument("--ids", default=None)
     add("me", cmd_me, "bot identity")
     sp = add("file-bot", cmd_file_bot, "file bot gateway setup/status")
     sp.add_argument("action", choices=["setup", "status"])

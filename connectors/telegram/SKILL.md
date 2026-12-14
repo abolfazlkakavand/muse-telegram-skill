@@ -59,7 +59,7 @@ Do NOT start a background `watch` on the plain path: a background watchman holds
 4. If the wake text is exactly `check weekly usage reset` (the wake `usage record` ensured in code): run `subscription-status status` and feed the numbers to `usage record` — it sends any due reset alert natively to the owner's private chat (send only its `alerts_unsent` keys yourself) and ensures the next reset wake from the new reset time. If no reset happened yet, send nothing; the next end-of-turn check re-ensures the wake. Never `schedule list`/`schedule add` for this wake.
 5. If the wake text is `group task run <group_chat_id> <index>` (a group control task you scheduled yourself at registration): run `group-tasks list --chat-id <group_chat_id>`, take the task at that index, perform it, and send the result to the group (`send --chat-id <group_chat_id> --text ... --confirm`). A periodic summary covers only the group messages you have actually received (those containing `/muse`, plus what the owner told you); say so if it is partial, and if there is nothing new since the last summary, say so in one line. A reminder is a short message composed by you from the registered task. Never run `schedule add` from this wake — the schedule was created once at registration and refires by itself.
 
-**Watchman notices:** per-bot stop/start in side chat + that bot Telegram, concise Persian reason, never silent (اتصال برگشت); Relay `text` verbatim to the Telegram side chat; relay `side_chat_notice(s).text`; install: `watchmen-ensure --restart --reason update --confirm`.
+**Watchman notices:** per-bot stop/start in side chat + that bot Telegram, concise Persian reason, never silent (اتصال برگشت); Relay EACH `side_chat_notice(s).text` verbatim to Muse app side chat (chat.send_message; post here if you ARE side chat), then `notices ack --ids ID`; unacked notices persist in `status.pending_side_notices`/`notices list` and MUST be relayed on next wake — never silent. Updates notify/install/restart BOTH bots; install: `watchmen-ensure --restart --reason update --confirm`.
 
 **Output `event: stopped`**: the owner sent /stop. Relay `side_chat_notice` to the side chat. `hooks.disable` if a watchdog exists. Do not restart.
 
@@ -117,4 +117,4 @@ Do NOT start a background `watch` on the plain path: a background watchman holds
 - hooks/watchman-watchdog.sh
 
 ## Maturity
-🧪 Draft, version 3.9.15. 
+🧪 Draft, version 3.9.16. 
