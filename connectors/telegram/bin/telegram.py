@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.24"
+VERSION = "3.9.25"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -1072,10 +1072,9 @@ class _MultipartStream:
                 if data:
                     self._sent += len(data)
                     now = time.time()
-                    if self._cb and now - self._last_cb >= 2.0:
+                    if self._cb and now - self._last_cb >= 1.0:
                         self._last_cb = now
-                        try: self._cb(self._sent, self._total, "uploading")
-                        except Exception: pass
+                        self._cb(self._sent, self._total, "uploading")
                     return data
             else:
                 if size > 0 and len(part) > size:
@@ -1192,13 +1191,48 @@ def _gateway_json(path, body, timeout=60.0):
         raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
 
 
+def _cancel_requested(task_id):
+    """True when the owner tapped cancel on this live-status task."""
+    if not task_id:
+        return False
+    try:
+        with state_lock():
+            st = load_state()
+            rec = st.get("live_statuses", {}).get(task_id)
+            save_state(st)
+        return bool(rec and rec.get("cancel_requested"))
+    except Exception:
+        return False
+
+
+def _raise_if_cancelled(task_id):
+    if _cancel_requested(task_id):
+        raise CliError("cancelled by owner", 1,
+                       extra={"cancelled": True, "error_code": 499})
+
+
+def _gateway_cancel(op_id, clear=False):
+    """Tell the gateway to stop op_id for real (best-effort). The
+    gateway stream checks cancel_requested per chunk and aborts
+    before Telegram accepts anything; a cancel tapped before the
+    send starts is preserved gateway-side, not wiped."""
+    try:
+        _gateway_json("/fetch-cancel",
+                      {"operation_id": op_id,
+                       "cancel_requested": not clear}, timeout=15)
+    except Exception:
+        pass
+
+
 def _gateway_chunked_send(method, fields, path, filename, size,
-                          offset, upload_id, progress_cb=None):
+                          offset, upload_id, progress_cb=None,
+                          task_id=None):
     """Resumable chunked upload to the gateway spool (v3.9.13), then
     gateway sends from spool. A dropped connection resumes from the
     server offset; the final send retries from spool without
     re-uploading. Raises CliError(gateway_http 403/404) when the
     gateway is too old, so the caller can fall back to direct."""
+    _raise_if_cancelled(task_id)
     ctype = mimetypes.guess_type(filename)[0] \
         or "application/octet-stream"
     init = _gateway_json("/upload-init", {
@@ -1216,6 +1250,7 @@ def _gateway_chunked_send(method, fields, path, filename, size,
     failures = 0
     with open(path, "rb") as fh:
         while sent < size:
+            _raise_if_cancelled(task_id)
             fh.seek(offset + sent)
             chunk = fh.read(min(UPLOAD_CHUNK, size - sent))
             if not chunk:
@@ -1274,6 +1309,9 @@ def _gateway_chunked_send(method, fields, path, filename, size,
                 with _gateway_open(req, 15) as resp:
                     prog = json.loads(resp.read().decode(
                         "utf-8", "replace"))
+                if _cancel_requested(task_id):
+                    _gateway_cancel("upload:" + upload_id)
+                    return
                 if progress_cb and prog.get("ok"):
                     progress_cb(prog.get("bytes") or 0,
                                 prog.get("total") or size, "sending")
@@ -1282,6 +1320,8 @@ def _gateway_chunked_send(method, fields, path, filename, size,
     poller = threading.Thread(target=_poll_send, daemon=True)
     poller.start()
     try:
+        _raise_if_cancelled(task_id)
+        _gateway_cancel("upload:" + upload_id, clear=True)
         last = None
         for attempt in range(3):
             try:
@@ -1298,7 +1338,9 @@ def _gateway_chunked_send(method, fields, path, filename, size,
             except CliError as exc:
                 last = exc
                 if exc.extra.get("gateway_http") in (400, 403, 404, 409,
-                                                     413):
+                                                     413, 499):
+                    if exc.extra.get("gateway_http") == 499:
+                        exc.extra["cancelled"] = True
                     raise
             if attempt < 2:
                 time.sleep(3 * (attempt + 1))
@@ -1309,7 +1351,7 @@ def _gateway_chunked_send(method, fields, path, filename, size,
 
 def _gateway_send_file_direct(method, fields, field, path, filename,
                               timeout=3600.0, progress_cb=None,
-                              offset=0, length=None):
+                              offset=0, length=None, task_id=None):
     url, secret, credential = _file_gateway_config()
     if not url:
         raise CliError("ربات فایل وصل نیست؛ فایل بزرگ فرستاده نشد.", 5)
@@ -1327,10 +1369,17 @@ def _gateway_send_file_direct(method, fields, field, path, filename,
     tail = f"\r\n--{boundary}--\r\n".encode()
     size = length if length is not None \
         else os.path.getsize(path) - offset
+    _raise_if_cancelled(task_id)
     fh = _SliceReader(path, offset, size)
+    def _cb(done_b, total_b, phase="uploading"):
+        # Raising inside the stream aborts the HTTP body mid-upload:
+        # the gateway sees a truncated request and sends nothing.
+        _raise_if_cancelled(task_id)
+        if progress_cb:
+            progress_cb(done_b, total_b, phase)
     try:
         body = _MultipartStream(head, fh, tail,
-                                progress_cb=progress_cb, total=size)
+                                progress_cb=_cb, total=size)
         req = urllib.request.Request(
             url + "/api/" + method, data=body, method="POST",
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
@@ -1343,7 +1392,13 @@ def _gateway_send_file_direct(method, fields, field, path, filename,
         except urllib.error.HTTPError as exc:
             try: result = json.loads(exc.read().decode("utf-8", "replace"))
             except Exception: raise CliError(f"gateway HTTP {exc.code}", 1)
+        except CliError:
+            raise
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            if _cancel_requested(task_id):
+                raise CliError("cancelled by owner", 1,
+                               extra={"cancelled": True,
+                                      "error_code": 499})
             raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
     finally:
         fh.close()
@@ -1356,7 +1411,7 @@ def _gateway_send_file_direct(method, fields, field, path, filename,
 
 def _gateway_send_file(method, fields, field, path, filename,
                        timeout=3600.0, progress_cb=None, upload_id=None,
-                       offset=0, length=None):
+                       offset=0, length=None, task_id=None):
     """Large file via file bot. Default: resumable chunked upload to
     the gateway spool + send-from-spool (v3.9.13). An old gateway
     (no /upload-init) falls back to the direct multipart stream and
@@ -1366,19 +1421,21 @@ def _gateway_send_file(method, fields, field, path, filename,
     if method in ("sendDocument", "sendVideo") \
             and size > DOC_MAX and fields.get("chat_id") is not None:
         uid = upload_id or ("up-" + hashlib.sha256(
-            f"{fields.get('chat_id')}:{filename}:{size}:{offset}"
+            f"{fields.get('chat_id')}:{method}:{filename}:{size}:"
+            f"{offset}:{fields.get('caption') or ''}"
             .encode()).hexdigest()[:32])
         try:
             return _gateway_chunked_send(
                 method, fields, path, filename, size, offset, uid,
-                progress_cb=progress_cb)
+                progress_cb=progress_cb, task_id=task_id)
         except CliError as exc:
             if exc.extra.get("gateway_http") not in (403, 404):
                 raise
             # Old gateway: direct stream (no resume) — honest fallback.
     return _gateway_send_file_direct(
         method, fields, field, path, filename, timeout=timeout,
-        progress_cb=progress_cb, offset=offset, length=length)
+        progress_cb=progress_cb, offset=offset, length=length,
+        task_id=task_id)
 
 
 def api(method, params=None, *, timeout=30.0, multipart=None,
@@ -6074,6 +6131,16 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
                           "caption": caption, "via_bot": "file"}
             operation_id = _validate_operation_id(
                 getattr(a, "operation_id", None))
+            if operation_id is None:
+                # Automatic id (stage 3): same derivation as fetch-send.
+                # Caption is in the payload, so re-sending the same file
+                # with a new caption is a distinct operation/upload,
+                # while an exact retry dedupes instead of resending.
+                seed = plan["ids"] if plan and plan.get("ids") else [cid]
+                operation_id = (
+                    f"{method}:{cid}:"
+                    f"{_fingerprint('ack-ids', seed)[:16]}:"
+                    f"{_fingerprint(method, op_payload)[:16]}")
             done = _ledger_completed(operation_id, method, op_payload)
             if done:
                 ack = _run_ack(plan)
@@ -6082,7 +6149,11 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
                      "ack": ack, "duplicate": True})
                 return
             require_confirm(a, preview)
-            _ledger_begin(operation_id, method, op_payload)
+            # Gateway dedupes by upload_id (sent -> same message_id),
+            # so resuming a started record after a crash/unknown
+            # outcome is safe and cannot duplicate the send.
+            _ledger_begin(operation_id, method, op_payload,
+                          resume_started=True)
             form = {k: (json.dumps(v) if isinstance(v, dict)
                         else ("true" if v is True else v))
                     for k, v in fields.items() if v is not None}
@@ -6099,12 +6170,13 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
                             method, form, field, real,
                             os.path.basename(real),
                             progress_cb=_upload_progress_cb(task_id),
-                            upload_id=upload_id)
+                            upload_id=upload_id, task_id=task_id)
                     except CliError as exc:
                         # Definite Telegram rejection of sendVideo on
                         # the direct path: honest document fallback
                         # from the same local file (no re-download).
                         if method != "sendVideo" \
+                                or exc.extra.get("cancelled") \
                                 or exc.extra.get("error_code") is None:
                             raise
                         fallback_reason = scrub(exc)
@@ -6119,9 +6191,16 @@ def _send_media(a, method, field, max_bytes, extra_fields=None,
                             "sendDocument", form2, "document", real,
                             os.path.basename(real),
                             progress_cb=_upload_progress_cb(task_id),
-                            upload_id=upload_id + "-doc")
+                            upload_id=upload_id + "-doc",
+                            task_id=task_id)
             except CliError as exc:
-                if exc.extra.get("error_code") is not None:
+                # Definite gateway/Telegram answer (incl. cancel):
+                # nothing was sent, release the ledger so the exact
+                # retry can resume instead of wedging on "started".
+                # Unknown outcome keeps the record; the retry resumes
+                # it safely via gateway upload_id dedupe.
+                if exc.extra.get("error_code") is not None \
+                        or exc.extra.get("cancelled"):
                     _ledger_forget(operation_id)
                 raise
             if isinstance(res, dict) and res.get("sent_as"):
@@ -6495,6 +6574,8 @@ def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
         raise CliError("ربات فایل وصل نیست؛ فایل دانلود و فرستاده نشد.", 5,
                        hint="Set up the file bot first (references/file-bot.md), "
                             "or download here and use send-document.")
+    _raise_if_cancelled(status_task_id)
+    _gateway_cancel(operation_id, clear=True)
     stop = threading.Event()
 
     def _poll_progress():
@@ -6599,12 +6680,19 @@ def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
                 raise CliError(
                     "گیت‌وی سرور فایل نسخه قدیمیه و fetch-send نداره؛ "
                     "فایل فرستاده نشد.", 5,
+                    extra={"gateway_http": 404, "definite": True},
                     hint="Update file-gateway.py on the file server "
                          "(references/file-bot.md, gateway update), or "
                          "fall back to downloading here + send-document.")
+            # A gateway HTTP answer is definite: it did not send
+            # (409 = same operation still running, NOT definite).
             raise CliError(
                 "gateway fetch-send failed: " + scrub(
-                    result.get("description") or f"HTTP {exc.code}"), 1)
+                    result.get("description") or f"HTTP {exc.code}"), 1,
+                extra={"gateway_http": exc.code,
+                       "definite": exc.code != 409,
+                       "cancelled": exc.code == 499,
+                       "error_code": exc.code})
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
             raise CliError(f"gateway unreachable: {scrub(exc)}", 1)
     finally:
@@ -6612,7 +6700,8 @@ def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
     if isinstance(result, dict) and result.get("ok"):
         return result
     raise CliError("gateway fetch-send failed: " + scrub(
-        (result or {}).get("description") or "unknown error"), 1)
+        (result or {}).get("description") or "unknown error"), 1,
+        extra={"definite": True})
 
 
 def _gateway_fetch_probe(chat_id, url, filename):
@@ -6698,6 +6787,7 @@ def _send_local_split(cid, rec, task_id=None):
     message_ids = []
     with _large_send_lock(task_id):
         for i in range(nparts):
+            _raise_if_cancelled(task_id)
             plen = min(SPLIT_PART_SIZE, size - i * SPLIT_PART_SIZE)
             pcap = (f"قسمت {i+1} از {nparts} — {name}\n"
                     f"برای چسباندن همه قسمت‌ها به ترتیب: "
@@ -6712,9 +6802,11 @@ def _send_local_split(cid, rec, task_id=None):
                 f"{name}.part{i+1:03d}",
                 progress_cb=_upload_progress_cb(task_id),
                 upload_id="split-" + hashlib.sha256(
-                    f"{cid}:{name}:{size}:{i}".encode()
+                    f"{cid}:{name}:{size}:{i}:"
+                    f"{rec.get('created_at') or ''}".encode()
                 ).hexdigest()[:32],
-                offset=i * SPLIT_PART_SIZE, length=plen)
+                offset=i * SPLIT_PART_SIZE, length=plen,
+                task_id=task_id)
             message_ids.append(res.get("message_id"))
     if os.path.dirname(os.path.realpath(real)).endswith("downloads"):
         _retain_spool_file(real, kind="sent")
@@ -6926,7 +7018,10 @@ def cmd_fetch_send(a):
                      "download; handle the opt:bigfile:<choice>:<id> "
                      "callback with bigfile-choice."})
         return
-    _ledger_begin(operation_id, "fetch-send", op_payload)
+    # Gateway dedupes/resumes by operation_id, so a started record
+    # from a crashed/unknown attempt resumes instead of wedging.
+    _ledger_begin(operation_id, "fetch-send", op_payload,
+                  resume_started=True)
     _maybe_warn_gateway_lag(cid)
     try:
         with _large_send_lock(getattr(a, "status_task_id", None)):
@@ -6934,7 +7029,8 @@ def cmd_fetch_send(a):
                 cid, url, a.filename, caption, operation_id,
                 status_task_id=getattr(a, "status_task_id", None))
     except CliError as exc:
-        if exc.extra.get("error_code") is not None or exc.code in (2, 5):
+        if exc.extra.get("definite") or exc.extra.get("cancelled") \
+                or exc.code in (2, 5):
             _ledger_forget(operation_id)
         raise
     result = {"ok": True, "chat_id": cid, "via_bot": "file",
