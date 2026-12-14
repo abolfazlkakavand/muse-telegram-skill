@@ -80,10 +80,12 @@ class TestUsageRecord(Base):
     def test_weekly_95_returns_usage_for_the_message(self):
         res = self._record(95, R1, 3, "18B tokens left")
         self.assertEqual(res["alerts"], ["weekly_95"])
-        self.assertEqual(res["usage"]["weekly_pct"], 95)
-        self.assertEqual(res["usage"]["token_pct"], 3)
-        self.assertEqual(res["usage"]["tokens_left"], "18B tokens left")
-        self.assertEqual(res["usage"]["weekly_reset"], R1)
+        self.assertNotIn("usage", res)  # quiet output, no echo
+        saved = tg.load_state()["usage"]
+        self.assertEqual(saved["weekly_pct"], 95)
+        self.assertEqual(saved["token_pct"], 3)
+        self.assertEqual(saved["tokens_left"], "18B tokens left")
+        self.assertEqual(saved["weekly_reset"], R1)
 
     def test_weekly_100_with_tokens(self):
         res = self._record(100, R1, 0, "18B tokens left")
