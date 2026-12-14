@@ -332,10 +332,15 @@ What it does, in order:
 2. Asks for the **main bot token** with hidden terminal input (get
    it from @BotFather; never paste it in chat). It computes only
    `HMAC-SHA256(key="WebAppData", msg=token)`, stores that 64-hex
-   value in the root-only `/etc/muse-browser-relay.env` (mode 0600),
-   and unsets the token. The relay never holds the bot token itself:
-   the HMAC can verify Telegram signatures but cannot call the
-   Bot API.
+   value in the relay's root-only env file (mode 0600), and unsets
+   the token. The env file is discovered from the unit/drop-ins
+   (`EnvironmentFile=`); if your install keeps every setting as
+   `Environment=` in the unit and has no env file, the script
+   creates `/etc/muse-browser-relay.env` and references it from
+   the hardening drop-in, leaving existing settings untouched
+   (check the layout read-only with `--discover-env`). The relay
+   never holds the bot token itself: the HMAC can verify Telegram
+   signatures but cannot call the Bot API.
 3. Creates the `muse-chrome` system user and **copies** the existing
    Chrome profile to `/home/muse-chrome/chrome-profile` (logins are
    preserved; the original profile is left untouched for rollback).

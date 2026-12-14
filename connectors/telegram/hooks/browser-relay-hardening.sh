@@ -10,7 +10,12 @@
 # It asks for the MAIN bot token with hidden terminal input, computes
 # only HMAC-SHA256(key="WebAppData", msg=token), stores that 64-hex
 # value in the root-only relay env file, and never prints or stores
-# the token. Do not paste the token in chat.
+# the token. Do not paste the token in chat. The env file is
+# discovered from the unit/drop-ins (EnvironmentFile=); installs
+# whose settings are all Environment= in the unit and have no env
+# file get a new root-only /etc/muse-browser-relay.env referenced
+# from the hardening drop-in, with existing settings untouched.
+# Read-only layout check: --discover-env
 #
 # Chrome moves to muse-chrome.service running as the dedicated
 # muse-chrome user. The existing profile is COPIED (the original is
@@ -29,11 +34,13 @@ set -euo pipefail
 
 MODE="${1:-setup}"
 case "$MODE" in
-  setup|--rollback|--verify) ;;
-  *) echo "usage: $0 [--rollback|--verify]" >&2; exit 2 ;;
+  setup|--rollback|--verify|--discover-env) ;;
+  *) echo "usage: $0 [--rollback|--verify|--discover-env]" >&2; exit 2 ;;
 esac
 
-if [ "$(id -u)" != "0" ]; then
+# --discover-env is read-only diagnostics (also used by tests), so it
+# does not need root. Everything that changes the server does.
+if [ "$MODE" != "--discover-env" ] && [ "$(id -u)" != "0" ]; then
   echo "run with sudo: sudo OWNER_ID=<id> bash $0" >&2
   exit 1
 fi
@@ -42,35 +49,107 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 RELAY_DIR="$REPO_DIR/connectors/telegram/server-relay"
 FIREWALL_SCRIPT="$SCRIPT_DIR/browser-egress-firewall.sh"
-RELAY_UNIT="/etc/systemd/system/muse-browser-relay.service"
-RELAY_DROPIN_DIR="/etc/systemd/system/muse-browser-relay.service.d"
+RELAY_UNIT="${RELAY_UNIT_FILE:-/etc/systemd/system/muse-browser-relay.service}"
+RELAY_DROPIN_DIR="${RELAY_DROPIN_DIR_OVERRIDE:-/etc/systemd/system/muse-browser-relay.service.d}"
 RELAY_DROPIN="$RELAY_DROPIN_DIR/hardening.conf"
-CHROME_UNIT="/etc/systemd/system/muse-chrome.service"
-ENV_FILE="${RELAY_ENV_FILE:-/etc/muse-browser-relay.env}"
+CHROME_UNIT="${CHROME_UNIT_FILE:-/etc/systemd/system/muse-chrome.service}"
+DEFAULT_ENV_FILE="${RELAY_DEFAULT_ENV_FILE:-/etc/muse-browser-relay.env}"
 CHROME_USER="${CHROME_USER:-muse-chrome}"
 CHROME_HOME="/home/$CHROME_USER"
 CHROME_PROFILE_TARGET="$CHROME_HOME/chrome-profile"
 DOWNLOAD_TARGET="$CHROME_HOME/downloads"
-BACKUP_ROOT="/var/backups/muse-browser-relay-hardening"
+BACKUP_ROOT="${HARDENING_BACKUP_ROOT:-/var/backups/muse-browser-relay-hardening}"
 LATEST_LINK="$BACKUP_ROOT/latest"
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing command: $1" >&2; exit 1; }; }
-for c in systemctl curl python3 nft runuser; do need "$c"; done
+if [ "$MODE" != "--discover-env" ]; then
+  for c in systemctl curl python3 nft runuser; do need "$c"; done
+fi
 [ -f "$RELAY_UNIT" ] || { echo "relay unit not found: $RELAY_UNIT" >&2; exit 1; }
-[ -f "$ENV_FILE" ] || { echo "relay env file not found: $ENV_FILE" >&2; exit 1; }
 [ -f "$FIREWALL_SCRIPT" ] || { echo "firewall script not found: $FIREWALL_SCRIPT" >&2; exit 1; }
 
+# Unit + drop-ins in systemd's load order (drop-ins sorted by name,
+# later assignments win). Existing installs differ: some keep every
+# setting as Environment= in the unit and have NO env file at all,
+# others use EnvironmentFile= in the unit or a drop-in. Discover the
+# real layout instead of assuming /etc/muse-browser-relay.env exists.
+UNIT_FILES=("$RELAY_UNIT")
+if [ -d "$RELAY_DROPIN_DIR" ]; then
+  for f in "$RELAY_DROPIN_DIR"/*.conf; do
+    [ -e "$f" ] && UNIT_FILES+=("$f")
+  done
+fi
+
+# Every EnvironmentFile= path referenced by the unit/drop-ins, in
+# load order. A leading "-" (optional file) and quotes are stripped.
+DISCOVERED_ENV_FILES=()
+while IFS= read -r p; do
+  [ -n "$p" ] && DISCOVERED_ENV_FILES+=("$p")
+done <<EOF
+$(awk '
+  /^EnvironmentFile=/ {
+    v = substr($0, length("EnvironmentFile=") + 1)
+    sub(/^-/, "", v)
+    gsub(/^"|"$/, "", v)
+    if (v != "") print v
+  }' "${UNIT_FILES[@]}")
+EOF
+
+ENV_FILE=""
+ENV_SOURCE=""
+ENV_NEEDS_DROPIN=0
+if [ -n "${RELAY_ENV_FILE:-}" ]; then
+  ENV_FILE="$RELAY_ENV_FILE"
+  ENV_SOURCE="explicit"
+elif [ "${#DISCOVERED_ENV_FILES[@]}" -gt 0 ]; then
+  # Last referenced file wins for duplicate keys, so the panel
+  # secret goes there; earlier files keep their settings untouched.
+  ENV_FILE="${DISCOVERED_ENV_FILES[$((${#DISCOVERED_ENV_FILES[@]} - 1))]}"
+  ENV_SOURCE="unit"
+else
+  # No env file anywhere: settings live as Environment= in the
+  # unit. Create the default root-only env file and reference it
+  # from our hardening drop-in; the unit itself is not modified,
+  # so every existing setting is preserved exactly as-is.
+  ENV_FILE="$DEFAULT_ENV_FILE"
+  ENV_SOURCE="create"
+fi
+# The hardening drop-in must reference the env file unless the
+# unit/drop-ins already do.
+ENV_REFERENCED=0
+for p in "${DISCOVERED_ENV_FILES[@]}"; do
+  [ "$p" = "$ENV_FILE" ] && ENV_REFERENCED=1
+done
+[ "$ENV_REFERENCED" = "1" ] || ENV_NEEDS_DROPIN=1
+
+if [ "$MODE" = "--discover-env" ]; then
+  printf 'env_file=%s\n' "$ENV_FILE"
+  printf 'env_source=%s\n' "$ENV_SOURCE"
+  printf 'env_exists=%s\n' "$([ -f "$ENV_FILE" ] && echo yes || echo no)"
+  printf 'env_needs_dropin=%s\n' "$ENV_NEEDS_DROPIN"
+  exit 0
+fi
+
 unit_value() {
-  # Last simple KEY=value assignment in the unit (Environment= handled
-  # separately). Enough for User=/WorkingDirectory= in our template.
-  awk -F= -v k="$1" '$1==k {v=substr($0,length(k)+2)} END {print v}' "$RELAY_UNIT"
+  # Last simple KEY=value assignment across unit + drop-ins
+  # (Environment= handled separately). Enough for
+  # User=/WorkingDirectory= in our template and its variants.
+  awk -F= -v k="$1" '$1==k {v=substr($0,length(k)+2)} END {print v}' "${UNIT_FILES[@]}"
 }
 env_value() {
-  # Environment=KEY=value in the unit, or KEY=value in the env file.
-  local key="$1" value=""
-  value="$(awk -v k="Environment=$key=" 'index($0,k)==1 {v=substr($0,length(k)+1)} END {print v}' "$RELAY_UNIT")"
-  if [ -z "$value" ] && [ -f "$ENV_FILE" ]; then
-    value="$(awk -F= -v k="$key" '$1==k {v=substr($0,length(k)+2)} END {print v}' "$ENV_FILE")"
+  # Environment=KEY=value in unit/drop-ins (last wins), else
+  # KEY=value in the discovered env files (last wins), else the
+  # target env file.
+  local key="$1" value="" f
+  value="$(awk -v k="Environment=$key=" 'index($0,k)==1 {v=substr($0,length(k)+1)} END {print v}' "${UNIT_FILES[@]}")"
+  if [ -z "$value" ]; then
+    for f in "${DISCOVERED_ENV_FILES[@]}" "$ENV_FILE"; do
+      if [ -f "$f" ]; then
+        local v
+        v="$(awk -F= -v k="$key" '$1==k {v=substr($0,length(k)+2)} END {print v}' "$f")"
+        [ -n "$v" ] && value="$v"
+      fi
+    done
   fi
   printf '%s' "$value"
 }
@@ -146,8 +225,14 @@ restore_from() {
     cp -a "$backup/muse-browser-relay.service" "$RELAY_UNIT"
   fi
   if [ -f "$backup/relay.env" ]; then
+    mkdir -p "$(dirname "$ENV_FILE")"
     cp -a "$backup/relay.env" "$ENV_FILE"
     chown root:root "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  elif [ -f "$backup/relay.env.absent" ]; then
+    # The env file did not exist before hardening (settings were
+    # Environment= in the unit); remove the one we created. The
+    # hardening drop-in referencing it is removed below.
+    rm -f "$ENV_FILE"
   fi
   if [ -f "$backup/hardening.conf" ]; then
     mkdir -p "$RELAY_DROPIN_DIR"
@@ -222,8 +307,15 @@ BACKUP_DIR="$BACKUP_ROOT/$STAMP"
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
 cp -a "$RELAY_UNIT" "$BACKUP_DIR/muse-browser-relay.service"
-cp -a "$ENV_FILE" "$BACKUP_DIR/relay.env"
-chmod 600 "$BACKUP_DIR/relay.env"
+if [ -f "$ENV_FILE" ]; then
+  cp -a "$ENV_FILE" "$BACKUP_DIR/relay.env"
+  chmod 600 "$BACKUP_DIR/relay.env"
+else
+  # Remember it was absent so rollback removes the created file
+  # instead of leaving a secret behind.
+  touch "$BACKUP_DIR/relay.env.absent"
+  echo "no env file yet; will create root-only $ENV_FILE and reference it from the hardening drop-in (existing unit settings untouched)"
+fi
 [ -f "$RELAY_DROPIN" ] && cp -a "$RELAY_DROPIN" "$BACKUP_DIR/hardening.conf" || true
 [ -f "$CHROME_UNIT" ] && cp -a "$CHROME_UNIT" "$BACKUP_DIR/muse-chrome.service" || true
 ln -sfn "$BACKUP_DIR" "$LATEST_LINK"
@@ -287,6 +379,12 @@ if [ "$RELAY_USER" != "root" ]; then
 fi
 
 # Panel secret into the root-only env file, preserving other values.
+# Create it (and its directory) first when this install never had
+# one; the drop-in below references it in that case.
+mkdir -p "$(dirname "$ENV_FILE")"
+[ -f "$ENV_FILE" ] || touch "$ENV_FILE"
+chown root:root "$ENV_FILE"
+chmod 600 "$ENV_FILE"
 python3 - "$ENV_FILE" "$INITDATA_HEX" <<'PY'
 import os, sys
 path, value = sys.argv[1], sys.argv[2]
@@ -345,6 +443,12 @@ Environment=CHROME_PROFILE=$CHROME_PROFILE_TARGET
 Environment=TELEGRAM_OWNER_ID=$OWNER_ID_VALUE
 Environment=EGRESS_FIREWALL_ACTIVE=1
 EOF
+if [ "$ENV_NEEDS_DROPIN" = "1" ]; then
+  # The unit never referenced an env file (settings are
+  # Environment= in the unit); point systemd at the root-only
+  # file we created so the panel secret is actually loaded.
+  echo "EnvironmentFile=$ENV_FILE" >> "$RELAY_DROPIN"
+fi
 if [ -n "$OLD_DOWNLOAD_DIR" ]; then
   echo "Environment=DOWNLOAD_DIR=$DOWNLOAD_TARGET" >> "$RELAY_DROPIN"
 fi
