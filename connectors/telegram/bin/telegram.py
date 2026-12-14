@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.35"
+VERSION = "3.9.36"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -9712,7 +9712,7 @@ def cmd_file_bot(a):
          "endpoint": url, "secret_stored": bool(secret),
          "credential": credential,
          "paired_chats": len(st.get("allowed_chats") or []),
-         "health": health, "skill_version": VERSION,
+         "health": health, "skill_version": _installed_skill_version(),
          "gateway_version": (health or {}).get("version"),
          "gateway_lag": lag,
          "gateway_lag_warning_fa":
@@ -12358,6 +12358,146 @@ def _panel_tz(st):
     return timezone.utc, tz_name
 
 
+def _installed_skill_version():
+    """Version of the skill files currently on disk.
+
+    A watchman started before an in-place install keeps the old module
+    (and VERSION) in memory until restarted; the panel must report the
+    installed skill, not that stale process constant."""
+    try:
+        with open(os.path.abspath(__file__), encoding="utf-8") as fh:
+            head = fh.read(262144)
+        m = re.search(r'^VERSION\s*=\s*"([^"]+)"', head, re.M)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return VERSION
+
+
+def _cron_frontmatter(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            if fh.readline().strip() != "---":
+                return None
+            lines = []
+            for line in fh:
+                if line.strip() == "---":
+                    break
+                lines.append(line.rstrip("\n"))
+            else:
+                return None
+    except Exception:
+        return None
+    out, sched, in_sched = {}, {}, False
+    for line in lines:
+        if line == "schedule:":
+            in_sched = True
+            continue
+        m = re.match(r"^(\s*)([A-Za-z_]+):\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        indent, key, val = m.groups()
+        val = val.strip("'\"")
+        if in_sched and indent:
+            sched[key] = val
+        elif not indent:
+            in_sched = False
+            out[key] = val
+    out["schedule"] = sched
+    return out
+
+
+def _muse_cron_alarms(now, tz):
+    """Owner reminders managed by Muse crons, not skill schedules.
+
+    Muse mirrors each saved job definition under ~/workspace/cron.d
+    or ~/workspace/goals/<goal>/crons. Read only those user copies
+    (never system-cron.d), skip heartbeat/disabled/past one-offs, and
+    expose only title + timing to the panel snapshot."""
+    workspace = os.environ.get("MUSE_WORKSPACE")
+    if not workspace:
+        skill_dir = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
+        parent = os.path.dirname(skill_dir)
+        if os.path.basename(parent) != "custom-skills":
+            return []
+        workspace = os.path.dirname(parent)
+    workspace = os.path.expanduser(workspace)
+    roots = [os.path.join(workspace, "cron.d")]
+    goals = os.path.join(workspace, "goals")
+    try:
+        roots += [os.path.join(goals, name, "crons")
+                  for name in sorted(os.listdir(goals))]
+    except Exception:
+        pass
+    seen, alarms = set(), []
+    for root in roots:
+        for dirpath, _dirs, files in os.walk(root):
+            for name in sorted(files):
+                if not name.endswith(".md"):
+                    continue
+                meta = _cron_frontmatter(os.path.join(dirpath, name))
+                if not meta:
+                    continue
+                job_id = meta.get("id") or name[:-3]
+                if (job_id in seen or job_id == "heartbeat"
+                        or meta.get("mode") == "heartbeat"
+                        or meta.get("enabled", "true").lower() == "false"):
+                    continue
+                seen.add(job_id)
+                sched = meta.get("schedule") or {}
+                kind = sched.get("kind") or ""
+                tz_name = sched.get("timezone") or ""
+                job_tz = tz
+                if tz_name and not tz_name.startswith("@") and ZoneInfo:
+                    try:
+                        job_tz = ZoneInfo(tz_name)
+                    except Exception:
+                        pass
+                local_now = datetime.fromtimestamp(now, tz=job_tz)
+                next_dt = None
+                repeat = ""
+                try:
+                    if kind == "daily" and sched.get("time"):
+                        hh, mm = [int(x) for x in
+                                  sched["time"].split(":")[:2]]
+                        next_dt = local_now.replace(
+                            hour=hh, minute=mm, second=0, microsecond=0)
+                        if next_dt <= local_now:
+                            next_dt += timedelta(days=1)
+                        repeat = f"هر روز ساعت {fa_digits(f'{hh:02d}:{mm:02d}')}"
+                    elif kind == "runonce" and sched.get("at"):
+                        next_dt = datetime.fromisoformat(
+                            sched["at"]).replace(tzinfo=job_tz)
+                        if next_dt.timestamp() <= now:
+                            continue
+                        repeat = "یک‌بار"
+                    elif kind == "interval" and sched.get("every"):
+                        repeat = f"هر {fa_digits(sched['every'])}"
+                        next_dt = local_now
+                    else:
+                        continue
+                except Exception:
+                    continue
+                title = meta.get("title") or job_id
+                text, _ = clean(title, 120)
+                disp_dt = next_dt.astimezone(tz)
+                jy, jm, jd = jalali_of_date(disp_dt)
+                alarms.append({
+                    "text": text,
+                    "display_fa": (
+                        f"{JALALI_WEEKDAYS_FA[disp_dt.weekday()]} "
+                        f"{format_jalali(jy, jm, jd)} ساعت "
+                        f"{fa_digits(disp_dt.strftime('%H:%M'))}"),
+                    "repeat_fa": repeat,
+                    "telegram_delivery": False,
+                    "_next": next_dt.timestamp(),
+                    "_key": re.sub(r"\W+", "", title.lower()),
+                })
+    return alarms
+
+
 def _panel_snapshot(st, now=None):
     """The minimized at-a-glance status pushed to the relay.
 
@@ -12388,7 +12528,22 @@ def _panel_snapshot(st, now=None):
             "display_fa": disp.get("display_fa") or "",
             "repeat_fa": disp.get("repeat_fa") or "",
             "telegram_delivery": sc.get("telegram_delivery") is True,
+            "_next": sc.get("next_run") or 0,
         })
+    # Muse-managed reminders (daily Gemini/Masner etc.) live in Muse
+    # crons, not skill schedules; merge without duplicating a skill
+    # alarm with the same title/text.
+    keys = {re.sub(r"\W+", "", (a.get("text") or "").lower())
+            for a in alarms}
+    for alarm in _muse_cron_alarms(now, tz):
+        if alarm["_key"] and alarm["_key"] in keys:
+            continue
+        keys.add(alarm["_key"])
+        alarms.append(alarm)
+    alarms.sort(key=lambda a: a.get("_next") or 0)
+    alarms_total = len(alarms)
+    alarms = [{k: v for k, v in a.items() if not k.startswith("_")}
+              for a in alarms[:PANEL_ALARMS_SHOWN]]
     sb = st.get("server_browser") or _blank_server_browser()
     nb = st.get("notte_browser") or _blank_notte_browser()
     active = st.get("active_browser") or _blank_active_browser()
@@ -12398,7 +12553,7 @@ def _panel_snapshot(st, now=None):
         "today_fa": (f"{JALALI_WEEKDAYS_FA[local.weekday()]} "
                      f"{format_jalali(jy, jm, jd)}"),
         "timezone": tz_name,
-        "skill_version": VERSION,
+        "skill_version": _installed_skill_version(),
         "bot_username": st.get("bot_username"),
         "watchman": {
             "running": bool(watch.get("running")),
@@ -12422,7 +12577,7 @@ def _panel_snapshot(st, now=None):
             "tokens_left": usage.get("tokens_left"),
         },
         "alarms": alarms,
-        "alarms_total": len(scheds),
+        "alarms_total": alarms_total,
         "browser": {
             "active_kind": active.get("kind"),
             "open_browsers": open_kinds,
