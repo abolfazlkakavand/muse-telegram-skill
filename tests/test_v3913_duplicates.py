@@ -3,10 +3,10 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 SRC=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
 SKILL=(ROOT/"connectors/telegram/references/update-data.md").read_text()
 class T(unittest.TestCase):
- def test_version(self): self.assertIn('VERSION = "3.9.14"',SRC)
+ def test_version(self): self.assertIn('VERSION = "3.9.15"',SRC)
  def test_auto_ack(self): self.assertIn("Manual-recovery duplicate guard",SRC)
  def test_no_plain_status(self): self.assertIn("never auto live status",SRC)
  def test_notices(self):
-  self.assertIn("side_chat_notice.text",SKILL)
+  self.assertIn("side_chat_notice(s).text",SKILL)
   self.assertIn("اتصال برگشت",SKILL)
 if __name__=="__main__": unittest.main()

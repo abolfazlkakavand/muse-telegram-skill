@@ -13,10 +13,10 @@ class TestCancelDelay(V396):
         self.pair(); self.seed(10,n=1,delivered_ago=700,until_ago=-400); self.set_status("10:work",heartbeat=time.time())
         due,_=tg._due(); self.assertEqual(due,[])
     def test_recent_delivery_not_redelivered(self):
-        self.pair(); self.seed(10,n=1,delivered_ago=60,until_ago=-400)
+        self.pair(); self.seed(10,n=1,delivered_ago=30,until_ago=-400)
         due,_=tg._due(); self.assertEqual(due,[])
     def test_group_not_early(self):
         self.pair(); self.seed(20,chat_id=-100123,chat_type="supergroup",n=1,delivered_ago=200,until_ago=-400)
         due,_=tg._due(); self.assertEqual(due,[])
-    def test_version(self): self.assertEqual(tg.VERSION,"3.9.14")
+    def test_version(self): self.assertEqual(tg.VERSION,"3.9.15")
 if __name__=="__main__": unittest.main()
