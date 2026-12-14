@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.36"
+VERSION = "3.9.37"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -337,6 +337,53 @@ def _pending_side_notices():
     for bot in ("main", "file"):
         out += [x for x in _load_notices(bot) if not x.get("acked")]
     return sorted(out, key=_notice_sort_key)
+
+SELF_RESTART_NOTICE_ENV = "MUSE_WATCHMAN_SELF_RESTART_NOTICE"
+
+def _begin_watchman_self_restart(new_version):
+    """Exec into newly installed code WITHOUT a silent stop/start.
+
+    Queue this bot's stopped notice under the OLD version, exec (same
+    PID), and let the new process queue its started notice and wake
+    the side chat. The side chat relays stopped first, acks it
+    (Telegram), starts the watch again, then relays/acks started:
+    separate, once, in order, side chat before Telegram.
+    """
+    script = os.path.abspath(__file__)
+    with open(script, encoding="utf-8") as fh:
+        compile(fh.read(), script, "exec")  # never exec broken code
+    stopped = _side_chat_notice("stopped", "update", pid=os.getpid())
+    os.environ[SELF_RESTART_NOTICE_ENV] = ":".join(
+        [VERSION, str(new_version), str(stopped.get("id") or "")])
+    log_event("watch_self_restart", pid=os.getpid(),
+              from_version=VERSION, to_version=new_version)
+    os.execv(sys.executable, [sys.executable, script] + sys.argv[1:])
+
+def _finish_watchman_self_restart():
+    """New process after _begin_watchman_self_restart: queue started,
+    print the notice wake and exit so the side chat can relay/ack in
+    order and start the watch again. Returns True when handled."""
+    marker = os.environ.pop(SELF_RESTART_NOTICE_ENV, None)
+    if not marker:
+        return False
+    parts = marker.split(":")
+    stopped_id = parts[2] if len(parts) > 2 else ""
+    started = _side_chat_notice("started", "update", pid=os.getpid())
+    mine = [x for x in _pending_side_notices()
+            if x.get("bot") == BOT_NAME
+            and x.get("id") in {stopped_id, started.get("id")}]
+    out({"ok": True, "event": "watchman_notices", "bot": BOT_NAME,
+         "version": VERSION, "pid": os.getpid(),
+         "side_chat_notices": mine,
+         "next": ("Relay the stopped notice as its OWN side-chat message, "
+                  "then `notices ack --ids <stopped-id>` (Telegram after "
+                  "side chat); start this bot's watch in the background; "
+                  "relay the started notice as its OWN separate side-chat "
+                  "message, then `notices ack --ids <started-id>`. Never "
+                  "combine bots or stop+start.")})
+    log_event("watch_self_restart_notices", pid=os.getpid(),
+              notices=[x.get("id") for x in mine])
+    return True
 
 def cmd_notices(a):
     telegram_sent = []
@@ -13616,6 +13663,9 @@ def _deliver():
             "notice": WAKE_NOTICE,
             "messages": [_wake_message(m) for m in due],
             "ack_ids": ids, "session": session, "next": next_msg}
+    _pend_notices = _pending_side_notices()
+    if _pend_notices:
+        body["pending_side_notices"] = _pend_notices
     if cfg(st, "lease_seconds") != 600:
         body["lease_seconds"] = cfg(st, "lease_seconds")
     refs = _read_references(due, should_warn, rotation_action)
@@ -13681,6 +13731,11 @@ def _deliver():
             "subscription-status; then parallel usage record + "
             "foreground watch 120s. No background watch, "
             "no reference read.")
+    if body.get("pending_side_notices"):
+        body["next"] += (" FIRST relay EACH pending_side_notices text as "
+                         "its OWN separate side-chat message in seq order, "
+                         "then one `notices ack --ids <ids>` (Telegram "
+                         "after side chat); never combine bots/events.")
     out(body)
     return True
 
@@ -14082,6 +14137,8 @@ def cmd_watch(a):
     typing_error_logged = False
     panel_fast_until = None
     try:
+        if _finish_watchman_self_restart():
+            return
         with state_lock():
             st = load_state()
             _session(st)
@@ -14108,10 +14165,9 @@ def cmd_watch(a):
                 _mtime = _script_mtime
             if _mtime != _script_mtime:
                 _script_mtime = _mtime
-                if _installed_skill_version() != VERSION:
-                    os.execv(sys.executable,
-                             [sys.executable, os.path.abspath(__file__)]
-                             + sys.argv[1:])
+                _installed = _installed_skill_version()
+                if _installed != VERSION:
+                    _begin_watchman_self_restart(_installed)
             if a.max_loops and loops > a.max_loops:
                 out({"ok": True, "event": "idle"})
                 return
