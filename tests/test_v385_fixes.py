@@ -32,7 +32,7 @@ class TestRoutingAndWakeSize(W):
         self.assertNotIn("lease_seconds", res)  # default 600 omitted
         self.assertNotIn("should_warn", res["session"])
         self.assertNotIn("should_rotate", res["session"])
-        self.assertIn("handled", res["session"])
+        self.assertNotIn("handled", res["session"])  # only near rotation
         # Wake size budget: a plain one-message wake stays small.
         self.assertLess(len(json.dumps(res, ensure_ascii=False)), 1200)
 

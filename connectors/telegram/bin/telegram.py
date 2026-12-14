@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.30"
+VERSION = "3.9.31"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -140,14 +140,9 @@ def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
     notice = {"target": "telegram_side_chat", "event": event, "bot": bot,
             "reason": reason, "pid": pid, "version": VERSION,
             "text": "\n".join(lines),
-            "relay": ("Relay `text` verbatim to the Telegram side chat as ONE SEPARATE message to the "
-                      "Telegram side chat now (one chat.send_message per "
-                      "notice; if you ARE the side chat, post it as its "
-                      "own message). NEVER combine two bots, or stop+start, "
-                      "in one message. Never silent "
-                      "stop/start. Relay in seq order FIRST, then run "
-                      "`notices ack --ids <id>`; ack sends that same "
-                      "notice to Telegram after the side chat.")}
+            "relay": ("Relay `text` verbatim to the Telegram side chat as ONE SEPARATE message "
+                      "(one chat.send_message per notice; never combine bots/events), "
+                      "in seq order, then `notices ack --ids <id>`.")}
     try:
         notice["id"], notice["duplicate"] = _queue_side_notice(notice)
     except Exception:
@@ -13343,6 +13338,45 @@ def _read_references(due, should_warn=False, rotation_action=False):
     return refs
 
 
+# Section-level reference routing (token audit v3.9.31): references
+# are monoliths, so a wake that needs one topic carries the exact
+# line range to read instead of the whole file. Ranges are 1-based
+# offset/limit for the file-read tool; the agent reads the whole
+# file only if the section proves insufficient.
+_REFERENCE_SECTIONS = {
+    "work": ("references/tasks.md", 1, 15),
+    "live_status_cancel": ("references/tasks.md", 5, 11),
+    "poll_closed": ("references/tasks.md", 16, 5),
+    "task": ("references/tasks.md", 21, 999),
+    "closemebrowser_notte": ("references/browser.md", 43, 9),
+    "new": ("references/rotation-memory-usage.md", 37, 999),
+    "rotation_warn": ("references/rotation-memory-usage.md", 5, 19),
+    "usage_reset": ("references/rotation-memory-usage.md", 24, 13),
+}
+
+
+def _reference_sections(due, should_warn=False):
+    tags = []
+    for m in due:
+        if m.get("owner_command"):
+            tags.append(m["owner_command"])
+        if _is_work_message(m):
+            tags.append("work")
+        for key in ("live_status_cancel", "poll_closed"):
+            if m.get(key):
+                tags.append(key)
+    if should_warn:
+        tags.append("rotation_warn")
+    out_s, seen = [], set()
+    for tag in tags:
+        sec = _REFERENCE_SECTIONS.get(tag)
+        if sec and sec not in seen:
+            seen.add(sec)
+            out_s.append({"file": sec[0], "offset": sec[1],
+                          "limit": sec[2]})
+    return out_s
+
+
 def _deliver():
     """Hand due inbox messages to Muse by printing them. True if printed."""
     due, dropped = _due()
@@ -13399,7 +13433,9 @@ def _deliver():
     # lease_seconds only when non-default, session keeps handled
     # plus should_* only when true (absent means false;
     # should_warn: true stays explicit).
-    session = {"handled": s["handled"]}
+    # handled only matters for a rotation decision; omit it on
+    # ordinary wakes (absent = not near rotation).
+    session = {"handled": s["handled"]} if rotation_action else {}
     if should_rotate:
         session["should_rotate"] = True
     if should_warn:
@@ -13414,6 +13450,11 @@ def _deliver():
     refs = _read_references(due, should_warn, rotation_action)
     if refs:
         body["read_references"] = refs
+        secs = _reference_sections(due, should_warn)
+        # Only narrow when every routed reference has a section;
+        # a mixed wake keeps the whole-file instruction.
+        if secs and {x["file"] for x in secs} == set(refs):
+            body["reference_sections"] = secs
     # Work wake (v3.9.5): an owner download/file/link/build/fix/
     # research/... message is NEVER plain. Its `next` orders
     # status-start FIRST, in parallel with the background watch, so
@@ -13433,19 +13474,13 @@ def _deliver():
             f"--confirm" for m, label in work)
         work_next = (
             "WORK, not plain: FIRST parallel block = background "
-            f"watch + {starts} (honest label for the real step; "
-            "adjust it, never fake it). Then read "
-            "references/tasks.md before the other work. Watchman "
-            "auto-starts the same status after 6s unacked if missed; "
-            f"reply + ack --ack-ids {arg} at the end (ack "
-            "auto-deletes the status unless cancel was tapped). "
-            "Redelivery of a seen update: completed-check --ids "
-            f"{arg} FIRST; completed = ack only, never re-execute "
-            "or resend. URL file: DEFAULT download it yourself into "
-            "~/workspace/downloads/ and send-document "
-            "--delete-after-send (10-min retention, 10 GB cap); "
-            "fetch-send (server downloads) ONLY when truly "
-            "necessary or the owner explicitly asks for the server.")
+            f"watch + {starts}. Then read references/tasks.md "
+            "(section in reference_sections) before other work. "
+            f"Reply + ack --ack-ids {arg} at end. Redelivery: "
+            f"completed-check --ids {arg} FIRST; completed = ack "
+            "only. URL file: download yourself to "
+            "~/workspace/downloads/, send --delete-after-send; "
+            "fetch-send only if necessary/owner asks.")
         if len(chats_in_due) > 1:
             body["next"] = next_msg + " " + work_next
         else:
@@ -13817,6 +13852,9 @@ def _run_due_schedules(now):
                 if sc["text"].strip() == USAGE_RESET_WAKE_TEXT:
                     wake_event["read_references"] = [
                         "references/rotation-memory-usage.md"]
+                    f, off, lim = _REFERENCE_SECTIONS["usage_reset"]
+                    wake_event["reference_sections"] = [
+                        {"file": f, "offset": off, "limit": lim}]
                 elif sc["text"].strip().startswith("group task run "):
                     wake_event["read_references"] = [
                         "references/groups.md"]
@@ -15112,7 +15150,9 @@ def _usage_record(a):
                 alerts_sent.append(key)
             except CliError:
                 alerts_unsent.append(key)
-        result = {"alerts": alerts, "usage": usage,
+        # Quiet output: do not echo the usage numbers the agent
+        # just fed in (paid every turn); state keeps them.
+        result = {"alerts": alerts,
                   "alerts_sent": alerts_sent,
                   "alerts_unsent": alerts_unsent,
                   "reset_wake": reset_wake}
