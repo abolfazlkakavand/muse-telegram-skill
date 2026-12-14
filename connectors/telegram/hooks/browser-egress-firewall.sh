@@ -15,6 +15,8 @@
 # first (see docs/server-browser-setup.md, "Egress firewall"), then:
 #
 #   sudo CHROME_USER=muse-chrome bash browser-egress-firewall.sh --apply
+#   sudo bash browser-egress-firewall.sh --rollback
+#   sudo CHROME_USER=muse-chrome bash browser-egress-firewall.sh --verify
 #
 # After applying, set EGRESS_FIREWALL_ACTIVE=1 in the relay service
 # environment and restart the relay so `doctor` reports it honestly.
@@ -24,8 +26,36 @@
 set -euo pipefail
 
 CHROME_USER="${CHROME_USER:-muse-chrome}"
-APPLY=0
-[ "${1:-}" = "--apply" ] && APPLY=1
+MODE="dry-run"
+case "${1:-}" in
+  "") ;;
+  --apply) MODE="apply" ;;
+  --rollback) MODE="rollback" ;;
+  --verify) MODE="verify" ;;
+  *) echo "usage: $0 [--apply|--rollback|--verify]" >&2; exit 2 ;;
+esac
+
+if [ "$MODE" = "rollback" ]; then
+  if [ "$(id -u)" != "0" ]; then
+    echo "--rollback needs root (sudo)" >&2
+    exit 1
+  fi
+  command -v nft >/dev/null 2>&1 || { echo "nftables (nft) is not installed" >&2; exit 1; }
+  # Remove only this project's table and persistence. Other nftables
+  # rules and the operator's firewall are never flushed or rewritten
+  # beyond deleting our exact include line.
+  nft delete table inet muse_browser_egress 2>/dev/null || true
+  rm -f /etc/nftables.d/muse-browser-egress.nft
+  if [ -f /etc/nftables.conf ]; then
+    tmp="$(mktemp)"
+    grep -v 'include "/etc/nftables.d/muse-browser-egress.nft"' /etc/nftables.conf > "$tmp" || true
+    cat "$tmp" > /etc/nftables.conf
+    rm -f "$tmp"
+  fi
+  echo "egress firewall rolled back (table and persistence removed)"
+  echo "also remove EGRESS_FIREWALL_ACTIVE=1 from the relay environment and restart muse-browser-relay"
+  exit 0
+fi
 
 if ! id "$CHROME_USER" >/dev/null 2>&1; then
   echo "user '$CHROME_USER' does not exist; create the dedicated Chrome user first" >&2
@@ -59,7 +89,17 @@ table inet muse_browser_egress {
 EOF
 )"
 
-if [ "$APPLY" != "1" ]; then
+if [ "$MODE" = "verify" ]; then
+  command -v nft >/dev/null 2>&1 || { echo "nftables (nft) is not installed" >&2; exit 1; }
+  if nft list table inet muse_browser_egress >/dev/null 2>&1; then
+    echo "egress firewall table is live for user $CHROME_USER (uid $CHROME_UID)"
+    exit 0
+  fi
+  echo "egress firewall table is NOT live" >&2
+  exit 1
+fi
+
+if [ "$MODE" != "apply" ]; then
   echo "# dry run (pass --apply as root to install). Chrome user: $CHROME_USER (uid $CHROME_UID)"
   printf '%s\n' "$RULES"
   exit 0

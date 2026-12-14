@@ -118,8 +118,9 @@ Never start a background `watch` on the plain path (it holds `watchman.lock`; th
 - hooks/file-bot-setup.sh
 - hooks/file-bot-server-update.sh
 - hooks/browser-egress-firewall.sh
+- hooks/browser-relay-hardening.sh
 - data/countries.json
 - hooks/watchman-watchdog.sh
 
 ## Maturity
-🧪 Draft, v3.9.32. 
+🧪 Draft, v3.9.33. 

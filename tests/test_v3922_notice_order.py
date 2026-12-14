@@ -19,5 +19,5 @@ class T(unittest.TestCase):
    self.assertEqual(tg._pending_side_notices(),[])
    tg.cmd_notices(A())  # repeat ack sends nothing again
    self.assertEqual(len(sent),2)
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.32")
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.33")
 if __name__=="__main__":unittest.main()

@@ -54,6 +54,7 @@ class TestDocs(unittest.TestCase):
                          ["SKILL.md", "bin/file-gateway.py", "bin/jalali.py", "bin/telegram.py",
                           "data/countries.json",
                           "hooks/browser-egress-firewall.sh",
+                          "hooks/browser-relay-hardening.sh",
                           "hooks/file-bot-server-update.sh",
                           "hooks/file-bot-setup.sh",
                           "hooks/watchman-watchdog.sh",
@@ -73,7 +74,7 @@ class TestDocs(unittest.TestCase):
         with open(os.path.join(SKILL_DIR, "SKILL.md"),
                   encoding="utf-8") as fh:
             core = fh.read()
-        self.assertLess(len(core), 35800)  # token budget, tightened v3.9.32
+        self.assertLess(len(core), 35800)  # token budget, tightened v3.9.33
         refs = sorted(os.listdir(os.path.join(SKILL_DIR, "references")))
         self.assertEqual(refs, ["alarms.md", "browser.md", "commands.md", "file-bot.md",
                                 "groups.md", "rotation-memory-usage.md",
