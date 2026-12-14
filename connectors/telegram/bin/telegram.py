@@ -12437,6 +12437,7 @@ def _muse_cron_alarms(now, tz):
     seen, alarms = set(), []
     for root in roots:
         for dirpath, _dirs, files in os.walk(root):
+            _dirs[:] = [d for d in _dirs if d != "_archive"]
             for name in sorted(files):
                 if not name.endswith(".md"):
                     continue
