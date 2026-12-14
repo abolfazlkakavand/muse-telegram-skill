@@ -697,10 +697,10 @@ class TestUpdateInstall(InstallBase):
             telegram_py='VERSION = "3.10.0"\ndef broken(:\n')
         self.assert_rolled_back(pend)
 
-    def test_rollback_on_verify_failure_restores_state(self):
+    def test_rollback_on_verify_failure_preserves_live_state(self):
         pend = self.approve()
-        # Simulate the new code having migrated state before verify fails:
-        # verify hook corrupts a state field, then raises.
+        # Live changes during install (here a revoke) must survive
+        # rollback; only skill files revert (stage 2).
         def bad_verify(skill_dir, version):
             with tg.state_lock():
                 st = tg.load_state()
@@ -710,8 +710,13 @@ class TestUpdateInstall(InstallBase):
             raise tg.CliError("verify failed: getMe", 5)
         with mock.patch.object(tg, "_verify_installed",
                                side_effect=bad_verify):
-            self.assert_rolled_back(pend)
-        self.assertEqual(tg.load_state()["owners"], [OWNER])
+            code, res, err = self.run_cli(
+                "update-install", "--id", pend["id"], "--confirm",
+                "--operation-id", f"update:{pend['id']}")
+        self.assertEqual(code, 1, (res, err))
+        self.assertTrue(res["rolled_back"])
+        self.assertIn(tg.VERSION, self.skill_file("bin/telegram.py"))
+        self.assertEqual(tg.load_state()["owners"], [])
 
     def test_rollback_on_restart_step_failure(self):
         # A failure while swapping files (e.g. disk error mid-install)

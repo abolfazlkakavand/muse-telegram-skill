@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.23"
+VERSION = "3.9.24"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -1533,6 +1533,32 @@ def state_lock():
     return _flock("state.lock")
 
 
+@contextmanager
+def _update_install_lock():
+    """Exclusive, non-blocking, cross-process update-install lock.
+
+    One skill folder is shared by both bots, so the lock lives in the
+    primary state dir, not a per-bot dir. A second installer (same or
+    other bot, same or different pending id) fails immediately instead
+    of interleaving file replacements. flock is released by the OS if
+    the installer crashes, which is what makes claim recovery safe."""
+    path = os.path.join(primary_state_dir(), "update-install.lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fh = os.fdopen(fd, "a+")
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise CliError(
+                    "another update install is already running", 4,
+                    hint="Wait for the running install to finish; do "
+                         "not start a second one.")
+        yield
+    finally:
+        fh.close()
+
+
 def _blank_rotation_prompt():
     return {"state": "none", "remind_at_handled": None,
             "memory_mode": None, "prompt_id": None,
@@ -2043,7 +2069,8 @@ def _normalize_pair_pending(raw, issues):
             "expires": float(raw["expires"])}
 
 
-_UPDATE_PENDING_STAGES = ("notified", "confirm2", "approved")
+_UPDATE_PENDING_STAGES = ("notified", "confirm2", "approved",
+                          "installing")
 
 
 def _normalize_update(raw, issues):
@@ -2091,6 +2118,12 @@ def _normalize_update(raw, issues):
                 if _is_int(pend.get("message_id")) else None,
                 "zipball_url": pend["zipball_url"][:500]
                 if isinstance(pend.get("zipball_url"), str) else None,
+                "claim_id": pend["claim_id"][:64]
+                if isinstance(pend.get("claim_id"), str) else None,
+                "claimed_at": float(pend["claimed_at"])
+                if _is_num(pend.get("claimed_at")) else None,
+                "claim_pid": pend["claim_pid"]
+                if _is_int(pend.get("claim_pid")) else None,
             }
         else:
             issues.append("update.pending")
@@ -3485,7 +3518,7 @@ def _ledger_completed(operation_id, op, payload):
     return rec if rec and rec.get("status") == "completed" else None
 
 
-def _ledger_begin(operation_id, op, payload):
+def _ledger_begin(operation_id, op, payload, resume_started=False):
     """Record intent before a side effect. Returns completed record if any."""
     if not operation_id:
         return None
@@ -3504,6 +3537,15 @@ def _ledger_begin(operation_id, op, payload):
             save_state(st)
             if rec["status"] == "completed":
                 return rec
+            if resume_started:
+                # Only the update installer passes this, and only while
+                # holding the exclusive install lock: a started record
+                # then proves the previous installer is dead (the lock
+                # is free), so resuming the idempotent file install is
+                # safe and a crash cannot wedge the update forever.
+                rec["updated"] = now
+                save_state(st)
+                return None
             raise CliError(
                 "this operation already started; its outcome is unknown, "
                 "so it was not repeated", 1,
@@ -9584,6 +9626,7 @@ def cmd_file_bot(a):
     Preferred: --credential custom.<name> (vault Bearer secret, swapped
     on egress; only the credential NAME is stored, never the secret).
     Legacy: raw gateway secret on stdin only, never argv."""
+    global BOT_NAME
     if BOT_NAME != "file":
         raise CliError("use: telegram.py --bot file file-bot ...", 2)
     if a.action == "setup":
@@ -9599,14 +9642,68 @@ def cmd_file_bot(a):
             if not (16 <= len(secret) <= 512):
                 raise CliError("gateway secret on stdin (16-512 chars), "
                                "or use --credential custom.<name>", 2)
-        with state_lock():
-            st = load_state()
-            cfgd = st.setdefault("config", {})
-            cfgd["file_gateway_url"] = a.endpoint.strip()
-            cfgd["file_gateway_secret"] = secret
-            cfgd["file_gateway_credential"] = credential
-            save_state(st)
-        out({"ok": True, "bot": "file", "endpoint": a.endpoint.strip(),
+        endpoint = a.endpoint.strip().rstrip("/")
+        # Serialize setup so the endpoint checked for the owner gate is
+        # the endpoint actually replaced (no check/write race).
+        with _flock(os.path.join(primary_state_dir(),
+                                 "file-bot-setup.lock")):
+            cur_url, cur_secret, cur_credential = _file_gateway_config()
+            cur_url = cur_url.rstrip("/") if cur_url else None
+            auth_changed = bool(cur_url) and (
+                credential != cur_credential
+                or (secret or None) != (cur_secret or None))
+            endpoint_changed = bool(cur_url) and endpoint != cur_url
+            # Who can approve? The main bot's owner (preferred: the
+            # request never travels through the gateway being replaced),
+            # else the file bot's own owner via the OLD endpoint.
+            approver = None
+            for bot in ("main", "file"):
+                BOT_NAME = bot
+                try:
+                    _cid, owners = _owner_private_chat(load_state())
+                except CliError:
+                    owners = []
+                if owners:
+                    approver = bot
+                    break
+            BOT_NAME = "file"
+            first_setup = not cur_url
+            if endpoint_changed or auth_changed or (
+                    first_setup and approver is not None):
+                if approver is None:
+                    raise CliError(
+                        "changing the file-bot gateway endpoint needs "
+                        "a paired owner to confirm, and none is paired",
+                        4, hint="Pair the owner's private chat on the "
+                                "main bot (or the file bot) first, then "
+                                "re-run setup; the secret is never sent "
+                                "to a new host without that tap.")
+                payload = {
+                    "old_endpoint": cur_url, "new_endpoint": endpoint,
+                    "credential": credential,
+                    "secret_sha256": hashlib.sha256(
+                        secret.encode()).hexdigest() if secret else None}
+                desc = (
+                    "تغییر گیت‌وی ربات فایل:\n"
+                    f"• از: {cur_url or '— (تنظیم اول)'}\n"
+                    f"• به: {endpoint}\n"
+                    f"• اعتبارنامه: {credential or 'secret مستقیم'}\n"
+                    "از این به بعد secret گیت‌وی به هاست جدید فرستاده "
+                    "می‌شود. اگر این هاست مال خودت نیست، تأیید نکن.")
+                BOT_NAME = approver
+                try:
+                    _require_owner_approval(
+                        a, "file-bot-setup", payload, desc)
+                finally:
+                    BOT_NAME = "file"
+            with state_lock():
+                st = load_state()
+                cfgd = st.setdefault("config", {})
+                cfgd["file_gateway_url"] = endpoint
+                cfgd["file_gateway_secret"] = secret
+                cfgd["file_gateway_credential"] = credential
+                save_state(st)
+        out({"ok": True, "bot": "file", "endpoint": endpoint,
              "credential": credential, "secret_stored": bool(secret)})
         return
     url, secret, credential = _file_gateway_config()
@@ -17748,9 +17845,10 @@ def _installed_version_of(telegram_py_text):
 
 
 def _backup_before_update(skill_dir, to_version):
-    """Copy current skill files + state (incl. schema-bearing state.json
-    and memory) aside before touching anything. Returns the backup dir
-    and the list of skill files that existed."""
+    """Copy current skill files aside before touching anything; state
+    and memory are also copied as a disaster backup, but rollback
+    never restores them over live state (see _restore_backup).
+    Returns the backup dir and the list of skill files that existed."""
     stamp = datetime.fromtimestamp(time.time(), timezone.utc).strftime(
         "%Y%m%dT%H%M%SZ")
     root = os.path.join(state_dir(), "update-backups",
@@ -17797,8 +17895,11 @@ def _backup_before_update(skill_dir, to_version):
 
 
 def _restore_backup(backup_root, skill_dir, installed_files):
-    """Rollback: put back every backed-up skill file, remove files the
-    failed install added, and restore the state files (schema included)."""
+    """Rollback skill FILES only. Live state is authoritative: acks,
+    revokes, new messages and config changes that landed while the
+    install ran must never be reverted by restoring the pre-install
+    state snapshot. The backed-up state is used only when the live
+    state file is missing or unreadable/invalid (disaster repair)."""
     with open(os.path.join(backup_root, "manifest.json"),
               encoding="utf-8") as fh:
         manifest = json.load(fh)
@@ -17817,14 +17918,24 @@ def _restore_backup(backup_root, skill_dir, installed_files):
         tmp = dst + ".rollback-tmp"
         shutil.copy2(src, tmp)
         os.replace(tmp, dst)
-    for name in ("state.json", "state.json.bak", "memory.md"):
-        src = os.path.join(backup_root, "state", name)
-        dst = os.path.join(state_dir(), name)
-        if os.path.isfile(src):
-            tmp = dst + ".rollback-tmp"
-            shutil.copy2(src, tmp)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, dst)
+    live_state = os.path.join(state_dir(), "state.json")
+    with state_lock():
+        live_ok = os.path.isfile(live_state)
+        if live_ok:
+            try:
+                load_state()  # readable + critical fields valid
+            except CliError:
+                live_ok = False
+        if not live_ok:
+            for name in ("state.json", "state.json.bak"):
+                src = os.path.join(backup_root, "state", name)
+                dst = os.path.join(state_dir(), name)
+                if os.path.isfile(src):
+                    tmp = dst + ".rollback-tmp"
+                    shutil.copy2(src, tmp)
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, dst)
+        # memory.md: live file (or its deliberate absence) wins.
 
 
 def _verify_installed(skill_dir, version):
@@ -17858,7 +17969,8 @@ def _verify_installed(skill_dir, version):
 
 def _perform_update(pend, skill_dir=None):
     """Backup -> download -> extract -> validate -> install -> verify.
-    On ANY failure after the backup, roll back skill files and state.
+    On ANY failure after the backup, roll back skill files (live
+    state is preserved; see _restore_backup).
     Returns (installed_files, backup_root, verify_info). Raises CliError
     with `extra` carrying rolled_back/backup info on failure."""
     skill_dir = skill_dir or _skill_dir()
@@ -17918,7 +18030,7 @@ def _perform_update(pend, skill_dir=None):
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
-def cmd_update_install(a):
+def _cmd_update_install_locked(a):
     """Install the double-confirmed update. Only reachable with a live
     `approved` pending flow (two owner taps); the agent flag alone can
     never start an install. Failure rolls back and notifies «آپدیت نشد»;
@@ -17934,11 +18046,20 @@ def cmd_update_install(a):
     if done:
         out(dict(done["result"], ok=True, duplicate=True))
         return
+    # Atomic claim: approved -> installing in one locked save, while
+    # the caller holds the exclusive install lock. A second installer
+    # can neither pass the lock nor re-claim the same pending flow.
+    # Stage "installing" seen here means a previous installer crashed
+    # (the lock is free, so it is dead): reclaim it and finish/roll
+    # back instead of wedging the update forever.
+    claim_id = secrets.token_hex(8)
     with state_lock():
         st = load_state()
         pend = (st["update"].get("pending") or {})
-        if pend.get("id") != a.id or pend.get("stage") != "approved" \
-                or pend.get("expires", 0) < time.time():
+        reclaim = pend.get("stage") == "installing"
+        if pend.get("id") != a.id or pend.get("stage") not in (
+                "approved", "installing") or (
+                not reclaim and pend.get("expires", 0) < time.time()):
             save_state(st)
             raise CliError(
                 "no double-confirmed update with that id", 4,
@@ -17946,16 +18067,25 @@ def cmd_update_install(a):
                      "update notify message. Run `update-check --notify "
                      "--force` to ask again.")
         pend = dict(pend)
+        pend.update({"stage": "installing", "claim_id": claim_id,
+                     "claimed_at": time.time(), "claim_pid": os.getpid()})
+        st["update"]["pending"] = pend
         save_state(st)
     if not version_newer(pend["version"], VERSION):
         with state_lock():
             st = load_state()
-            st["update"]["pending"] = None
+            cur = st["update"].get("pending") or {}
+            if cur.get("id") == a.id and cur.get("claim_id") == claim_id:
+                st["update"]["pending"] = None
             save_state(st)
+        _ledger_complete(operation_id, {
+            "installed": True, "version": pend["version"],
+            "from_version": VERSION})
         out({"ok": True, "installed": False,
              "note": f"already on {VERSION}; nothing newer to install"})
         return
-    _ledger_begin(operation_id, "update-install", payload)
+    _ledger_begin(operation_id, "update-install", payload,
+                  resume_started=True)
     chat_id = pend["chat_id"]
     try:
         installed, backup_root, verify = _perform_update(pend)
@@ -17964,16 +18094,23 @@ def cmd_update_install(a):
         with state_lock():
             st = load_state()
             upd = st["update"]
-            upd["pending"] = None
-            # Do not re-notify the same version tomorrow morning after a
-            # failed install; the next daily check after the snooze may.
-            upd["snoozed_version"] = pend["version"]
-            upd["snooze_until"] = time.time() + UPDATE_SNOOZE_SECONDS
-            upd["notified_version"] = None
-            upd["last_result"] = {"version": pend["version"],
-                                  "installed": False, "reason": reason,
-                                  "at": time.time(),
-                                  "from_version": VERSION}
+            cur = upd.get("pending") or {}
+            # Only our claimed flow is cleared/snoozed; a newer pending
+            # flow that appeared during the install is live state and
+            # must survive this failure bookkeeping.
+            if cur.get("id") == a.id and cur.get("claim_id") == claim_id:
+                upd["pending"] = None
+                # Do not re-notify the same version tomorrow morning
+                # after a failed install; the next daily check after
+                # the snooze may.
+                upd["snoozed_version"] = pend["version"]
+                upd["snooze_until"] = time.time() + UPDATE_SNOOZE_SECONDS
+                upd["notified_version"] = None
+                upd["last_result"] = {"version": pend["version"],
+                                      "installed": False,
+                                      "reason": reason,
+                                      "at": time.time(),
+                                      "from_version": VERSION}
             st["update"] = upd
             save_state(st)
         result = {"installed": False, "version": pend["version"],
@@ -17989,15 +18126,17 @@ def cmd_update_install(a):
     with state_lock():
         st = load_state()
         upd = st["update"]
-        upd["pending"] = None
-        upd["notified_version"] = None
-        upd["snoozed_version"] = None
-        upd["snooze_until"] = None
-        if upd.get("suppressed_version") == pend["version"]:
-            upd["suppressed_version"] = None
-        upd["last_result"] = {"version": pend["version"],
-                              "installed": True, "at": time.time(),
-                              "from_version": VERSION}
+        cur = upd.get("pending") or {}
+        if cur.get("id") == a.id and cur.get("claim_id") == claim_id:
+            upd["pending"] = None
+            upd["notified_version"] = None
+            upd["snoozed_version"] = None
+            upd["snooze_until"] = None
+            if upd.get("suppressed_version") == pend["version"]:
+                upd["suppressed_version"] = None
+            upd["last_result"] = {"version": pend["version"],
+                                  "installed": True, "at": time.time(),
+                                  "from_version": VERSION}
         st["update"] = upd
         relay_infos = _relay_update_info(st, pend["version"])
         save_state(st)
@@ -18025,6 +18164,12 @@ def cmd_update_install(a):
                   "the Muse side chat and ack via notices ack, then "
                   "watchmen-ensure --handoff --confirm, relay those "
                   "notices too, start both background watches."))
+
+
+def cmd_update_install(a):
+    """Public entry: one installer at a time, across both bots."""
+    with _update_install_lock():
+        _cmd_update_install_locked(a)
 
 
 # --------------------------------------------------------------------------
@@ -18080,6 +18225,7 @@ def build_parser():
                     help="vault credential name, e.g. custom.file-gateway "
                          "(preferred; no raw secret stored). Without it, "
                          "the gateway secret is read from stdin.")
+    approval(sp)
     add("doctor", cmd_doctor, "diagnose credential, connection, state")
     sp = add("profile-photo", cmd_profile_photo,
              "set/verify this bot's profile photo")

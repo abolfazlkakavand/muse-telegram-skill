@@ -78,7 +78,13 @@ via the main bot (same numeric chat id, different conversation).
    form (Bearer header, host = your gateway domain; never in chat), then
    `telegram.py --bot file file-bot setup --endpoint
    https://file.example.com:2096 --credential custom.file-gateway`
-   (your domain and `$PORT`). Only the credential name is stored; the
+   (your domain and `$PORT`). Changing the endpoint or credential
+   afterwards (or first setup while an owner is paired) requires the
+   owner's tap first — the Persian request shows old → new endpoint
+   and goes to the main bot owner (else the file-bot owner via the
+   OLD endpoint); re-run the exact command with
+   `--owner-approval <id>`. The secret is never sent to a new host
+   before that tap. Only the credential name is stored; the
    raw secret stays in the vault and is swapped in on egress. (Legacy:
    omit `--credential` and pass the secret on stdin instead.) Then
    `--bot file doctor`, `--bot file pair`, pair the owner chat, then
