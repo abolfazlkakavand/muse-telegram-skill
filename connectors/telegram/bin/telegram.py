@@ -1216,6 +1216,13 @@ def _gateway_cancel(op_id, clear=False):
     gateway stream checks cancel_requested per chunk and aborts
     before Telegram accepts anything; a cancel tapped before the
     send starts is preserved gateway-side, not wiped."""
+    if clear:
+        # Old gateways ignore the flag and always SET cancel: only
+        # clear on a gateway that understands it (>= 3.9.25).
+        health, _lag = _gateway_health()
+        if _version_tuple((health or {}).get("version")) is None \
+                or _version_tuple(health.get("version")) < (3, 9, 25):
+            return
     try:
         _gateway_json("/fetch-cancel",
                       {"operation_id": op_id,
