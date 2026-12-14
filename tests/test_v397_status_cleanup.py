@@ -17,4 +17,4 @@ class V397(W):
   texts=[c.get("text","") for c in self.fake.sent if True]
   self.assertTrue(any("۳ بار تلاش" in t for t in texts))
   self.assertNotIn("998:work",tg.load_state().get("live_statuses") or {})
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.12")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.13")

@@ -37,12 +37,12 @@ MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
 CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
-GATEWAY_VERSION = "3.9.12"
+GATEWAY_VERSION = "3.9.13"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
 _PROGRESS_TTL = 3600
-# Queue/concurrency (v3.9.12): the file server is small, so only ONE
+# Queue/concurrency (v3.9.13): the file server is small, so only ONE
 # large transfer (fetch-send download+send, chunked-upload send, or a
 # >50MB multipart proxy) runs at a time; the rest wait in queue
 # (progress phase "queued") instead of crushing RAM/bandwidth.
@@ -436,7 +436,7 @@ def _send_document_stream(chat_id, caption, filename, ctype, total,
 
 def _send_media_stream(chat_id, caption, filename, ctype, total,
                        chunk_factory, op_id, phase, want_video=None):
-    """Send as video when the file is a video (v3.9.12), else document.
+    """Send as video when the file is a video (v3.9.13), else document.
     `chunk_factory` is a callable returning a FRESH chunk iterator, so
     a definite sendVideo rejection can honestly retry as sendDocument
     from the same spool without re-downloading. Returns
@@ -809,7 +809,7 @@ def _fetch_send_inner(body):
 
 
 def _fetch_send(body):
-    """Queue wrapper: one large transfer at a time (v3.9.12)."""
+    """Queue wrapper: one large transfer at a time (v3.9.13)."""
     op_id = str(body.get("operation_id") or "")
     existing = _progress_get(op_id) if op_id else None
     if existing and existing.get("phase") == "done" \
@@ -820,7 +820,7 @@ def _fetch_send(body):
         return _fetch_send_inner(body)
 
 
-# --- chunked/resumable upload (v3.9.12) ---------------------------------
+# --- chunked/resumable upload (v3.9.13) ---------------------------------
 # Muse uploads a large local file to the gateway spool in chunks;
 # a dropped connection resumes from the server-side offset (status
 # query), never from zero and never re-downloading. The final

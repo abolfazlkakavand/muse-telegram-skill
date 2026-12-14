@@ -16,3 +16,7 @@ is live-verified vs still pending the owner's phone test, and any
 server-side step still needed (e.g. gateway/relay update command in a
 copyable fenced block with language). Never claim fixed/live for
 anything not actually verified.
+
+
+## Watchman stop/start notices (v3.9.13)
+Before stopping watchmen for install/update, report in the side chat «واچمن‌ها برای آپدیت موقتاً قطع می‌شوند» and send it to paired Telegram. After restart+handoff+background watches verified, report «واچمن‌ها وصل شدند» in side chat and send Telegram «✅ اتصال برگشت؛ واچمن‌ها وصل شدند.» Never silent stop/start.
