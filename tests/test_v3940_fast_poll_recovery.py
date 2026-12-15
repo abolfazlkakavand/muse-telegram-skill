@@ -2,9 +2,9 @@
 
 Daily ~04:43 Tehran "Connection is back" notices (errors=2) came from
 the old linear 5/10/15...s poll backoff plus long-poll timeouts
-stretching a brief reset past RECOVERY_NOTICE_MIN_SECONDS. Transient
+stretching a brief reset past the recovery-notice threshold. Transient
 errors now retry 1/2/4/8/15/30, 409 retries 10/20/30, 429 keeps
-retry_after, and a real >=60s outage still notifies.
+retry_after, and only a real >=5 min outage notifies (v3.9.42).
 """
 import importlib.util
 import pathlib
@@ -20,7 +20,7 @@ SRC = (ROOT / "connectors/telegram/bin/telegram.py").read_text()
 
 class T(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.41")
+        self.assertEqual(tg.VERSION, "3.9.42")
 
     def test_transient_backoff_fast_and_bounded(self):
         for code in (None, 500, 502, 503):
@@ -40,14 +40,14 @@ class T(unittest.TestCase):
 
     def test_brief_reset_two_errors_stays_under_notice_threshold(self):
         # Observed pattern: errors=2. Backoff total is now 1+2=3s; even
-        # adding two full 25s long-poll waits stays under 60s, where the
-        # old 5+10 backoff crossed it.
+        # adding two full 25s long-poll waits stays far under the
+        # 5-minute important-notice threshold.
         total = sum(tg._poll_error_backoff(n, None) for n in (1, 2))
         self.assertEqual(total, 3)
         self.assertLess(total + 2 * 25, tg.RECOVERY_NOTICE_MIN_SECONDS)
 
     def test_real_outage_notice_not_hidden(self):
-        self.assertEqual(tg.RECOVERY_NOTICE_MIN_SECONDS, 60)
+        self.assertEqual(tg.RECOVERY_NOTICE_MIN_SECONDS, 300)
         self.assertIn("outage_s >= RECOVERY_NOTICE_MIN_SECONDS", SRC)
         self.assertIn('"Connection is back (outage:', SRC)
 
@@ -64,7 +64,7 @@ class T(unittest.TestCase):
                       "last_error_code=outage_last_error_code",
                       "error_kinds=list(outage_error_kinds)"):
             self.assertIn(field, SRC)
-        # Logged for every recovery, not only >=60s ones: the log call
+        # Logged for every recovery, not only >=5 min ones: the log call
         # precedes the notice-threshold check.
         self.assertLess(SRC.index('log_event("outage_recovered"'),
                         SRC.index("outage_s >= RECOVERY_NOTICE_MIN_SECONDS"))
@@ -72,7 +72,7 @@ class T(unittest.TestCase):
     def test_old_linear_backoff_gone_and_fatal_unchanged(self):
         self.assertNotIn("min(60, 5 * errors)", SRC)
         self.assertIn("if code in (401, 404):", SRC)
-        self.assertIn("CONFLICT_PERMANENT_SECONDS = 120", SRC)
+        self.assertIn("CONFLICT_PERMANENT_SECONDS = 300", SRC)
         self.assertIn('fatal_kind = "max-errors"', SRC)
 
 

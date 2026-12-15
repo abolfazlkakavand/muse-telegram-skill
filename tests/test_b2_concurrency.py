@@ -214,7 +214,7 @@ class TestConcurrencyAndSignals(W):                        # items 15, 24, 33
         # Recover again, then rotate -> silent, no failures
         os.unlink(tg.spath("watchman.heartbeat")); self.hb(500, now + 300)
         with mock.patch.object(tg, "_spawn_watchman", return_value=(124, "started")):
-            self.assertEqual(tg.decide_hook(now + 300, False)["reason"], "watchman-recovered")  # flap-coalesced
+            self.assertEqual(tg.decide_hook(now + 300, False)["reason"], "watchman-recovered")  # notice-wake cooldown
         self.put_state(session={"id": "x", "started": "", "handled": 0,
                                 "rotating_until": now + 600})
         self.assertEqual(tg.decide_hook(now + 500, False)["reason"], "rotating")
