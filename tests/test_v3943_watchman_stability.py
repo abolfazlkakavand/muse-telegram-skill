@@ -1,4 +1,4 @@
-"""v3.9.45: watchman stability root fixes.
+"""v3.9.46: watchman stability root fixes.
 
 Incident: both bots showed a 952s gap; the Muse VM boot_id/uptime
 proved the environment itself was down ~15 min and the hook recovered
@@ -53,8 +53,8 @@ class T(unittest.TestCase):
         return d
 
     def test_version_and_notes(self):
-        self.assertEqual(tg.VERSION, "3.9.45")
-        self.assertIn("3.9.45", tg.RELEASE_NOTES_FA)
+        self.assertEqual(tg.VERSION, "3.9.46")
+        self.assertIn("3.9.46", tg.RELEASE_NOTES_FA)
 
     def test_lock_identity_needs_no_network(self):
         with mock.patch.object(tg, "api",
