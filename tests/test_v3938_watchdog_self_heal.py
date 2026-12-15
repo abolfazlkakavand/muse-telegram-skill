@@ -25,16 +25,22 @@ class T(unittest.TestCase):
         (d / "state.json").write_text(json.dumps(st))
         return d
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.38")
-    def test_both_bots_recovered_silently(self):
+        self.assertEqual(tg.VERSION, "3.9.39")
+    def test_both_bots_recovered_with_one_pair_each(self):
         self.write_state("file")
         now = datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc).timestamp()
         with mock.patch.object(tg, "_spawn_watchman",
                                side_effect=[(101, "started"), (102, "started")]) as spawn:
             r = tg.decide_hook(now, False)
         self.assertEqual(spawn.call_count, 2)
-        self.assertEqual((r["action"], r["reason"]), ("silent", "watchman-recovered"))
-        self.assertEqual([x["bot"] for x in tg._load_restart_journal()], ["main", "file"])
+        self.assertEqual((r["action"], r["reason"]), ("wake", "watchman-notices"))
+        self.assertEqual([(x["bot"], x["event"]) for x in tg._load_restart_journal()],
+                         [("main", "stopped"), ("main", "recovered"),
+                          ("file", "stopped"), ("file", "recovered")])
+        pend = tg._pending_side_notices()
+        self.assertEqual([(x["bot"], x["event"]) for x in pend],
+                         [("main", "stopped"), ("main", "recovered"),
+                          ("file", "stopped"), ("file", "recovered")])
     def test_intentional_stop_never_revived(self):
         d = pathlib.Path(tg._bot_state_dir("main")); (d / "watchman.stopped").write_text("x")
         now = datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc).timestamp()
@@ -52,7 +58,12 @@ class T(unittest.TestCase):
             r2 = tg.decide_hook(now + 1800, False)
             r3 = tg.decide_hook(now + 3601, False)
         self.assertEqual(spawn.call_count, 2)
-        self.assertEqual(r2["details"]["next_attempt_in_s"], 1800)
+        # First failure queues one disconnect notice and wakes once;
+        # the backoff retry inside the hour stays silent.
+        self.assertEqual((r1["action"], r1["reason"]), ("wake", "watchman-notices"))
+        # Unacked notice re-wakes at most every 10 minutes.
+        self.assertEqual(r2["reason"], "watchman-notices")
+        self.assertEqual(r2["details"]["backoff"], ["main"])
         self.assertNotIn("disable", json.dumps([r1, r2, r3]))
     def test_daily_report_previous_day_0900_tehran_once(self):
         # 2026-12-15 09:00 Asia/Tehran = 05:30 UTC.
@@ -92,7 +103,9 @@ class T(unittest.TestCase):
              mock.patch.object(tg, "_stop_watchman_verified", return_value=(123, None)) as stop, \
              mock.patch.object(tg, "_spawn_watchman", return_value=(124, "started")):
             r = tg.decide_hook(now, False)
-        stop.assert_called_once(); self.assertEqual(r["reason"], "watchman-recovered")
+        stop.assert_called_once(); self.assertEqual(r["reason"], "watchman-notices")
+        self.assertEqual([x["event"] for x in tg._pending_side_notices()],
+                         ["failed", "recovered"])
     def test_docs_no_circuit_disable(self):
         skill = (ROOT / "connectors/telegram/SKILL.md").read_text()
         hook = (ROOT / "connectors/telegram/hooks/watchman-watchdog.sh").read_text()

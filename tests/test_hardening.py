@@ -169,15 +169,15 @@ class TestHookScript(unittest.TestCase):
                            text=True, timeout=30)
         return r.stdout.strip().splitlines()[-1], r
 
-    def test_stale_recovers_silently_fresh_and_stop_are_silent(self):
+    def test_stale_recovers_with_notice_fresh_and_stop_are_silent(self):
         state = os.path.join(self.env["TELEGRAM_SKILL_HOME"], "state.json")
         with open(state, "w") as fh:
             json.dump({"allowed_chats": [111], "owners": [111],
                        "config": {}, "delivered": {},
                        "session": {"rotating_until": 0}}, fh)
         # Dead watchman: hook respawns it detached (here it exits on the
-        # fake credential, so backoff) — silent either way, never wake.
-        self.assertTrue(self.run_hook()[0].startswith("SILENT"))
+        # fake credential, so backoff) and wakes once for the notice.
+        self.assertEqual(self.run_hook()[0], "WAKE watchman-notices")
         hb = os.path.join(self.env["TELEGRAM_SKILL_HOME"], "watchman.heartbeat")
         open(hb, "a").close()
         self.assertTrue(self.run_hook()[0].startswith("SILENT"))

@@ -34,8 +34,8 @@ class TestStage6(FileBot):
         gw._PROGRESS.clear()
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.38")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.38")
+        self.assertEqual(tg.VERSION, "3.9.39")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.39")
 
     def test_resume_validation(self):
         ok = Resp(206, headers={"Content-Range": "bytes 4-9/10",

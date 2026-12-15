@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.38"
+VERSION = "3.9.39"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -130,13 +130,14 @@ def _load_restart_journal():
     return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
 
 def _record_restart_event(event, reason, bot=None, pid=None, detail=None,
-                          gap_s=None, at=None):
-    """Durable, zero-token restart journal for the 09:00 summary.
+                          gap_s=None, at=None, immediate=False):
+    """Durable restart journal for notices and the 09:00 summary.
 
-    Routine stop/start/restart/failure events are recorded here instead
-    of waking the model or messaging the owner immediately. Exact repeats
-    of the same transition inside ten minutes are one event (install,
-    handoff and ensure can all observe it)."""
+    Every transition is journaled. ``immediate`` marks the one real
+    disconnect/connect transition that is also queued for the side
+    chat + Telegram; coalesced repeats stay journal-only. Exact repeats
+    inside ten minutes are one event (install, handoff and ensure can
+    all observe the same transition)."""
     bot = bot or BOT_NAME
     at = float(at or time.time())
     key = hashlib.sha256(json.dumps(
@@ -147,9 +148,24 @@ def _record_restart_event(event, reason, bot=None, pid=None, detail=None,
         items = _load_restart_journal()
         for x in reversed(items):
             if x.get("key") == key and at - float(x.get("at") or 0) < 600:
+                if immediate and not x.get("immediate"):
+                    # Same transition first coalesced, now sustained /
+                    # forced: upgrade it to the one immediate notice.
+                    x["immediate"] = True
+                    x["at"] = at
+                    if detail:
+                        x["detail"] = str(detail)[:200]
+                    tmp = path + f".tmp-{os.getpid()}"
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        fh.write(json.dumps(items, ensure_ascii=False))
+                        fh.flush(); os.fsync(fh.fileno())
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, path)
+                    return x, False
                 return x, True
         rec = {"key": key, "at": at, "bot": bot, "event": event,
-               "reason": reason, "pid": pid, "version": VERSION}
+               "reason": reason, "pid": pid, "version": VERSION,
+               "immediate": bool(immediate)}
         if detail:
             rec["detail"] = str(detail)[:200]
         if gap_s is not None:
@@ -169,22 +185,103 @@ def _record_restart_event(event, reason, bot=None, pid=None, detail=None,
         os.replace(tmp, path)
     return rec, False
 
-def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
-                      detail=None):
-    """Record a routine transition; only the daily report is relayed.
+NOTICE_ALWAYS_REASONS = {"manual", "owner-stop", "update", "install"}
+NOTICE_FLAP_WINDOW_SECONDS = 900       # one pair per incident / 15 min
+NOTICE_RAPID_FLAP_SECONDS = 120        # disconnect <2 min after connect
+NOTICE_FAILURE_REMIND_SECONDS = 3600   # sustained failure: hourly at most
+NOTICE_GAP_PAIR_SECONDS = 20           # real no-watchman gap worth a pair
 
-    Owner rule v3.9.38: necessary restarts must not spam the side chat
-    or Telegram and must not wake the model. Every stop/start/restart/
-    recovered failure goes to the restart journal and is summarized
-    once at 09:00 local time for the previous day."""
+def _notice_direction(event):
+    if event in ("stopped", "failed"):
+        return "disconnect"
+    if event in ("started", "restarted", "recovered"):
+        return "connect"
+    return None
+
+def _notice_immediate(event, reason, bot, pid=None, detail=None,
+                      at=None, force=False):
+    """Owner rule v3.9.39: real disconnect/connect transitions notify
+    immediately (update, manual stop/start, self disconnect/reconnect),
+    but fake/useless restart spam does not.
+
+    State machine over the journal's immediate transitions, per bot:
+    - manual/update/install always notify, except a duplicate observer
+      of the same direction with no opposite transition between.
+    - a connect with no unmatched disconnect is fake (already-running,
+      handoff, ensure re-announce) and is suppressed.
+    - rapid flapping is coalesced: a disconnect under 2 minutes after a
+      connect, or another pair inside 15 minutes of a completed pair,
+      is journal-only. If it stays down, the hook forces one sustained
+      disconnect notice after 2 minutes, then the reconnect pair.
+    - transient 409 conflicts never raise a scary immediate failure;
+      only a sustained conflict (forced by the hook / fatal after
+      2 minutes) or a permanent webhook/credential failure does.
+    """
+    direction = _notice_direction(event)
+    if direction is None or reason == "handoff":
+        return False
+    at = float(at or time.time())
+    journal = [x for x in _load_restart_journal() if x.get("bot") == bot]
+    imm = [x for x in journal if x.get("immediate")
+           and _notice_direction(x.get("event"))]
+    last = imm[-1] if imm else None
+    last_dir = _notice_direction(last.get("event")) if last else None
+    last_at = float(last.get("at") or 0) if last else 0
+    if reason in NOTICE_ALWAYS_REASONS:
+        if last and last_dir == direction:
+            # Duplicate observer of the same transition (ensure +
+            # self-restart + announce-running), unless the reason or
+            # version genuinely changed (failure -> manual stop,
+            # connect on a newer version after a missed disconnect).
+            if last.get("reason") == reason:
+                return False
+            if direction == "connect" and \
+                    last.get("version") == VERSION:
+                return False
+        return True
+    if event == "failed" and not force:
+        text = str(detail or "").lower()
+        if ("409" in text or "conflict" in text) and \
+                "webhook" not in text and "lasted" not in text:
+            return False
+    if direction == "connect":
+        # Only paired with a prior unmatched disconnect.
+        return last_dir == "disconnect"
+    # Disconnect / failure.
+    if last_dir == "disconnect":
+        remind = NOTICE_FAILURE_REMIND_SECONDS if event == "failed" \
+            else NOTICE_FLAP_WINDOW_SECONDS
+        return force or at - last_at >= remind
+    if force:
+        return True
+    if last_dir == "connect":
+        if at - last_at < NOTICE_RAPID_FLAP_SECONDS:
+            return False
+        # A completed pair inside the flap window coalesces further
+        # flapping into the journal + daily summary.
+        prev = imm[-2] if len(imm) >= 2 else None
+        if prev and _notice_direction(prev.get("event")) == "disconnect" \
+                and at - last_at < NOTICE_FLAP_WINDOW_SECONDS:
+            return False
+    return True
+
+def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
+                      detail=None, gap_s=None, at=None, force=False):
+    """Journal a transition; queue it immediately only when real.
+
+    Immediate notices are queued per bot, separate and in seq order:
+    the side chat relays each text verbatim as its OWN message first,
+    then `notices ack` sends that same notice to Telegram from that
+    bot. Suppressed repeats stay in the journal for the 09:00 summary.
+    """
     bot = bot or BOT_NAME
     who = {"main": "ربات اصلی (واچمن)", "file": "ربات فایل (واچمن)"}.get(bot, "واچمن")
     why = WATCHMAN_NOTICE_REASONS.get(reason, reason)
     if event == "stopped":
-        head = f"⏹️ {who} قطع شد ✅"
+        head = f"⏹️ {who} قطع شد"
     elif event == "started":
         head = f"▶️ {who} وصل شد ✅"
-    elif event == "restarted":
+    elif event in ("restarted", "recovered"):
         head = f"🔄 {who} دوباره وصل شد ✅"
     elif event == "already-running":
         head = f"✅ {who} از قبل وصل بود"
@@ -199,16 +296,33 @@ def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
         lines.append(f"پیام در انتظار: {_ltr(pending)}")
     if detail:
         lines.append(f"جزئیات: {detail}")
-    notice = {"target": "restart_journal", "event": event, "bot": bot,
-            "reason": reason, "pid": pid, "version": VERSION,
-            "text": "\n".join(lines), "suppressed": True,
-            "relay": ("Do NOT relay this routine restart notice and do "
-                      "not send it to Telegram. It is recorded for the "
-                      "09:00 daily restart summary.")}
+    immediate = _notice_immediate(event, reason, bot, pid=pid,
+                                  detail=detail, at=at, force=force)
+    notice = {"target": "side_chat" if immediate else "restart_journal",
+              "event": event, "bot": bot, "reason": reason, "pid": pid,
+              "version": VERSION, "text": "\n".join(lines),
+              "immediate": immediate, "suppressed": not immediate,
+              "relay": (("Relay this text verbatim as its OWN separate "
+                         "side-chat message, in seq order, then "
+                         "`notices ack --ids <id>` (ack sends it to "
+                         "Telegram from this bot after the side chat). "
+                         "Never combine bots or disconnect+connect.")
+                        if immediate else
+                        ("Do NOT relay this coalesced repeat and do not "
+                         "send it to Telegram. It is recorded for the "
+                         "09:00 daily restart summary."))}
     try:
         rec, notice["duplicate"] = _record_restart_event(
-            event, reason, bot=bot, pid=pid, detail=detail)
+            event, reason, bot=bot, pid=pid, detail=detail,
+            gap_s=gap_s, at=at, immediate=immediate)
         notice["id"] = rec.get("key")
+        if immediate and not notice["duplicate"]:
+            nid, qdup = _queue_side_notice(notice)
+            notice["id"] = nid
+            notice["duplicate"] = qdup
+            if qdup:
+                notice["suppressed"] = True
+                notice["immediate"] = False
     except Exception:
         notice["id"] = None
         notice["duplicate"] = False
@@ -313,6 +427,9 @@ def _queue_side_notice(notice):
                       "text": notice["text"], "at": time.time(),
                       "seq": seq,
                       "report_date": notice.get("report_date"),
+                      "immediate": bool(notice.get("immediate")
+                                        or notice.get("event")
+                                        == "daily-report"),
                       "acked": False, "telegram_sent": False})
         _save_notices(bot, items)
     return nid, False
@@ -398,7 +515,9 @@ def _pending_side_notices():
     out = []
     for bot in ("main", "file"):
         out += [x for x in _load_notices(bot)
-                if not x.get("acked") and x.get("event") == "daily-report"]
+                if not x.get("acked") and (x.get("immediate")
+                                           or x.get("event")
+                                           == "daily-report")]
     return sorted(out, key=_notice_sort_key)
 
 SELF_RESTART_NOTICE_ENV = "MUSE_WATCHMAN_SELF_RESTART_NOTICE"
@@ -406,16 +525,16 @@ SELF_RESTART_NOTICE_ENV = "MUSE_WATCHMAN_SELF_RESTART_NOTICE"
 def _begin_watchman_self_restart(new_version):
     """Exec into newly installed code WITHOUT a silent stop/start.
 
-    Queue this bot's stopped notice under the OLD version, exec (same
-    PID), and let the new process queue its started notice and wake
-    the side chat. The side chat relays stopped first, acks it
-    (Telegram), starts the watch again, then relays/acks started:
-    separate, once, in order, side chat before Telegram.
+    Queue this bot's update disconnect notice under the OLD version,
+    exec (same PID), and let the new process queue its connect notice
+    and keep polling. The hook wakes the side chat for the queued
+    pair: relayed separate, once, in order, side chat before Telegram.
     """
     script = os.path.abspath(__file__)
     with open(script, encoding="utf-8") as fh:
         compile(fh.read(), script, "exec")  # never exec broken code
     stopped = _side_chat_notice("stopped", "update", pid=os.getpid())
+    os.environ["MUSE_WATCHMAN_LOCK_ADOPT"] = "1"
     os.environ[SELF_RESTART_NOTICE_ENV] = ":".join(
         [VERSION, str(new_version), str(stopped.get("id") or "")])
     log_event("watch_self_restart", pid=os.getpid(),
@@ -425,9 +544,8 @@ def _begin_watchman_self_restart(new_version):
 def _finish_watchman_self_restart():
     """New process after _begin_watchman_self_restart.
 
-    Record the started transition and CONTINUE this same watch process.
-    Exiting here used to wake the model solely to relay two routine
-    notices and start the watch again; that token cost is gone."""
+    Record the update connect transition and CONTINUE this same watch
+    process; the hook wakes the side chat once for the queued pair."""
     marker = os.environ.pop(SELF_RESTART_NOTICE_ENV, None)
     if not marker:
         return False
@@ -13479,17 +13597,82 @@ def _fetch(wait, limit=100, retry=False, include_edited=False, allowed_updates=N
                timeout=wait + 20, retry=retry)
 
 
-def _read_lock_holder():
+def _read_lock_holder(path=None):
     try:
-        with open(spath("watchman.lock"), encoding="utf-8", errors="replace") as fh:
+        with open(path or spath("watchman.lock"), encoding="utf-8",
+                  errors="replace") as fh:
             raw = fh.read().strip()
         return raw.split(":", 1)[0].strip() if raw else ""
     except OSError:
         return ""
 
+_LOCK_IDENTITY_CACHE = {}
 
-def _try_lock_watch(holder=None):
-    fh = os.fdopen(os.open(spath("watchman.lock"), os.O_RDWR | os.O_CREAT, 0o600), "a+")
+def _bot_lock_identity():
+    """Stable identity of THIS bot for the global getUpdates fence.
+
+    The state-dir lock alone cannot stop duplicate consumers: a build/
+    test copy with an isolated TELEGRAM_SKILL_HOME but the same live
+    token has a different state dir and used to poll the same bot
+    (409 Conflict, 2026-12-15). Identity is the bot id/username from
+    state, else getMe (safe: it never conflicts). Unknown identity
+    fails closed — no identity, no polling."""
+    cached = _LOCK_IDENTITY_CACHE.get(BOT_NAME)
+    if cached and time.time() - cached[1] < (300 if cached[0] else 5):
+        return cached[0]
+    # Always verify with getMe: state bot_id can be stale/fake in an
+    # isolated test state, while the credential is the live token.
+    identity = None
+    if not identity:
+        try:
+            me = api("getMe", timeout=3.0, retry=False)
+            if _is_int(me.get("id")):
+                identity = f"id:{me['id']}"
+            elif me.get("username"):
+                identity = f"user:{str(me['username']).lower()}"
+        except Exception:
+            identity = None
+    _LOCK_IDENTITY_CACHE[BOT_NAME] = (identity, time.time())
+    return identity
+
+def _global_watch_lock_path(identity):
+    # Fixed per-uid path, NOT under HOME/state: a build/test copy with
+    # isolated HOME+state but the live token must hit the same fence.
+    base = os.environ.get("MUSE_TELEGRAM_GLOBAL_LOCK_DIR") or os.path.join(
+        "/tmp", f"muse-telegram-{os.getuid()}", "locks")
+    _ensure_private_dir(base)
+    digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
+    return os.path.join(base, f"getupdates-{digest}.lock")
+
+class _WatchLock:
+    """State-dir lock + global per-bot fence, released together."""
+    def __init__(self, files):
+        self.files = files
+    def close(self):
+        for fh in reversed(self.files):
+            try:
+                fh.close()
+            except Exception:
+                pass
+        self.files = []
+
+def _flock_file(path, holder, token):
+    # Adopt an inherited fd across self-restart exec: same PID, same
+    # token in the lock file, flock never released in between.
+    env_fd = os.environ.get("MUSE_WATCHMAN_LOCK_FDS", "") \
+        if os.environ.get("MUSE_WATCHMAN_LOCK_ADOPT") == "1" else ""
+    for part in env_fd.split(","):
+        if not part:
+            continue
+        try:
+            fd_s, tok, lock_path = part.split(":", 2)
+            if tok != token or lock_path != path:
+                continue
+            fh = os.fdopen(os.dup(int(fd_s)), "a+")
+            return fh
+        except Exception:
+            continue
+    fh = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "a+")
     if fcntl is not None:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -13500,12 +13683,87 @@ def _try_lock_watch(holder=None):
         try:
             fh.seek(0)
             fh.truncate()
-            fh.write(f"{holder}:{os.getpid()}\n")
+            fh.write(f"{holder}:{os.getpid()}:{token}\n")
             fh.flush()
         except OSError:
             pass
+    try:
+        os.set_inheritable(fh.fileno(), True)
+    except OSError:
+        pass
     return fh
 
+def _default_live_watchman_pid(identity):
+    """PID of a watchman for this bot in the DEFAULT state dir.
+
+    Migration guard: a pre-fence watchman (old version) does not hold
+    the global lock yet, so an isolated build/test copy could still
+    acquire it and poll. If the default install's watchman for the
+    same bot identity is alive and this process uses another state
+    dir, refuse. Same-state processes are handled by the locks."""
+    homes = {os.path.expanduser("~")}
+    try:
+        import pwd
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        pass
+    import glob as _glob
+    homes.update(os.path.dirname(os.path.dirname(d))
+                 for d in _glob.glob("/home/*/workspace/telegram-state"))
+    candidates = []
+    for home in homes:
+        base = os.path.join(home, "workspace", "telegram-state")
+        candidates += [base, os.path.join(base, "bots", "file")]
+    for sdir in candidates:
+        if os.path.abspath(sdir) == os.path.abspath(state_dir()):
+            continue
+        try:
+            st = _read_json_file(os.path.join(sdir, "state.json"), {})
+            ident = (f"id:{st['bot_id']}" if _is_int(st.get("bot_id"))
+                     else f"user:{str(st['bot_username']).lower()}"
+                     if st.get("bot_username") else None)
+            if ident != identity:
+                continue
+            with open(os.path.join(sdir, "watchman.pid")) as fh:
+                pid = int(fh.read().strip())
+            if pid == os.getpid():
+                continue
+            os.kill(pid, 0)
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmd = fh.read()
+            if b"telegram.py" in cmd and b"watch" in cmd:
+                return pid
+        except Exception:
+            continue
+    return None
+
+def _try_lock_watch(holder=None):
+    """Acquire BOTH locks or none: per-state-dir and global per-bot.
+
+    Any process polling this bot — installed skill, build copy, test
+    with isolated state, hook-detached or side-chat watch — contends
+    on the same global fence, so exactly one getUpdates consumer can
+    exist per bot. A second starter fails instead of causing 409."""
+    identity = _bot_lock_identity()
+    if not identity or _default_live_watchman_pid(identity):
+        return None
+    token = os.environ.get("MUSE_WATCHMAN_LOCK_TOKEN") or uuid.uuid4().hex
+    os.environ["MUSE_WATCHMAN_LOCK_TOKEN"] = token
+    files = []
+    for path in (spath("watchman.lock"),
+                 _global_watch_lock_path(identity)):
+        fh = _flock_file(path, holder, token)
+        if fh is None:
+            for got in files:
+                got.close()
+            return None
+        files.append(fh)
+    os.environ.pop("MUSE_WATCHMAN_LOCK_ADOPT", None)
+    os.environ["MUSE_WATCHMAN_LOCK_FDS"] = ",".join(
+        f"{fh.fileno()}:{token}:{path}" for fh, path in zip(
+            files, (spath("watchman.lock"),
+                    _global_watch_lock_path(identity))))
+    return _WatchLock(files)
 
 def _watch_lock_held():
     fh = _try_lock_watch()
@@ -13514,8 +13772,12 @@ def _watch_lock_held():
     fh.close()
     return False
 
+def _lock_watch(wait_seconds=5.0):
+    """Wait for a previous consumer to finish its long poll / exit.
 
-def _lock_watch(wait_seconds=3.0):
+    A graceful handoff (stop verified + settle, then start) never
+    overlaps the old getUpdates; a duplicate starter fails after the
+    short wait instead of queueing to become a second consumer."""
     steps = max(1, int(round(wait_seconds / 0.1)))
     deadline = time.monotonic() + wait_seconds
     for i in range(steps + 1):
@@ -13524,16 +13786,17 @@ def _lock_watch(wait_seconds=3.0):
             return fh
         if i >= steps or time.monotonic() >= deadline:
             holder = _read_lock_holder()
-            if holder in ("poll", "pair-wait"):
+            if holder in ("poll", "pair-wait", "confirm-wait"):
                 raise CliError(
                     f"`{holder}` is currently holding the Telegram getUpdates lock", 1,
                     hint=f"Wait for `{holder}` to finish, then start `watch` again.",
                     extra={"lock_holder": holder})
             raise CliError("another watchman is already running", 1,
-                           hint="Run `status`; stop it with `stop` if needed.",
+                           hint="Run `status`; stop it with `stop` if needed. "
+                                "The global per-bot fence refused a second "
+                                "getUpdates consumer (409 prevention).",
                            extra={"lock_holder": holder or "watch"})
         time.sleep(0.1)
-
 
 def _wake_message(m):
     """One delivered message, shrunk for the wake envelope: null
@@ -13785,9 +14048,11 @@ def _deliver():
             "foreground watch 120s. No background watch, "
             "no reference read.")
     if body.get("pending_side_notices"):
-        body["next"] += (" Also relay the pending daily restart summary "
-                         "as ONE side-chat message, then `notices ack "
-                         "--ids <ids>`; routine restarts are never relayed.")
+        body["next"] += (" Also relay each pending disconnect/connect "
+                         "notice verbatim as its OWN side-chat message "
+                         "in seq order, then `notices ack --ids <ids>` "
+                         "(ack sends each to Telegram after the side "
+                         "chat); never combine bots or events.")
     out(body)
     return True
 
@@ -13849,9 +14114,11 @@ def _step(updates):
         out({"ok": True, "event": "stopped",
              "side_chat_notice": _side_chat_notice(
                  "stopped", "owner-stop"),
-             "next": ("Intentional stop recorded; do not relay a routine "
-                      "notice. The watchdog stays enabled but respects "
-                      "the stopped marker and will not revive it.")})
+             "next": ("Relay side_chat_notice verbatim as its OWN "
+                      "side-chat message, then `notices ack --ids <id>` "
+                      "(Telegram copy after the side chat). Do not "
+                      "restart; the watchdog respects the stopped "
+                      "marker and will not revive it.")})
         return True
     if _deliver():
         return True
@@ -13868,9 +14135,10 @@ def _crash_exit(exc):
          "consecutive_errors": 1,
          "side_chat_notice": _side_chat_notice(
              "failed", "failure", detail=detail),
-         "next": ("Do not relay a routine failure notice. The watchdog "
-                  "retries with backoff and records it for the 09:00 "
-                  "summary; end silently.")})
+         "next": ("If side_chat_notice.immediate, relay it verbatim "
+                  "as its OWN side-chat message, then `notices ack "
+                  "--ids <id>`; if suppressed, end silently. The "
+                  "watchdog retries with backoff; never disable it.")})
     sys.exit(EXIT_UNHEALTHY)
 
 
@@ -14203,16 +14471,30 @@ def cmd_watch(a):
         # last heartbeat (None on the very first start).
         gap_s = _age(spath("watchman.heartbeat"))
         log_event("watch_start", pid=os.getpid(), gap_s=gap_s)
-        if gap_s is not None and gap_s >= 120:
-            # A Muse/runtime restart kills both attached watchmen; the
-            # runtime or watchdog brings them back. Record the real gap
-            # once for the daily summary, with no immediate message.
-            recent = [x for x in _load_restart_journal()
-                      if x.get("bot") == BOT_NAME
-                      and time.time() - float(x.get("at") or 0) < 600]
-            if not recent:
-                _record_restart_event("restarted", "unexpected-gap",
-                                      pid=os.getpid(), gap_s=gap_s)
+        # Real transition notices, coalesced by _side_chat_notice:
+        # an unmatched disconnect pairs with this connect (manual /
+        # update / failure recovery); a >=20s no-watchman gap with no
+        # recorded disconnect (Muse/runtime restart killed it) queues
+        # one disconnect+connect pair. A recent handoff is an internal
+        # transfer, not a disconnect, and stays silent.
+        _journal = [x for x in _load_restart_journal()
+                    if x.get("bot") == BOT_NAME]
+        _imm = [x for x in _journal if x.get("immediate")
+                and _notice_direction(x.get("event"))]
+        if _imm and _notice_direction(_imm[-1].get("event")) == "disconnect":
+            _side_chat_notice(
+                "started",
+                _imm[-1].get("reason") if _imm[-1].get("reason")
+                in NOTICE_ALWAYS_REASONS else "hook-recovery",
+                pid=os.getpid(), gap_s=gap_s)
+        elif gap_s is not None and gap_s >= NOTICE_GAP_PAIR_SECONDS \
+                and not any(x.get("reason") == "handoff"
+                            and time.time() - float(x.get("at") or 0) < 600
+                            for x in _journal):
+            _side_chat_notice("stopped", "unexpected-gap", pid=None,
+                              gap_s=gap_s)
+            _side_chat_notice("started", "unexpected-gap",
+                              pid=os.getpid(), gap_s=gap_s)
         username_synced = _remember_bot_username(timeout=5.0)
         menu_synced = _sync_bot_commands(force=False, timeout=5.0)
         _script_mtime = None
@@ -14357,11 +14639,14 @@ def cmd_watch(a):
                          "hint": hint, "consecutive_errors": errors,
                          "side_chat_notice": _side_chat_notice(
                              "failed", "failure", detail=err_text),
-                         "next": ("Do not relay a routine failure notice "
-                                  "and do not disable the watchdog. It "
+                         "next": ("If side_chat_notice.immediate, "
+                                  "relay it verbatim as its OWN "
+                                  "side-chat message, then `notices "
+                                  "ack --ids <id>`; if suppressed "
+                                  "(transient/coalesced), end silently. "
+                                  "Never disable the watchdog; it "
                                   "retries indefinitely with sparse "
-                                  "backoff and records the failure for "
-                                  "the 09:00 summary; end silently.")})
+                                  "backoff.")})
                     sys.exit(EXIT_UNHEALTHY)
                 _health(False, exc, errors, error_since=error_since, retrying=True)
                 if not long_outage_logged and now - error_since >= LONG_OUTAGE_SECONDS:
@@ -14505,8 +14790,11 @@ def cmd_stop(a):
         _notice = None
     out({"ok": True, "killed_pid": killed, "still_running": False,
          "side_chat_notice": _notice,
-         "next": ("Routine stop recorded for the daily summary; do not "
-                  "relay it. The watchdog respects the stopped marker.")})
+         "next": ("If side_chat_notice is present and immediate, "
+                  "relay it verbatim as its OWN side-chat message, "
+                  "then `notices ack --ids <id>` (Telegram after the "
+                  "side chat). The watchdog respects the stopped "
+                  "marker.")})
 
 
 def _bot_state_dir(bot):
@@ -14620,6 +14908,8 @@ def cmd_watchmen_ensure(a):
             pid, still = _stop_watchman_verified(sdir, bot)
             if still is None:
                 _unlink(os.path.join(sdir, "watchman.stopped"))
+                if pid:
+                    time.sleep(1.0)  # old long poll fully terminated
             results[bot] = {"stopped_pid": pid,
                             "running": still is not None,
                             "still_pid": still}
@@ -14633,11 +14923,16 @@ def cmd_watchmen_ensure(a):
         handoff_ok = all(not r["running"] for r in results.values())
         out({"ok": handoff_ok, "version": VERSION, "handoff": results,
              "side_chat_notices": notices,
-             "next": ("Routine stops are recorded for the daily summary; "
-                      "do not relay them. NOW start both as background "
-                      "commands in this chat: `python3 bin/telegram.py "
-                      "watch` and `python3 bin/telegram.py --bot file "
-                      "watch`, then verify `status` for both.")})
+             "next": ("Relay each immediate side_chat_notices text "
+                      "verbatim as its OWN side-chat message in order, "
+                      "then one `notices ack --ids <ids>` (Telegram "
+                      "copies after the side chat). NOW start both as "
+                      "background commands in this chat: `python3 "
+                      "bin/telegram.py watch` and `python3 "
+                      "bin/telegram.py --bot file watch`, then "
+                      "watchmen-ensure --announce-running with the same "
+                      "--reason and relay its connect notices the same "
+                      "way.")})
         if not handoff_ok:
             sys.exit(5)
         return
@@ -14781,8 +15076,9 @@ def _daily_report_text(report_date, events, tz):
         lines.append("• خطاها: " + "، ".join(
             f"{k} ×{_ltr(v)}" for k, v in sorted(kinds.items())))
     lines.append("• نگهبان فعال است و در صورت قطع، خودش با فاصلهٔ "
-                 "افزایشی دوباره وصل می‌شود؛ پیام فوری برای ری‌استارت‌های "
-                 "معمولی فرستاده نمی‌شود.")
+                 "افزایشی دوباره وصل می‌شود؛ قطع‌ووصل واقعی فوری "
+                 "اعلام می‌شود و تکرارهای پشت‌سرهم در همین گزارش "
+                 "خلاصه می‌شوند.")
     return "\n".join(lines)
 
 def _maybe_daily_report(now, hs, dry, any_active):
@@ -14883,12 +15179,13 @@ def decide_hook(now, dry, reset=False):
 def _decide_hook(now, dry, reset):
     """Zero-token self-healing watchdog decision + recovery.
 
-    The hook itself respawns dead watchmen detached. It NEVER disables
-    itself and never wakes the model for a routine restart: model wakes
-    are only for a real pending message (an answer is needed) and the
-    once-daily 09:00 summary. Crash/permanent failures retry forever
-    with sparse backoff, so a transient fault can never strand the bot
-    behind a disabled hook or an app-only recovery step."""
+    The hook itself respawns dead watchmen detached at zero model
+    tokens. It NEVER disables itself. Model wakes are only for a real
+    pending message, one coalesced disconnect/connect notice pair per
+    incident, and the once-daily 09:00 summary. Crash/permanent
+    failures retry forever with sparse backoff, so a transient fault
+    can never strand the bot behind a disabled hook or an app-only
+    recovery step."""
     hdir = _ensure_private_dir(os.path.join(primary_state_dir(), "hook"))
     hpath = os.path.join(hdir, "state.json")
     if reset:
@@ -14926,6 +15223,7 @@ def _decide_hook(now, dry, reset):
 
     recovered, backoff, pending_bots = [], [], []
     alive_erroring = False
+    notices_before = {x["id"] for x in _pending_side_notices()}
     for info in active:
         bot = info["bot"]
         bs = hs["bots"].setdefault(bot, {})
@@ -14937,6 +15235,18 @@ def _decide_hook(now, dry, reset):
             bs["last_pid"] = info["pid"]
             if (info["health"].get("consecutive_errors") or 0) > 0:
                 alive_erroring = True
+                # Sustained outage (>2 min, incl. 409 conflict): one
+                # disconnect notice; transient errors stay silent and
+                # the reconnect pairs with it. Coalescing in
+                # _side_chat_notice prevents repeats.
+                _since = info["health"].get("error_since")
+                if not dry and _is_num(_since) \
+                        and now - float(_since) >= 120:
+                    _side_chat_notice(
+                        "failed", "failure", bot=bot, pid=info["pid"],
+                        detail="قطعی بیش از ۲ دقیقه ادامه دارد؛ "
+                               "تلاش خودکار برای وصل‌شدن ادامه دارد",
+                        at=now, force=True)
             # Hung process: alive file is touched every loop/backoff;
             # five silent minutes means it is wedged, not polling.
             if (info["alive_age"] is not None
@@ -14945,10 +15255,10 @@ def _decide_hook(now, dry, reset):
                          or info["heartbeat_age"] > HOOK_HUNG_SECONDS)
                     and not dry):
                 _old, still = _stop_watchman_verified(info["dir"], bot)
-                _record_restart_event("failed", "failure", bot=bot,
-                                      pid=info["pid"],
-                                      detail="واچمن هنگ کرده بود و دوباره راه‌اندازی شد",
-                                      gap_s=info["alive_age"])
+                _side_chat_notice(
+                    "failed", "failure", bot=bot, pid=info["pid"],
+                    detail="واچمن هنگ کرده بود و دوباره راه‌اندازی شد",
+                    gap_s=info["alive_age"], at=now, force=True)
                 if still:
                     bs["attempts"] = int(bs.get("attempts") or 0) + 1
                     bs["next_attempt"] = now + HOOK_RECOVERY_DELAYS[
@@ -14978,10 +15288,10 @@ def _decide_hook(now, dry, reset):
                 min(bs["attempts"] - 1, len(HOOK_RECOVERY_DELAYS) - 1)]
             bs["next_attempt"] = last_spawn + delay
             bs["last_failure_kind"] = kind
-            _record_restart_event(
+            _side_chat_notice(
                 "failed", "failure", bot=bot, pid=bs.get("last_pid"),
                 detail=(f"تلاش بازیابی ناموفق ({kind or 'crash'})؛ "
-                        f"تلاش بعدی خودکار است"))
+                        f"تلاش بعدی خودکار است"), at=now)
         if now < float(bs.get("next_attempt") or 0):
             backoff.append(bot)
             continue
@@ -14992,11 +15302,23 @@ def _decide_hook(now, dry, reset):
         hs["restarts"] = [t for t in hs["restarts"] if t >= now - 3600]
         hs["restarts"].append(now)
         if pid:
+            _old_pid = bs.get("last_pid")
             bs["last_pid"] = pid
             bs["last_success"] = now
             recovered.append(bot)
-            _record_restart_event("recovered", "hook-recovery", bot=bot,
-                                  pid=pid, gap_s=gap)
+            # One disconnect+connect pair per incident: queue the
+            # disconnect first if none is unmatched (environment
+            # restart killed it silently), then the reconnect.
+            # _side_chat_notice coalesces rapid flapping.
+            _imm = [x for x in _load_restart_journal()
+                    if x.get("bot") == bot and x.get("immediate")
+                    and _notice_direction(x.get("event"))]
+            if not _imm or _notice_direction(
+                    _imm[-1].get("event")) != "disconnect":
+                _side_chat_notice("stopped", "unexpected-gap", bot=bot,
+                                  pid=_old_pid, gap_s=gap, at=now)
+            _side_chat_notice("recovered", "hook-recovery", bot=bot,
+                              pid=pid, gap_s=gap, at=now)
         else:
             bs["attempts"] = int(bs.get("attempts") or 0) + 1
             bs["counted_spawn"] = now
@@ -15006,11 +15328,48 @@ def _decide_hook(now, dry, reset):
             bs["next_attempt"] = now + delay
             bs["last_failure_kind"] = kind
             backoff.append(bot)
-            _record_restart_event(
+            _side_chat_notice(
                 "failed", "failure", bot=bot,
                 detail=(f"راه‌اندازی خودکار ناموفق ({kind or 'crash'})؛ "
-                        f"تلاش بعدی خودکار است"))
+                        f"تلاش بعدی خودکار است"), at=now)
 
+    # Sustained disconnect that was coalesced as rapid flapping:
+    # after 2 minutes still down, force the one disconnect notice.
+    if not dry:
+        for info in active:
+            bot = info["bot"]
+            bs = hs["bots"].get(bot) or {}
+            if not info["pid"] and bot in backoff:
+                since = bs.get("down_since")
+                if not since:
+                    bs["down_since"] = now
+                elif now - float(since) >= 120:
+                    _side_chat_notice(
+                        "stopped", "unexpected-gap", bot=bot,
+                        pid=bs.get("last_pid"),
+                        detail="قطعی بیش از ۲ دقیقه ادامه دارد؛ "
+                               "تلاش خودکار برای وصل‌شدن ادامه دارد",
+                        at=now, force=True)
+            elif info["pid"]:
+                bs.pop("down_since", None)
+    # Wake once per incident for queued disconnect/connect notices.
+    # Notices created by an agent command (manual/update) get a short
+    # grace period so that agent relays+acks them itself; hook-created
+    # pairs wake immediately. Re-wake at most every 10 minutes.
+    if not dry:
+        pend = [x for x in _pending_side_notices()
+                if x.get("event") != "daily-report"]
+        fresh = [x for x in pend if x["id"] not in notices_before]
+        aged = [x for x in pend
+                if now - float(x.get("at") or now) >= 45]
+        if (fresh or aged) and now - float(
+                hs.get("last_notice_wake") or 0) >= 600:
+            hs["last_notice_wake"] = now
+            hs["last_wake"] = now
+            return done("wake", "watchman-notices",
+                        notice_ids=[x["id"] for x in pend],
+                        bots=sorted({x.get("bot") for x in pend}),
+                        recovered=recovered, backoff=backoff)
     if pending_bots:
         if now - float(hs.get("last_pending_wake") or 0) \
                 >= HOOK_PENDING_WAKE_COOLDOWN or not hs.get("last_pending_wake"):

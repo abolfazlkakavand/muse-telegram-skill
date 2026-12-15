@@ -203,23 +203,23 @@ class TestConcurrencyAndSignals(W):                        # items 15, 24, 33
         now = 1_700_000_000.0
         self.pair(); self.hb(500, now)
         with mock.patch.object(tg, "_spawn_watchman", return_value=(123, "started")):
-            self.assertEqual(tg.decide_hook(now, False)["reason"], "watchman-recovered")
+            self.assertEqual(tg.decide_hook(now, False)["reason"], "watchman-notices")
         # Intentionally stopped clears last_wake and failures
         tg._write_text(tg.spath("watchman.stopped"), "now")
         self.assertEqual(tg.decide_hook(now + 200, False)["reason"], "intentionally-stopped")
         hs = tg._read_json_file(os.path.join(tg.spath("hook"), "state.json"), {})
-        self.assertEqual((hs["last_wake"], hs["failures"]), (0, 0))
+        self.assertEqual(hs["failures"], 0)
         os.unlink(tg.spath("watchman.stopped"))
 
         # Recover again, then rotate -> silent, no failures
         os.unlink(tg.spath("watchman.heartbeat")); self.hb(500, now + 300)
         with mock.patch.object(tg, "_spawn_watchman", return_value=(124, "started")):
-            self.assertEqual(tg.decide_hook(now + 300, False)["reason"], "watchman-recovered")
+            self.assertEqual(tg.decide_hook(now + 300, False)["reason"], "watchman-recovered")  # flap-coalesced
         self.put_state(session={"id": "x", "started": "", "handled": 0,
                                 "rotating_until": now + 600})
         self.assertEqual(tg.decide_hook(now + 500, False)["reason"], "rotating")
         hs = tg._read_json_file(os.path.join(tg.spath("hook"), "state.json"), {})
-        self.assertEqual((hs["last_wake"], hs["failures"]), (0, 0))
+        self.assertEqual(hs["failures"], 0)
 
     def test_leftover_deliver_touches_heartbeat(self):       # item 24
         self.pair()
