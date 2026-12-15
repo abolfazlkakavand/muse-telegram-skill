@@ -10,7 +10,7 @@ SRC=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
 
 class V3948(unittest.TestCase):
  def test_version(self):
-  self.assertEqual(tg.VERSION,"3.9.53"); self.assertIn("3.9.53",tg.RELEASE_NOTES_FA)
+  self.assertEqual(tg.VERSION,"3.9.55"); self.assertIn("3.9.53",tg.RELEASE_NOTES_FA)
  def test_silent_end_everywhere(self):
   self.assertIn("Silent end (every wake)",SKILL)
   self.assertIn("muse.nothing_to_do",SKILL)
@@ -18,7 +18,7 @@ class V3948(unittest.TestCase):
   self.assertIn("SILENT_END",SRC)
  def test_plain_next_one_block_watch_with_send(self):
   self.assertIn("PLAIN: ONE block",SRC)
-  self.assertIn("{_pfx}watch --if-running-ok",SRC)
+  self.assertIn("watch-both yield_ms=120000",SRC)
   self.assertIn("usage_due",SRC)
  def test_usage_throttle(self):
   self.assertEqual(tg.USAGE_CHECK_INTERVAL_SECONDS,300)

@@ -96,12 +96,16 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.54"
+VERSION = "3.9.55"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.55": [
+        "حالت داغ سریع هر دو ربات برگشت؛ پیام بعدی در همان نوبت و بدون بیدارباش سرد جواب می‌گیرد",
+        "هر دو ربات هم‌زمان دریافت می‌شوند تا پیام یک ربات پشت حالت داغ ربات دیگر صف نشود",
+    ],
     "3.9.54": [
         "ارسال جواب و شروع واچمن با اجرای سریع‌تر انجام می‌شود تا تأخیر اضافه کمتر شود",
     ],
@@ -14711,11 +14715,11 @@ def _reference_sections(due, should_warn=False):
 def _other_bot_configured():
     """True when the sibling bot is paired/configured in this install.
 
-    Both bots share ONE side-chat model queue. A 120s foreground hot
-    hold for one bot therefore blocks the other bot's wake turn for up
-    to two minutes (field bug v3.9.45: file bot fast, main ~66s while
-    the file hot hold owned the turn). Dual-bot plain wakes must end
-    the turn with both watches in the background instead."""
+    Both bots share ONE side-chat model queue. A single-bot 120s
+    foreground hot hold blocks the other bot (v3.9.45 field bug), but
+    dropping the hold entirely made every follow-up pay a cold model
+    wake (4-5s vs 2-3s in v3.9.10-30). watch-both polls both bots in
+    one foreground process and returns on the first message."""
     other = "file" if BOT_NAME == "main" else "main"
     try:
         st = _read_json_file(
@@ -14848,7 +14852,7 @@ def _deliver():
             f"--confirm" for m, label in work)
         work_next = (
             "WORK, not plain: FIRST parallel block = background "
-            f"watch + {starts}. Then read references/tasks.md "
+            f"{'watch-both' if _other_bot_configured() else 'watch'} + {starts}. Then read references/tasks.md "
             "(section in reference_sections) before other work. "
             f"Reply + ack --ack-ids {arg} at end. Redelivery: "
             f"completed-check --ids {arg} FIRST; completed = ack "
@@ -14882,12 +14886,24 @@ def _deliver():
         _usage = (" + subscription-status" if body["usage_due"] else "")
         _record = ("; then usage record" if body["usage_due"] else "")
         if _other_bot_configured():
-            _other = "--bot file " if BOT_NAME == "main" else ""
-            body["next"] = (
-                f"PLAIN: ONE block: python3 -S bin/tg.py {_pfx}send "
-                f"--ack-ids {arg} + background python3 -S bin/tg.py "
-                f"{_pfx}watch --if-running-ok{_usage}{_record}. "
-                "No hold/reference." + SILENT_END)
+            # v3.9.55: restore the pre-dual-bot hot hold without its
+            # queue bug. watch-both polls BOTH bots in one foreground
+            # process and returns on the first message, so follow-ups
+            # stay in this model turn (the 2-3s path of v3.9.10-30)
+            # while the other bot is never queued behind a 120s hold.
+            if body["usage_due"]:
+                body["next"] = (
+                    f"PLAIN: block1 python3 -S bin/tg.py {_pfx}send "
+                    f"--ack-ids {arg} + subscription-status; block2 "
+                    "usage record + foreground python3 -S bin/tg.py "
+                    "watch-both yield_ms=120000. No reference."
+                    + SILENT_END)
+            else:
+                body["next"] = (
+                    f"PLAIN: ONE block: python3 -S bin/tg.py {_pfx}send "
+                    f"--ack-ids {arg} + foreground python3 -S bin/tg.py "
+                    "watch-both yield_ms=120000. No reference."
+                    + SILENT_END)
         else:
             body["next"] = (
                 f"PLAIN: python3 -S bin/tg.py {_pfx}send "
@@ -15712,6 +15728,203 @@ def cmd_watch(a):
         lock.close()
 
 
+
+def _watch_both_pid_path():
+    return os.path.join(primary_state_dir(), "watch-both.pid")
+
+
+def _kill_watch_both_parent():
+    """Stop a combined hot-hold parent (children keep polling).
+
+    Used by install/handoff so the parent cannot respawn a child the
+    ensure flow just stopped. The children themselves are stopped or
+    adopted by the caller; killing the parent alone never drops a
+    message because each child owns its durable inbox."""
+    try:
+        with open(_watch_both_pid_path()) as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    if pid == os.getpid():
+        return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            if b"watch-both" not in fh.read():
+                return None
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return None
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        time.sleep(0.05)
+    return pid
+
+
+def _bot_intentionally_down(bot):
+    sdir = _bot_state_dir(bot)
+    if os.path.exists(os.path.join(sdir, "watchman.stopped")):
+        return True
+    st = _read_json_file(os.path.join(sdir, "state.json"), {})
+    rotating = ((st.get("session") or {}).get("rotating_until") or 0)
+    return _is_num(rotating) and float(rotating) > time.time()
+
+
+def _configured_bots():
+    bots = ["main"]
+    file_dir = _bot_state_dir("file")
+    gw_url, _sec, _cred = _file_gateway_config()
+    if gw_url or os.path.isfile(os.path.join(file_dir, "state.json")):
+        bots.append("file")
+    return bots
+
+
+def _spawn_attached_watch(bot):
+    argv = [sys.executable, "-S",
+            os.path.join(_skill_dir(), "bin", "tg.py")]
+    if bot == "file":
+        argv += ["--bot", "file"]
+    argv += ["watch"]
+    env = dict(os.environ)
+    for _k in ("MUSE_WATCHMAN_LOCK_ADOPT", "MUSE_WATCHMAN_LOCK_FDS",
+               "MUSE_WATCHMAN_LOCK_TOKEN",
+               "MUSE_TELEGRAM_FAKE_TRANSPORT"):
+        env.pop(_k, None)
+    log_fh = open(os.path.join(_bot_state_dir(bot), "watchman.log"), "ab")
+    try:
+        return subprocess.Popen(argv, cwd=_skill_dir(), env=env,
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=log_fh)
+    finally:
+        log_fh.close()
+
+
+def cmd_watch_both(a):
+    """Dual-bot hot hold: poll BOTH bots, return on the first message.
+
+    v3.9.10-30 answered follow-ups in 2-3s because the foreground hot
+    hold kept the model turn alive. Dual-bot installs dropped the
+    hold (one bot's hold queued the other for up to 120s), so every
+    follow-up paid a cold wake: 4-5s. This parent owns one attached
+    watch child per bot and exits with the first child's wake output,
+    terminating the sibling (its inbox is durable; the next reply
+    restarts both). No message is queued behind a hold, and waiting
+    consumes no model tokens."""
+    _guard_live_bot_access("getUpdates")
+    lock_path = os.path.join(primary_state_dir(), "watch-both.lock")
+    lock_fh = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        out({"ok": True, "event": "already_running", "bot": "both"})
+        return
+    _write_text(_watch_both_pid_path(), str(os.getpid()))
+    stopping = False
+
+    def _on_sigterm(*_):
+        nonlocal stopping
+        stopping = True
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        pass
+    children = {}
+    outputs = {}
+    respawn_at = {}
+
+    def _track(bot, proc):
+        children[bot] = proc
+        outputs[bot] = []
+        def _read():
+            try:
+                while True:
+                    chunk = proc.stdout.read1(65536) if proc.stdout else b""
+                    if not chunk:
+                        break
+                    outputs[bot].append(chunk)
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=_read, daemon=True).start()
+    try:
+        # Take over from individual background watches: stop them
+        # (handoff, suppressed notice) so this foreground parent is
+        # the only wake owner for both bots. Pending inbox messages
+        # deliver immediately from the fresh children.
+        for bot in _configured_bots():
+            if _bot_intentionally_down(bot):
+                continue
+            pid, still = _stop_watchman_verified(_bot_state_dir(bot), bot)
+            if pid and still is None:
+                _side_chat_notice("stopped", "handoff", bot=bot, pid=pid)
+            if still is None:
+                _track(bot, _spawn_attached_watch(bot))
+        if not children:
+            out({"ok": True, "event": "idle", "bot": "both"})
+            return
+        while not stopping:
+            progressed = False
+            for bot in list(children):
+                proc = children[bot]
+                if proc.poll() is None:
+                    continue
+                progressed = True
+                time.sleep(0.05)  # let the reader drain the pipe
+                data = b"".join(outputs.get(bot) or [])
+                del children[bot]
+                outputs.pop(bot, None)
+                if data.strip():
+                    for other in children.values():
+                        try:
+                            other.terminate()
+                        except OSError:
+                            pass
+                    sys.stdout.write(data.decode("utf-8", "replace"))
+                    if not data.endswith(b"\n"):
+                        sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return
+                if _bot_intentionally_down(bot):
+                    # /stop or rotation for this bot: leave the
+                    # sibling polling in the background and end the
+                    # hold instead of reviving a stopped bot.
+                    out({"ok": True, "event": "idle", "bot": bot})
+                    return
+                # Silent exit (killed/crashed): respawn shortly unless
+                # an external watchman (hook recovery) already polls;
+                # then wait for it to exit and adopt delivery.
+                respawn_at[bot] = time.time() + 0.2
+            now = time.time()
+            for bot, at in list(respawn_at.items()):
+                if now < at or bot in children:
+                    continue
+                if _bot_intentionally_down(bot):
+                    del respawn_at[bot]
+                    continue
+                if _watch_pid_in(_bot_state_dir(bot), bot):
+                    respawn_at[bot] = now + 0.5
+                    continue
+                _track(bot, _spawn_attached_watch(bot))
+                del respawn_at[bot]
+                progressed = True
+            if not children and not respawn_at:
+                out({"ok": True, "event": "idle", "bot": "both"})
+                return
+            if not progressed:
+                time.sleep(0.02)
+    finally:
+        try:
+            with open(_watch_both_pid_path()) as fh:
+                if fh.read().strip() == str(os.getpid()):
+                    _unlink(_watch_both_pid_path())
+        except OSError:
+            pass
+        lock_fh.close()
+
+
 def cmd_completed_check(a):
     """Ack check before work: is this update already handled?
 
@@ -15932,6 +16145,8 @@ def cmd_watchmen_ensure(a):
     require_confirm(a, {"action": "watchmen-ensure",
                         "restart": bool(a.restart),
                         "handoff": bool(getattr(a, "handoff", False))})
+    if a.restart or getattr(a, "handoff", False):
+        _kill_watch_both_parent()
     if getattr(a, "handoff", False):
         # Detached watchmen (spawned here) deliver to the inbox/log
         # and exit on a message — they cannot wake the Muse.
@@ -15962,10 +16177,9 @@ def cmd_watchmen_ensure(a):
              "next": ("Relay each immediate side_chat_notices text "
                       "verbatim as its OWN side-chat message in order, "
                       "then one `notices ack --ids <ids>` (Telegram "
-                      "copies after the side chat). NOW start both as "
-                      "background commands in this chat: `python3 "
-                      "bin/telegram.py watch` and `python3 "
-                      "bin/telegram.py --bot file watch`, then "
+                      "copies after the side chat). NOW start "
+                      "`python3 -S bin/tg.py watch-both` as a background "
+                      "command in this chat, then "
                       "watchmen-ensure --announce-running with the same "
                       "--reason and relay its connect notices the same "
                       "way.")})
@@ -16047,8 +16261,8 @@ def cmd_watchmen_ensure(a):
          "note": ("Both watchmen verified running (detached). "
                   "They deliver to the inbox and exit on a message; "
                   "the agent must now run watchmen-ensure --handoff "
-                  "--confirm and start both `watch` commands as "
-                  "background commands in the chat so wakes reach "
+                  "--confirm and start `watch-both` as a background "
+                  "command in the chat so wakes reach "
                   "Muse." if ok else
                   "A watchman is NOT running yet: do not report the "
                   "install/update as done. The watchdog keeps retrying "
@@ -16587,7 +16801,9 @@ def cmd_session(a):
             "The main Muse memory (the MEMORY.md file and memory search) is "
             "available to you; use it for durable notes about the owner. "
             f"2) Run `python3 {cli} session rotate-end`. "
-            f"3) Start `python3 {cli} watch` as a background command. "
+            f"3) Start `python3 {cli} "
+            f"{'watch-both' if _other_bot_configured() else 'watch'}"
+            "` as a background command. "
             "4) If a watchdog hook exists, point it at THIS chat (hooks.update), "
             "run hooks.dry_run, then hooks.enable. "
             "5) Report the watchman pid, heartbeat path and hook id (if any). ")
@@ -20766,6 +20982,8 @@ def build_parser():
     sp.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument("--if-running-ok", action="store_true",
                     help="exit ok if another watchman already polls")
+    add("watch-both", cmd_watch_both,
+        "listen to both bots; exit on the first message (dual hot hold)")
     sp = add("ack", cmd_ack, "mark delivered messages as handled (without replying)")
     sp.add_argument("--upto", type=int, default=None)
     sp.add_argument("--ids", default=None, metavar="ID,ID")
@@ -21020,7 +21238,7 @@ def _fast_parse(argv):
     None and the caller falls back to the full argparse parser, so
     behaviour and errors for anything unusual are unchanged.
     """
-    if not argv or argv[0] not in ("send", "watch", "ack", "typing"):
+    if not argv or argv[0] not in ("send", "watch", "watch-both", "ack", "typing"):
         return None
     cmd, rest = argv[0], argv[1:]
     specs = {
@@ -21035,6 +21253,7 @@ def _fast_parse(argv):
             "--option": ("option", list),
             "--from-part": ("from_part", int)}),
         "watch": (cmd_watch, {"--max-loops": ("max_loops", int)}),
+        "watch-both": (cmd_watch_both, {}),
         "ack": (cmd_ack, {"--upto": ("upto", int), "--ids": ("ids", str)}),
         "typing": (cmd_typing, {"--chat-id": ("chat_id", str),
                                 "--action": ("action", str)}),
@@ -21045,6 +21264,7 @@ def _fast_parse(argv):
                  "--no-preview": "no_preview", "--typing": "typing"},
         "watch": {"--detached": "detached",
                   "--if-running-ok": "if_running_ok"},
+        "watch-both": {},
         "ack": {}, "typing": {},
     }[cmd]
     a = _FastArgs()
@@ -21058,6 +21278,7 @@ def _fast_parse(argv):
                      button_row=None, option=None, no_preview=False,
                      typing=False, from_part=1),
         "watch": dict(max_loops=0, detached=False, if_running_ok=False),
+        "watch-both": dict(),
         "ack": dict(upto=None, ids=None),
         "typing": dict(chat_id=None, action="typing"),
     }[cmd]

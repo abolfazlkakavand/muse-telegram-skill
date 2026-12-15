@@ -246,11 +246,10 @@ class TestDocs(unittest.TestCase):
         # parallel block (usage record + foreground hold); ending a
         # plain turn without the hold is pinned as a bug.
         for needle in ("Plain-message fast path",
-                       "Second tool block only when needed",
-                       "Ending a single-bot plain turn without the foreground hold "
-                       "is a bug",
-                       "Dual-bot installs never hot-hold",
-                       "can never delay the hold"):
+                       "Hot hold (the 2-3s path)",
+                       "Ending a plain turn without the hold is a bug",
+                       "watch-both",
+                       "no cold wake"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_mid_job_interrupt(self):
@@ -452,10 +451,10 @@ class TestDocs(unittest.TestCase):
         # v3.8.7: background watch + parallel first action is the
         # NON-plain path; plain wakes never start a background watch
         # (it would block the foreground hold via watchman.lock).
-        for needle in ("start a NEW `watch` in the background in parallel "
+        for needle in ("start a NEW `watch-both` (dual-bot) or `watch` (single-bot) in the background in parallel "
                        "with your first action",
                        "Plain wakes follow the fast path above",
-                       "never both",
+                       "watch-both",
                        "muse.nothing_to_do"):
             self.assertIn(needle, skill, needle)
 

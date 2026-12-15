@@ -25,7 +25,7 @@ class T(unittest.TestCase):
         (d / "state.json").write_text(json.dumps(st))
         return d
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.53")
+        self.assertEqual(tg.VERSION, "3.9.55")
     def test_both_bots_recovered_short_gap_journal_only(self):
         # Environment restart, both respawned quickly (<5 min gap):
         # journal/daily only, no wake, no pending spam (v3.9.42).

@@ -37,27 +37,27 @@ class T(unittest.TestCase):
         return tg._side_chat_notice(event, reason, at=self.t + dt, **kw)
 
     def test_version_and_bundled_notes(self):
-        self.assertEqual(tg.VERSION, "3.9.53")
+        self.assertEqual(tg.VERSION, "3.9.55")
         self.assertIn(tg.VERSION, tg.RELEASE_NOTES_FA)
         self.assertTrue(2 <= len(tg.RELEASE_NOTES_FA[tg.VERSION]) <= 4)
 
     def test_update_pair_transition_downtime_changelog_both_bots(self):
         for bot, pid in (("main", 13810), ("file", 9534)):
             down = self.n("stopped", "update", bot=bot, pid=pid,
-                          from_version="3.9.40", to_version="3.9.53")
+                          from_version="3.9.40", to_version="3.9.55")
             self.assertIn("به‌روزرسانی اسکیل از نسخه ⁦3.9.40⁩ "
-                          "به نسخه ⁦3.9.53⁩", down["text"])
+                          "به نسخه ⁦3.9.55⁩", down["text"])
             self.assertIn("نسخه فعلی: ⁦3.9.40⁩", down["text"])
             self.assertNotIn("تغییرات این نسخه", down["text"])
             up = self.n("started", "update", 2, bot=bot, pid=pid,
-                        from_version="3.9.40", to_version="3.9.53")
-            self.assertIn("نسخه فعلی: ⁦3.9.53⁩", up["text"])
+                        from_version="3.9.40", to_version="3.9.55")
+            self.assertIn("نسخه فعلی: ⁦3.9.55⁩", up["text"])
             self.assertIn("مدت قطعی: ⁦2⁩ ثانیه", up["text"])
             self.assertIn("بازیابی: نسخهٔ جدید اجرا شد", up["text"])
             self.assertIn("📋 تغییرات این نسخه:", up["text"])
-            self.assertIn("• نشان تایپینگ همان لحظهٔ رسیدن پیام", up["text"])
+            self.assertIn("• حالت داغ سریع هر دو ربات برگشت", up["text"])
             self.assertEqual(up["from_version"], "3.9.40")
-            self.assertEqual(up["to_version"], "3.9.53")
+            self.assertEqual(up["to_version"], "3.9.55")
             self.assertTrue(up["changes"])
         pend = tg._pending_side_notices()
         self.assertEqual([(x["bot"], x["event"]) for x in pend],
@@ -124,7 +124,7 @@ class T(unittest.TestCase):
                 notice = self.n("failed", "failure", pid=10 + i,
                                 detail=detail, force=True)
                 self.assertIn(expected, notice["text"], detail)
-                self.assertIn("نسخه فعلی: ⁦3.9.53⁩", notice["text"])
+                self.assertIn("نسخه فعلی: ⁦3.9.55⁩", notice["text"])
                 self.assertIn("وضعیت:", notice["text"])
         os.environ["TELEGRAM_SKILL_HOME"] = self.tmp.name
 
