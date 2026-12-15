@@ -61,8 +61,8 @@ class T(unittest.TestCase):
         return [(x["bot"], x["event"]) for x in tg._pending_side_notices()]
 
     def test_version_and_notes(self):
-        self.assertEqual(tg.VERSION, "3.9.52")
-        self.assertIn("3.9.52", tg.RELEASE_NOTES_FA)
+        self.assertEqual(tg.VERSION, "3.9.53")
+        self.assertIn("3.9.53", tg.RELEASE_NOTES_FA)
         self.assertEqual(tg.NOTICE_IMPORTANT_SECONDS, 300)
         self.assertEqual(tg.RECOVERY_NOTICE_MIN_SECONDS, 300)
         self.assertEqual(tg.CONFLICT_PERMANENT_SECONDS, 300)

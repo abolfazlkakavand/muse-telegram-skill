@@ -9,8 +9,8 @@ gw = importlib.util.module_from_spec(spec); spec.loader.exec_module(gw)
 
 class TestStage3(FileBot):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.52")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.52")
+        self.assertEqual(tg.VERSION, "3.9.53")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.53")
 
     def _send(self, p, send_mock, **kw):
         with mock.patch.object(tg, "require_allowed", return_value=42), \

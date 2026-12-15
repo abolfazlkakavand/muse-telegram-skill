@@ -1,4 +1,4 @@
-"""v3.9.52: main bot must be as fast as file bot in dual-bot installs.
+"""v3.9.53: main bot must be as fast as file bot in dual-bot installs.
 
 Field evidence 2026-12-15: file greeting ack 1.8-3.8s, main greeting
 ack 31s then redelivered at 66s. Causes: (1) a 120s foreground hot
@@ -29,8 +29,8 @@ class TestMainFastPath(W):
             {"allowed_chats": [OWNER], "owners": [OWNER]}))
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.52")
-        self.assertIn("3.9.52", tg.RELEASE_NOTES_FA)
+        self.assertEqual(tg.VERSION, "3.9.53")
+        self.assertIn("3.9.53", tg.RELEASE_NOTES_FA)
 
     def test_dual_bot_plain_no_foreground_hold(self):
         self.pair()
@@ -38,17 +38,17 @@ class TestMainFastPath(W):
         self.fake.updates.append(msg(10, OWNER, "سلام"))
         code, res, _ = self.watch()
         self.assertEqual((code, res["event"]), (0, "messages"))
-        self.assertIn("PLAIN dual-bot fast path", res["next"])
-        self.assertIn("background watch", res["next"])
+        self.assertIn("PLAIN: ONE block", res["next"])
+        self.assertIn("background python3 -S bin/telegram.py watch", res["next"])
         self.assertIn("muse.nothing_to_do", res["next"])
-        self.assertIn("No foreground hot hold", res["next"])
+        self.assertIn("No hold", res["next"])
         self.assertNotIn("foreground watch 120s", res["next"])
 
     def test_single_bot_plain_keeps_hot_hold(self):
         self.pair()
         self.fake.updates.append(msg(10, OWNER, "سلام"))
         _, res, _ = self.watch()
-        self.assertIn("PLAIN fast path", res["next"])
+        self.assertIn("PLAIN:", res["next"])
         self.assertIn("foreground watch 120s", res["next"])
 
     def test_snoozed_rotation_plain_greeting_no_should_rotate(self):
@@ -67,7 +67,7 @@ class TestMainFastPath(W):
         self.assertNotIn("should_rotate", res["session"])
         self.assertNotIn("should_warn", res["session"])
         self.assertNotIn("read_references", res)
-        self.assertIn("PLAIN dual-bot fast path", res["next"])
+        self.assertIn("PLAIN: ONE block", res["next"])
 
     def test_housekeeping_seeded_so_first_poll_first(self):
         self.assertIn('housekeeping_at = {"polls": _hk0', SRC)
