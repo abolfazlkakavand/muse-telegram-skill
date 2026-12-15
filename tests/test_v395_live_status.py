@@ -232,10 +232,10 @@ class TestAckAutoDelete(V395):
 
 class TestDocsAndVersion(unittest.TestCase):
     def test_version_bumped_both(self):
-        self.assertEqual(tg.VERSION, "3.9.49")
-        self.assertIn('RELAY_VERSION = "3.9.49"',
+        self.assertEqual(tg.VERSION, "3.9.50")
+        self.assertIn('RELAY_VERSION = "3.9.50"',
                       read("server-relay", "server.js"))
-        self.assertIn("v3.9.49", read("SKILL.md"))
+        self.assertIn("v3.9.50", read("SKILL.md"))
 
     def test_docs_carry_work_rule(self):
         core = read("SKILL.md")

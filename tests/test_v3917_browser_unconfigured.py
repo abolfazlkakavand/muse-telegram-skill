@@ -2,7 +2,7 @@ import importlib.util, pathlib, unittest
 p=pathlib.Path(__file__).parents[1]/'connectors/telegram/bin/telegram.py'
 spec=importlib.util.spec_from_file_location('tg17',p); tg=importlib.util.module_from_spec(spec); spec.loader.exec_module(tg)
 class T(unittest.TestCase):
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.49")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.50")
  def test_unconfigured_text_no_loop(self):
   tg.BOT_NAME='file'; t=tg._browser_unconfigured_text()
   self.assertIn('ربات فایل',t); self.assertIn('تنظیم نشده',t); self.assertIn('کار نمی‌کند',t)

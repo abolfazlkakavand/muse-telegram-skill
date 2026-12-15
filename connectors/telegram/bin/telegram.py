@@ -97,13 +97,13 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.49"
+VERSION = "3.9.50"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
-    "3.9.49": [
+    "3.9.50": [
         "واچمن هم‌زمان با جواب دوباره شروع می‌شود و نگهبان هنگام نصب مالکیت چت را نمی‌دزدد تا پیام بعدی معطل نشود",
         "هوک برای پیام تحویل‌شدهٔ واچمن چت بیدارباش تکراری نمی‌سازد و پیام بعدی را کند نمی‌کند",
         "بعد از جواب تلگرام پیام اضافهٔ «جواب داده شد» در سایدچت نمی‌آید",
@@ -2390,7 +2390,7 @@ def _normalize_panel(raw, issues):
 def _blank_usage():
     return {"weekly_pct": None, "weekly_reset": None, "weekly_alerted": 0,
             "token_pct": None, "tokens_left": None, "token_alerted": 0,
-            "weekly_exhausted": False}
+            "weekly_exhausted": False, "checked_at": None}
 
 
 _ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
@@ -3493,6 +3493,11 @@ def _normalize_state(raw, issues=None):
         else:
             issues.append("usage.token_alerted")
         usage["weekly_exhausted"] = raw_usage.get("weekly_exhausted") is True
+        ca = raw_usage.get("checked_at")
+        if ca is None or _is_num(ca):
+            usage["checked_at"] = ca
+        else:
+            issues.append("usage.checked_at")
     elif raw_usage is not None:
         issues.append("usage")
     st["usage"] = usage
