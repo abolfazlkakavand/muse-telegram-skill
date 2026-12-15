@@ -1,4 +1,4 @@
-"""v3.9.49: tests/build copies must never poll the live bot.
+"""v3.9.50: tests/build copies must never poll the live bot.
 
 Incident 2026-12-15: a full test run spawned a competing getUpdates
 consumer with the live credential + isolated state/lock dir; the main
@@ -35,7 +35,7 @@ class NoLivePollFromTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.49")
+        self.assertEqual(tg.VERSION, "3.9.50")
 
     def test_isolated_state_refuses_live_api(self):
         with self.assertRaises(tg.CliError) as cm:
