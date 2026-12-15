@@ -21,7 +21,7 @@ class T(unittest.TestCase):
         return [(x["bot"], x["event"]) for x in tg._pending_side_notices()]
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.47")
+        self.assertEqual(tg.VERSION, "3.9.48")
 
     def test_manual_and_update_pairs_immediate_separate(self):
         self.assertTrue(self.n("stopped", "manual", pid=1)["immediate"])

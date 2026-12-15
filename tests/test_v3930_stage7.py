@@ -47,10 +47,10 @@ class TestStage7(unittest.TestCase):
             ROOT, ".github", "dependabot.yml")))
 
     def test_version_bumped_everywhere(self):
-        self.assertEqual(tg.VERSION, "3.9.47")
-        self.assertIn('GATEWAY_VERSION = "3.9.47"',
+        self.assertEqual(tg.VERSION, "3.9.48")
+        self.assertIn('GATEWAY_VERSION = "3.9.48"',
                       read("connectors", "telegram", "bin", "file-gateway.py"))
-        self.assertIn('RELAY_VERSION = "3.9.47"',
+        self.assertIn('RELAY_VERSION = "3.9.48"',
                       read("connectors", "telegram", "server-relay", "server.js"))
 
 

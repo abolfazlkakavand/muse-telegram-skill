@@ -20,7 +20,7 @@ SRC = (ROOT / "connectors/telegram/bin/telegram.py").read_text()
 
 class T(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.47")
+        self.assertEqual(tg.VERSION, "3.9.48")
 
     def test_transient_backoff_fast_and_bounded(self):
         for code in (None, 500, 502, 503):

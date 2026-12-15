@@ -11,13 +11,13 @@ class SelfRestartNotices(unittest.TestCase):
   if self.old is None:os.environ.pop("TELEGRAM_SKILL_HOME",None)
   else:os.environ["TELEGRAM_SKILL_HOME"]=self.old
   self.tmp.cleanup()
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.47")
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.48")
  def test_begin_queues_update_disconnect_then_execs(self):
-  with mock.patch.object(tg.os,"execv") as ex:tg._begin_watchman_self_restart("3.9.47")
+  with mock.patch.object(tg.os,"execv") as ex:tg._begin_watchman_self_restart("3.9.48")
   ex.assert_called_once();self.assertEqual([x["event"] for x in tg._pending_side_notices()],["stopped"])
   j=tg._load_restart_journal();self.assertEqual([(x["bot"],x["event"],x["reason"]) for x in j],[("file","stopped","update")])
  def test_finish_queues_connect_and_continues(self):
-  with mock.patch.object(tg.os,"execv"):tg._begin_watchman_self_restart("3.9.47")
+  with mock.patch.object(tg.os,"execv"):tg._begin_watchman_self_restart("3.9.48")
   with mock.patch.object(tg,"out") as out:self.assertFalse(tg._finish_watchman_self_restart())
   out.assert_not_called();self.assertEqual([x["event"] for x in tg._load_restart_journal()],["stopped","started"])
   self.assertEqual([x["event"] for x in tg._pending_side_notices()],["stopped","started"])

@@ -233,7 +233,7 @@ class TestDocs(unittest.TestCase):
     def test_skill_documents_hot_mode_rules(self):
         skill = read("connectors", "telegram", "SKILL.md")
         for needle in ("Hot mode", "yield_ms=120000", "up to 120 seconds",
-                       "already running", "10 messages in a row or 10 minutes",
+                       "Never background+foreground", "10 messages in a row or 10 minutes",
                        "Do NOT start a new `watch`"):
             self.assertIn(needle, skill, needle)
         # Hot mode is a SKILL.md rule only: the watchman lock is the guard,
@@ -246,7 +246,7 @@ class TestDocs(unittest.TestCase):
         # parallel block (usage record + foreground hold); ending a
         # plain turn without the hold is pinned as a bug.
         for needle in ("Plain-message fast path",
-                       "Second tool block, in parallel",
+                       "Second tool block only when needed",
                        "Ending a single-bot plain turn without the foreground hold "
                        "is a bug",
                        "Dual-bot installs never hot-hold",
@@ -454,9 +454,9 @@ class TestDocs(unittest.TestCase):
         # (it would block the foreground hold via watchman.lock).
         for needle in ("start a NEW `watch` in the background in parallel "
                        "with your first action",
-                       "Plain wakes never start a background `watch`",
-                       "never both at once",
-                       "end the turn immediately, with no extra text"):
+                       "Plain wakes follow the fast path above",
+                       "never both",
+                       "muse.nothing_to_do"):
             self.assertIn(needle, skill, needle)
 
     def test_skill_documents_status_message_for_long_work(self):
@@ -520,7 +520,7 @@ class TestDocs(unittest.TestCase):
 
     def test_skill_documents_usage_check_at_end_of_turn(self):
         skill = read("connectors", "telegram", "SKILL.md")
-        for needle in ("Usage check (end of every turn, owner only)",
+        for needle in ("Usage check (owner only, only when wake `usage_due: true`",
                        "usage record --weekly-pct",
                        "check weekly usage reset",
                        "Never run periodic usage checks"):

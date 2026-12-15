@@ -34,8 +34,8 @@ class TestSkillReviewFixes(unittest.TestCase):
         # v3.8.7: usage record is batched in parallel with the
         # foreground hold, never serially before it.
         for needle in ("usage record + foreground hold",
-                       "end the turn immediately, with no extra text",
-                       "in parallel with the foreground hold"):
+                       "muse.nothing_to_do",
+                       "parallel with usage record + foreground hold"):
             self.assertIn(needle, self.skill, needle)
 
     def test_usage_reset_format_is_fixed(self):
