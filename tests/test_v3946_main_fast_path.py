@@ -29,19 +29,19 @@ class TestMainFastPath(W):
             {"allowed_chats": [OWNER], "owners": [OWNER]}))
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.53")
-        self.assertIn("3.9.53", tg.RELEASE_NOTES_FA)
+        self.assertEqual(tg.VERSION, "3.9.55")
+        self.assertIn("3.9.55", tg.RELEASE_NOTES_FA)
 
-    def test_dual_bot_plain_no_foreground_hold(self):
+    def test_dual_bot_plain_combined_hot_hold(self):
         self.pair()
         self._configure_file_bot()
         self.fake.updates.append(msg(10, OWNER, "سلام"))
         code, res, _ = self.watch()
         self.assertEqual((code, res["event"]), (0, "messages"))
-        self.assertIn("PLAIN: ONE block", res["next"])
-        self.assertIn("background python3 -S bin/telegram.py watch", res["next"])
+        self.assertIn("PLAIN:", res["next"])
+        self.assertIn("foreground python3 -S bin/tg.py watch-both", res["next"])
         self.assertIn("muse.nothing_to_do", res["next"])
-        self.assertIn("No hold", res["next"])
+        self.assertIn("yield_ms=120000", res["next"])
         self.assertNotIn("foreground watch 120s", res["next"])
 
     def test_single_bot_plain_keeps_hot_hold(self):
@@ -67,15 +67,15 @@ class TestMainFastPath(W):
         self.assertNotIn("should_rotate", res["session"])
         self.assertNotIn("should_warn", res["session"])
         self.assertNotIn("read_references", res)
-        self.assertIn("PLAIN: ONE block", res["next"])
+        self.assertIn("PLAIN:", res["next"])
 
     def test_housekeeping_seeded_so_first_poll_first(self):
         self.assertIn('housekeeping_at = {"polls": _hk0', SRC)
         self.assertIn('"panel": _hk0', SRC)
 
     def test_skill_dual_bot_rule(self):
-        self.assertIn("Dual-bot installs never hot-hold", SKILL)
-        self.assertIn("both background", SKILL)
+        self.assertIn("watch-both", SKILL)
+        self.assertIn("polls BOTH bots", SKILL)
 
 
 if __name__ == "__main__":

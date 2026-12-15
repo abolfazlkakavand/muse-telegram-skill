@@ -12,7 +12,8 @@ revoke-backups | revoke-restore --id ID --confirm | revoke-backup-delete --id ID
 pair-link | pair-pending | pair-confirm --id ID --confirm | pair-reject --id ID --confirm   # one-tap pairing link: tap alone never pairs; confirm only after the owner says yes in the app
 file-bot setup|status [--endpoint URL]   # file bot gateway (with --bot file; secret on stdin)
 update-check [--force] [--notify] [--dry-run] [--explicit] | update-status | update-install --id ID --confirm   # daily zero-token check in the watchman; --explicit is the owner's /checkupdate ask (notifies even a declined/snoozed version, never duplicates a pending notify); install only after the owner's double tap, backup + auto-rollback in code
-watch                         # listen; exits when paired-chat messages or wake schedules arrive
+watch                         # listen;
+watch-both                    # dual-bot hot hold: poll both bots, exit on first message # exits when paired-chat messages or wake schedules arrive
 ack --ids ID,ID | ack --upto N          # mark handled without replying (or send --ack-ids)
 completed-check --ids ID,ID             # ack check before work: completed = ack only, never re-execute/resend
 lease --ids ID,ID | lease --upto N      # extend the lease for long jobs
