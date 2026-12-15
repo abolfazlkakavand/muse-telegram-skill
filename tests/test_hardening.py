@@ -146,6 +146,16 @@ class TestHookScript(unittest.TestCase):
                         HATCH_HOOK_RUNTIME=os.path.join(self.tmp, "runtime.sh"))
         self.env.pop("HATCH_HOOK_DRY_RUN", None)
         os.makedirs(self.env["TELEGRAM_SKILL_HOME"])
+        # Isolate from the LIVE credential: a spawned test watchman
+        # must never poll the owner's bot (409 / duplicate consumer).
+        stub = os.path.join(self.tmp, "stub"); os.makedirs(stub)
+        with open(os.path.join(stub, "dynamic_credentials.py"), "w") as fh:
+            fh.write("def dynamic_credential_entry(name):\n"
+                     "    raise RuntimeError('no credential in tests')\n")
+        self.env["PYTHONPATH"] = stub
+        for k in ("MUSE_WATCHMAN_LOCK_ADOPT", "MUSE_WATCHMAN_LOCK_FDS",
+                  "MUSE_WATCHMAN_LOCK_TOKEN"):
+            self.env.pop(k, None)
         with open(self.env["HATCH_HOOK_RUNTIME"], "w") as fh:
             fh.write('log(){ echo "LOG $1"; }\n'
                      'silent(){ echo "SILENT $1"; exit 0; }\n'

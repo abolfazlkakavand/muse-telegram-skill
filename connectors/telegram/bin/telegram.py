@@ -97,12 +97,18 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.42"
+VERSION = "3.9.43"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.43": [
+        "واچمن در خطاهای تلگرام و شبکه دیگر خارج نمی‌شود و همان پروسس با فاصلهٔ امن دوباره وصل می‌شود",
+        "شروع واچمن دیگر به پاسخ getMe وابسته نیست تا ریست شبکه آن را از کار نیندازد",
+        "نگهبان بعد از کرش یا ری‌استارت محیط سریع‌تر و حتی با پیام در انتظار واچمن را برمی‌گرداند",
+        "کارهای جانبی پنل و فایل کمتر جلوی دریافت پیام را می‌گیرند و اعلان تکراری قطع‌ووصل ساخته نمی‌شود",
+    ],
     "3.9.40": [
         "قطعی‌های کوتاه شبکه سریع‌تر بازیابی می‌شوند و کمتر به پیام «اتصال برگشت» می‌رسند",
         "خطای تعارض 409 و محدودیت سرعت تلگرام همچنان با فاصلهٔ امن تلاش می‌شوند",
@@ -3675,6 +3681,8 @@ def _load_backup_state(path):
     return raw
 
 
+_STATE_NORMALIZED_LOG_AT = {}
+
 def load_state():
     path = os.path.join(state_dir(), "state.json")
     if not os.path.exists(path):
@@ -3721,7 +3729,11 @@ def load_state():
     if recovered:
         log_event("state_recovered_from_backup")
     if issues:
-        log_event("state_normalized", fields=sorted(set(issues)))
+        key = tuple(sorted(set(issues)))
+        now = time.time()
+        if now - _STATE_NORMALIZED_LOG_AT.get(key, 0) >= 3600:
+            _STATE_NORMALIZED_LOG_AT[key] = now
+            log_event("state_normalized", fields=list(key))
     return st
 
 
@@ -3749,13 +3761,21 @@ def _backup_state(d):
 
 def save_state(st):
     d = state_dir()
+    raw = json.dumps(st, ensure_ascii=False).encode("utf-8")
+    path = os.path.join(d, "state.json")
+    try:
+        with open(path, "rb") as fh:
+            if fh.read() == raw:
+                return
+    except OSError:
+        pass
     _backup_state(d)
     fd, tmp = tempfile.mkstemp(dir=d, prefix="state.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(st, fh, ensure_ascii=False)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
         os.chmod(tmp, 0o600)
-        os.replace(tmp, os.path.join(d, "state.json"))
+        os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -10653,8 +10673,10 @@ RECOVERY_NOTICE_MIN_SECONDS = 300
 # network/5xx errors retry fast (bounded at 30s) so a brief reset
 # recovers silently; "Connection is back" is sent only for a real
 # >=5 min outage (or when an important disconnect was already sent).
-# 409 Conflict backs off slower so a competing long-poll can expire
-# and is only fatal after 5 sustained minutes; 429 keeps retry_after.
+# 409 Conflict backs off slower so a competing long-poll can expire;
+# after 5 sustained minutes it is classified permanent-looking but
+# the process still stays alive and retries every minute. 429 keeps
+# retry_after.
 TRANSIENT_POLL_BACKOFF = (1, 2, 4, 8, 15, 30)
 CONFLICT_POLL_BACKOFF = (10, 20, 30)
 
@@ -10672,11 +10694,20 @@ def _poll_error_kind(code):
     return "other"
 
 
-def _poll_error_backoff(errors, code, retry_after=None):
-    """Seconds to wait before the next getUpdates after `errors`
-    consecutive failures (1-based) with Telegram `error_code` `code`."""
+def _poll_error_backoff(errors, code, retry_after=None, fatal_kind=None):
+    """Seconds to wait before the next getUpdates after `errors`.
+
+    The watchman stays alive for every API failure (v3.9.43): exiting
+    handed recovery to the hook's spawn backoff and could turn a
+    transient fault into a 15-minute outage. Permanent-looking kinds
+    retry sparsely in-process and recover by themselves when fixed.
+    """
     if code == 429 and isinstance(retry_after, int) and retry_after > 0:
         return retry_after
+    if fatal_kind in ("credential", "webhook", "max-errors"):
+        return 3600
+    if fatal_kind == "conflict":
+        return 60
     seq = CONFLICT_POLL_BACKOFF if code == 409 else TRANSIENT_POLL_BACKOFF
     return seq[min(max(int(errors), 1), len(seq)) - 1]
 TYPING_INTERVAL = 4
@@ -14105,7 +14136,7 @@ def _fetch(wait, limit=100, retry=False, include_edited=False, allowed_updates=N
         allowed = ["message"] + (["edited_message"] if include_edited else [])
     return api("getUpdates", {"offset": offset, "limit": limit, "timeout": wait,
                               "allowed_updates": allowed},
-               timeout=wait + 20, retry=retry)
+               timeout=wait + 5, retry=retry)
 
 
 def _read_lock_holder(path=None):
@@ -14119,32 +14150,88 @@ def _read_lock_holder(path=None):
 
 _LOCK_IDENTITY_CACHE = {}
 
+def _credential_fingerprint():
+    """Stable, secret-free fingerprint of the configured credential.
+
+    The surrogate itself is never stored or printed; only its SHA-256
+    is used as part of the global-lock identity. A build/test copy
+    using the same live credential therefore hits the same fence even
+    with isolated state, while startup needs no network call.
+    """
+    names = []
+    if BOT_NAME == "file":
+        _url, _secret, credential = _file_gateway_config()
+        if credential:
+            names.append(credential)
+        if _url:
+            names.append("gateway:" + _url)
+    names.extend(CRED_NAMES)
+    parts = []
+    try:
+        dc = helper()
+        fn = getattr(dc, "dynamic_credential_entry", None)
+    except Exception:
+        fn = None
+    if fn is not None:
+        for name in names:
+            if name.startswith("gateway:"):
+                parts.append(name)
+                continue
+            try:
+                entry = fn(name)
+                surr = str(entry.get("surrogate", "")).strip()
+            except Exception:
+                surr = ""
+            if surr:
+                parts.append(name + ":" + hashlib.sha256(
+                    surr.encode()).hexdigest())
+    # Generic credential NAMES are not identity: every install shares
+    # them, so they would fence unrelated bots together (and, worse,
+    # differ from a live fingerprint identity and bypass its fence).
+    return "|".join(parts) or None
+
+
 def _bot_lock_identity():
     """Stable identity of THIS bot for the global getUpdates fence.
 
-    The state-dir lock alone cannot stop duplicate consumers: a build/
-    test copy with an isolated TELEGRAM_SKILL_HOME but the same live
-    token has a different state dir and used to poll the same bot
-    (409 Conflict, 2026-12-15). Identity is the bot id/username from
-    state, else getMe (safe: it never conflicts). Unknown identity
-    fails closed — no identity, no polling."""
+    No network call belongs on the startup path (v3.9.43): the old
+    getMe gate meant a brief network/proxy reset during environment
+    restart or self-restart made the new watchman exit, after which
+    hook spawn backoff could stretch the outage to minutes. Identity
+    is the credential fingerprint plus the persisted bot id/username
+    recorded from an earlier verified getMe. A build/test copy with
+    the same live credential hits the same fence; unknown identity
+    still fails closed.
+    """
     cached = _LOCK_IDENTITY_CACHE.get(BOT_NAME)
     if cached and time.time() - cached[1] < (300 if cached[0] else 5):
         return cached[0]
-    # Always verify with getMe: state bot_id can be stale/fake in an
-    # isolated test state, while the credential is the live token.
     identity = None
-    if not identity:
-        try:
-            me = api("getMe", timeout=3.0, retry=False)
-            if _is_int(me.get("id")):
-                identity = f"id:{me['id']}"
-            elif me.get("username"):
-                identity = f"user:{str(me['username']).lower()}"
-        except Exception:
-            identity = None
+    try:
+        st = load_state()
+    except Exception:
+        st = {}
+    persisted = None
+    if _is_int(st.get("bot_id")):
+        persisted = f"id:{st['bot_id']}"
+    elif st.get("bot_username"):
+        persisted = f"user:{str(st['bot_username']).lower()}"
+    fingerprint = _credential_fingerprint()
+    parts = [x for x in (persisted, fingerprint) if x]
+    identity = "|".join(parts) or None
     _LOCK_IDENTITY_CACHE[BOT_NAME] = (identity, time.time())
     return identity
+
+def _bot_lock_identities():
+    """Every fence component: persisted bot id AND credential
+    fingerprint, locked separately. A copy with the live credential
+    but no persisted id (or vice versa after credential rotation)
+    still contends on the shared component instead of bypassing."""
+    identity = _bot_lock_identity()
+    if not identity:
+        return []
+    return [x for x in identity.split("|") if x]
+
 
 def _global_watch_lock_path(identity):
     # Fixed per-uid path, NOT under HOME/state: a build/test copy with
@@ -14179,7 +14266,25 @@ def _flock_file(path, holder, token):
             fd_s, tok, lock_path = part.split(":", 2)
             if tok != token or lock_path != path:
                 continue
+            # The inherited fd must BE this lock file, not an fd number
+            # leaked through a parent process environment.
+            fd_stat = os.fstat(int(fd_s))
+            path_stat = os.stat(path)
+            if (fd_stat.st_dev, fd_stat.st_ino) != \
+                    (path_stat.st_dev, path_stat.st_ino):
+                continue
             fh = os.fdopen(os.dup(int(fd_s)), "a+")
+            # os.dup() is non-inheritable: without this the adopted
+            # fd closes on the NEXT self-restart exec, the fresh
+            # flock then conflicts with the still-open original fd in
+            # this same process, and the watchman dies after 5s
+            # (PID change + hook respawn gap, v3.9.41 incident).
+            os.set_inheritable(fh.fileno(), True)
+            if int(fd_s) != fh.fileno():
+                try:
+                    os.close(int(fd_s))
+                except OSError:
+                    pass
             return fh
         except Exception:
             continue
@@ -14233,7 +14338,8 @@ def _default_live_watchman_pid(identity):
             ident = (f"id:{st['bot_id']}" if _is_int(st.get("bot_id"))
                      else f"user:{str(st['bot_username']).lower()}"
                      if st.get("bot_username") else None)
-            if ident != identity:
+            if not ident or not (identity == ident
+                                 or identity.startswith(ident + "|")):
                 continue
             with open(os.path.join(sdir, "watchman.pid")) as fh:
                 pid = int(fh.read().strip())
@@ -14261,8 +14367,9 @@ def _try_lock_watch(holder=None):
     token = os.environ.get("MUSE_WATCHMAN_LOCK_TOKEN") or uuid.uuid4().hex
     os.environ["MUSE_WATCHMAN_LOCK_TOKEN"] = token
     files = []
-    for path in (spath("watchman.lock"),
-                 _global_watch_lock_path(identity)):
+    lock_paths = [spath("watchman.lock")] + [
+        _global_watch_lock_path(x) for x in _bot_lock_identities()]
+    for path in lock_paths:
         fh = _flock_file(path, holder, token)
         if fh is None:
             for got in files:
@@ -14272,8 +14379,7 @@ def _try_lock_watch(holder=None):
     os.environ.pop("MUSE_WATCHMAN_LOCK_ADOPT", None)
     os.environ["MUSE_WATCHMAN_LOCK_FDS"] = ",".join(
         f"{fh.fileno()}:{token}:{path}" for fh, path in zip(
-            files, (spath("watchman.lock"),
-                    _global_watch_lock_path(identity))))
+            files, lock_paths))
     return _WatchLock(files)
 
 def _watch_lock_held():
@@ -14289,6 +14395,10 @@ def _lock_watch(wait_seconds=5.0):
     A graceful handoff (stop verified + settle, then start) never
     overlaps the old getUpdates; a duplicate starter fails after the
     short wait instead of queueing to become a second consumer."""
+    if not _bot_lock_identity():
+        raise CliError("bot identity unknown; refusing to poll", 1,
+                       hint="Pair/configure the bot first so its id or "
+                            "credential fingerprint is known.")
     steps = max(1, int(round(wait_seconds / 0.1)))
     deadline = time.monotonic() + wait_seconds
     for i in range(steps + 1):
@@ -14934,7 +15044,7 @@ def _run_due_schedules(now):
     return False
 
 
-def _sleep_alive(seconds, stop_check=None):
+def _sleep_alive(seconds, stop_check=None, health_touch=None):
     """Back off, but keep telling the watchdog that the watchman is alive."""
     left = seconds
     while left > 0:
@@ -14944,6 +15054,39 @@ def _sleep_alive(seconds, stop_check=None):
         time.sleep(step)
         left -= step
         _touch(spath("watchman.alive"))
+        if health_touch:
+            health_touch()
+
+
+def _boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
+
+
+def _boot_changed_since_last_watch():
+    """True when the Muse environment rebooted since the last watch.
+
+    This is evidence, not a guess: both bots dying together with a
+    changed boot_id is an environment restart; the same boot_id with
+    a gap is a watchman/hook fault and is labelled as such.
+    """
+    path = spath("watchman.boot-id")
+    current = _boot_id()
+    previous = None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            previous = fh.read().strip() or None
+    except OSError:
+        pass
+    if current:
+        try:
+            _write_text(path, current)
+        except OSError:
+            pass
+    return bool(current and previous and current != previous)
 
 
 def cmd_watch(a):
@@ -14972,6 +15115,10 @@ def cmd_watch(a):
     last_typing = {}
     typing_error_logged = False
     panel_fast_until = None
+    fatal_kind_seen = None
+    housekeeping_at = {}
+    self_restart_candidate = None
+    self_restart_since = None
     try:
         _finish_watchman_self_restart()
         with state_lock():
@@ -14988,7 +15135,11 @@ def cmd_watch(a):
         # Gap with no watchman running: time since the previous watchman's
         # last heartbeat (None on the very first start).
         gap_s = _age(spath("watchman.heartbeat"))
-        log_event("watch_start", pid=os.getpid(), gap_s=gap_s)
+        boot_changed = _boot_changed_since_last_watch()
+        hook_pair_queued = os.environ.pop(
+            "MUSE_WATCHMAN_HOOK_PAIR_QUEUED", None) == "1"
+        log_event("watch_start", pid=os.getpid(), gap_s=gap_s,
+                  boot_changed=boot_changed)
         # Transition notices, coalesced by _side_chat_notice: an
         # unmatched important/manual/update disconnect pairs with this
         # connect. A no-watchman gap (environment/Muse restart killed
@@ -14999,7 +15150,12 @@ def cmd_watch(a):
                     if x.get("bot") == BOT_NAME]
         _imm = [x for x in _journal if x.get("immediate")
                 and _notice_direction(x.get("event"))]
-        if _imm and _notice_direction(_imm[-1].get("event")) == "disconnect":
+        if hook_pair_queued:
+            # The hook already journaled/queued this exact disconnect+
+            # recovery pair before spawning us; a second pair from the
+            # watchman was the duplicate/out-of-order notice bug.
+            pass
+        elif _imm and _notice_direction(_imm[-1].get("event")) == "disconnect":
             _side_chat_notice(
                 "started",
                 _imm[-1].get("reason") if _imm[-1].get("reason")
@@ -15009,12 +15165,15 @@ def cmd_watch(a):
                 and not any(x.get("reason") == "handoff"
                             and time.time() - float(x.get("at") or 0) < 600
                             for x in _journal):
-            _side_chat_notice("stopped", "unexpected-gap", pid=None,
-                              gap_s=gap_s)
-            _side_chat_notice("started", "unexpected-gap",
+            _reason = "muse-restart" if boot_changed else "unexpected-gap"
+            _side_chat_notice("stopped", _reason, pid=None, gap_s=gap_s)
+            _side_chat_notice("started", _reason,
                               pid=os.getpid(), gap_s=gap_s)
-        username_synced = _remember_bot_username(timeout=5.0)
-        menu_synced = _sync_bot_commands(force=False, timeout=5.0)
+        # Username/menu sync is cosmetic and network-bound: never let
+        # it delay the first getUpdates after a restart. It runs after
+        # the first successful poll below.
+        username_synced = False
+        menu_synced = False
         _script_mtime = None
         try:
             _script_mtime = os.stat(os.path.abspath(__file__)).st_mtime
@@ -15028,13 +15187,31 @@ def cmd_watch(a):
                 _mtime = _script_mtime
             if _mtime != _script_mtime:
                 _script_mtime = _mtime
-                _installed = _installed_skill_version()
-                if _installed != VERSION:
-                    _begin_watchman_self_restart(_installed)
+                self_restart_candidate = None
+                self_restart_since = None
+            _installed = _installed_skill_version()
+            if _installed != VERSION:
+                # Install writes files sequentially; exec only after
+                # the same new version is stable for a full loop, so
+                # a half-written install cannot bounce the watchman.
+                if self_restart_candidate != _installed:
+                    self_restart_candidate = _installed
+                    self_restart_since = time.time()
+                elif time.time() - float(self_restart_since or 0) >= 2:
+                    try:
+                        _begin_watchman_self_restart(_installed)
+                    except Exception as exc:
+                        log_event("watch_self_restart_failed",
+                                  error=type(exc).__name__)
+                        self_restart_since = time.time() + 60
+            else:
+                self_restart_candidate = None
+                self_restart_since = None
             if a.max_loops and loops > a.max_loops:
                 out({"ok": True, "event": "idle"})
                 return
             _touch(spath("watchman.alive"))
+            status_wait = None
             try:
                 if _deliver():       # leftovers from a /stop, expired leases
                     _touch(spath("watchman.heartbeat"))
@@ -15042,20 +15219,50 @@ def cmd_watch(a):
                 if BOT_NAME == "main" and _run_due_schedules(time.time()):
                     _touch(spath("watchman.heartbeat"))
                     return
-                _run_due_polls()
-                _maybe_daily_update_check()
-                if BOT_NAME == "main":
-                    panel_fast_until = _panel_watch_tick()
+                # Optional housekeeping must never delay or kill the
+                # poll loop. Before v3.9.43 every loop synchronously
+                # loaded/saved state for polls, update check, panel
+                # (relay request up to 5s) and spool before getUpdates;
+                # a slow relay/state lock therefore looked like a
+                # Telegram disconnect. Throttle each job and isolate
+                # its failure from polling.
+                _now_hk = time.time()
+                def _due(name, interval):
+                    if _now_hk - housekeeping_at.get(name, 0) >= interval:
+                        housekeeping_at[name] = _now_hk
+                        return True
+                    return False
+                def _optional(name, fn):
+                    _touch(spath("watchman.alive"))
+                    try:
+                        return fn()
+                    except _StopWatch:
+                        raise
+                    except Exception as exc:
+                        log_event("housekeeping_failed", job=name,
+                                  error=type(exc).__name__)
+                        return None
+                    finally:
+                        _touch(spath("watchman.alive"))
+                if _due("polls", 15):
+                    _optional("polls", _run_due_polls)
+                if _due("update-check", 3600):
+                    _optional("update-check", _maybe_daily_update_check)
+                if BOT_NAME == "main" and _due(
+                        "panel", 4 if panel_fast_until
+                        and _now_hk < panel_fast_until else 30):
+                    panel_fast_until = _optional(
+                        "panel", _panel_watch_tick) or panel_fast_until
                 if _deliver_poll_wakes():
                     _touch(spath("watchman.heartbeat"))
                     return
-                # Safety net first (auto-start a missed live status
-                # at 6s work / 15s owner-private), then timer refresh;
-                # whichever is due sooner bounds the long poll below.
-                _spool_tick()
-                auto_wait = _auto_start_live_statuses()
-                status_wait = _refresh_live_statuses()
-                waits = [w for w in (auto_wait, status_wait)
+                if _due("spool", 60):
+                    _optional("spool", _spool_tick)
+                auto_wait = _optional("live-status-auto",
+                                      _auto_start_live_statuses)
+                refresh_wait = _optional("live-status-refresh",
+                                         _refresh_live_statuses)
+                waits = [w for w in (auto_wait, refresh_wait)
                          if w is not None]
                 status_wait = min(waits) if waits else None
             except _StopWatch:
@@ -15101,6 +15308,8 @@ def cmd_watch(a):
             poll_due_wait = _next_poll_wait(cur_st, now)
             if poll_due_wait is not None:
                 poll_wait = min(poll_wait, max(1, int(poll_due_wait) + 1))
+            poll_started_at = time.time()
+            _touch(spath("watchman.alive"))
             try:
                 in_wait = True
                 if stopping:
@@ -15113,7 +15322,7 @@ def cmd_watch(a):
                 now = time.time()
                 errors += 1
                 if error_since is None:
-                    error_since = now
+                    error_since = poll_started_at
                 code = exc.extra.get("error_code")
                 outage_last_error_code = code
                 if code not in outage_error_codes:
@@ -15155,37 +15364,38 @@ def cmd_watch(a):
                 if not fatal and max_err > 0 and errors >= max_err:
                     fatal = True
                     fatal_kind = "max-errors"
-                if fatal:
-                    _health(False, err_text, errors, error_since=None,
-                            retrying=False, error_code=code,
-                            fatal_kind=fatal_kind)
-                    log_event("unhealthy", errors=errors, error_code=code)
-                    out({"ok": False, "event": "unhealthy", "error": err_text,
-                         "hint": hint, "consecutive_errors": errors,
-                         "side_chat_notice": _side_chat_notice(
-                             "failed", "failure", detail=err_text),
-                         "next": ("If side_chat_notice.immediate, "
-                                  "relay it verbatim as its OWN "
-                                  "side-chat message, then `notices "
-                                  "ack --ids <id>`; if suppressed "
-                                  "(transient/coalesced), end silently. "
-                                  "Never disable the watchdog; it "
-                                  "retries indefinitely with sparse "
-                                  "backoff.")})
-                    sys.exit(EXIT_UNHEALTHY)
-                _health(False, exc, errors, error_since=error_since,
-                        retrying=True, error_code=code)
+                if fatal and fatal_kind != fatal_kind_seen:
+                    # Permanent-looking is a classification, not an
+                    # exit (v3.9.43). Exiting used to hand recovery to
+                    # hook spawn backoff (up to 15 min) and churn the
+                    # global lock; staying alive retries sparsely and
+                    # recovers the moment the cause is fixed.
+                    fatal_kind_seen = fatal_kind
+                    log_event("unhealthy", errors=errors, error_code=code,
+                              fatal_kind=fatal_kind, staying_alive=True)
+                    _side_chat_notice("failed", "failure", detail=err_text)
+                if not fatal:
+                    fatal_kind_seen = None
+                _health(False, err_text, errors, error_since=error_since,
+                        retrying=True, error_code=code,
+                        fatal_kind=fatal_kind)
                 if not long_outage_logged and now - error_since >= LONG_OUTAGE_SECONDS:
                     log_event("long_outage", minutes=int((now - error_since) // 60),
                               errors=errors, error_code=code)
                     long_outage_logged = True
                 backoff = _poll_error_backoff(
-                    errors, code, exc.extra.get("retry_after"))
+                    errors, code, exc.extra.get("retry_after"),
+                    fatal_kind=fatal_kind)
                 try:
                     in_wait = True
                     if stopping:
                         return
-                    _sleep_alive(backoff, stop_check=lambda: stopping)
+                    _sleep_alive(
+                        backoff, stop_check=lambda: stopping,
+                        health_touch=lambda: _health(
+                            False, err_text, errors,
+                            error_since=error_since, retrying=True,
+                            error_code=code, fatal_kind=fatal_kind))
                 except _StopWatch:
                     return
                 finally:
@@ -15196,10 +15406,6 @@ def cmd_watch(a):
                 _crash_exit(exc)
             finally:
                 in_wait = False
-            if not username_synced:
-                username_synced = _remember_bot_username(timeout=5.0)
-            if not menu_synced:
-                menu_synced = _sync_bot_commands(force=False, timeout=5.0)
             if errors > 0:
                 outage_s = max(0, time.time() - error_since) if error_since is not None else 0
                 # Always log the recovery (even a brief reset) with
@@ -15226,12 +15432,25 @@ def cmd_watch(a):
             outage_last_error_code = None
             conflict_since = None
             long_outage_logged = False
+            fatal_kind_seen = None
             _health(True)
+            if not updates:
+                if not username_synced:
+                    username_synced = _remember_bot_username(timeout=5.0)
+                if not menu_synced:
+                    menu_synced = _sync_bot_commands(force=False, timeout=5.0)
             try:
                 if _step(updates):
+                    if not updates and not username_synced:
+                        username_synced = _remember_bot_username(timeout=5.0)
                     return
             except Exception as exc:  # never die silently
                 _crash_exit(exc)
+            if updates:
+                if not username_synced:
+                    username_synced = _remember_bot_username(timeout=5.0)
+                if not menu_synced:
+                    menu_synced = _sync_bot_commands(force=False, timeout=5.0)
     finally:
         try:
             with open(spath("watchman.pid")) as fh:
@@ -15383,7 +15602,7 @@ def _stop_watchman_verified(sdir, bot):
 
 
 
-def _spawn_watchman(bot, wait_s=25):
+def _spawn_watchman(bot, wait_s=5, hook_pair_queued=False):
     """Spawn one detached watchman and verify pid + fresh alive file.
 
     Detached watchmen are the watchdog's zero-token recovery path: they
@@ -15402,8 +15621,18 @@ def _spawn_watchman(bot, wait_s=25):
         argv += ["--bot", "file"]
     argv.append("watch")
     log_fh = open(os.path.join(sdir, "watchman.log"), "ab")
+    env = dict(os.environ)
+    # Lock-adopt state is only for same-PID self-restart exec; a fresh
+    # spawn inheriting it could adopt an unrelated fd and bypass the
+    # global per-bot fence (duplicate consumer / 409).
+    for _k in ("MUSE_WATCHMAN_LOCK_ADOPT", "MUSE_WATCHMAN_LOCK_FDS",
+               "MUSE_WATCHMAN_LOCK_TOKEN"):
+        env.pop(_k, None)
+    if hook_pair_queued:
+        env["MUSE_WATCHMAN_HOOK_PAIR_QUEUED"] = "1"
+    spawned_at = time.time()
     try:
-        proc = subprocess.Popen(argv, cwd=_skill_dir(),
+        proc = subprocess.Popen(argv, cwd=_skill_dir(), env=env,
                                 stdin=subprocess.DEVNULL, stdout=log_fh,
                                 stderr=log_fh, start_new_session=True)
     finally:
@@ -15411,15 +15640,23 @@ def _spawn_watchman(bot, wait_s=25):
     deadline = time.time() + wait_s
     while time.time() < deadline:
         pid = _watch_pid_in(sdir, bot)
-        alive_age = _age(os.path.join(sdir, "watchman.alive"))
-        hb_age = _age(os.path.join(sdir, "watchman.heartbeat"))
-        if pid and ((alive_age is not None and alive_age < 30)
-                    or (hb_age is not None and hb_age < 30)):
+        try:
+            alive_mtime = os.path.getmtime(
+                os.path.join(sdir, "watchman.alive"))
+        except OSError:
+            alive_mtime = 0
+        if pid and alive_mtime >= spawned_at - 1:
             return pid, "started"
         if proc.poll() is not None and not pid:
             break
-        time.sleep(0.25)
-    return _watch_pid_in(sdir, bot), "failed"
+        time.sleep(0.1)
+    pid = _watch_pid_in(sdir, bot)
+    # A live process that is merely slow to write its pid/alive files
+    # is recovered, not failed: returning failure here used to put
+    # the hook into minute-scale spawn backoff while it was running.
+    if pid or proc.poll() is None:
+        return pid or proc.pid, "started"
+    return None, "failed"
 
 def cmd_watchmen_ensure(a):
     """Restart/verify BOTH watchmen reliably (install flow, v3.9.13).
@@ -15566,10 +15803,12 @@ def cmd_status(a):
 
 
 
-HOOK_RECOVERY_DELAYS = (60, 120, 300, 600, 900)
-HOOK_PERMANENT_DELAYS = {"credential": 3600, "webhook": 3600,
-                         "conflict": 900, "max-errors": 3600,
-                         "crash": 900}
+# Zero-token spawn retries are cheap; minute-scale first delays were
+# a recovery bug, not protection. Cap crash recovery at 5 minutes.
+HOOK_RECOVERY_DELAYS = (5, 10, 20, 40, 60, 120, 300)
+HOOK_PERMANENT_DELAYS = {"credential": 300, "webhook": 300,
+                         "conflict": 60, "max-errors": 300,
+                         "crash": 300}
 HOOK_PENDING_WAKE_COOLDOWN = 600
 HOOK_HUNG_SECONDS = 300
 DAILY_REPORT_HOUR = 9
@@ -15694,8 +15933,14 @@ def _bot_hook_info(bot, now):
             "rotating": bot == "main" and
             ((st.get("session") or {}).get("rotating_until") or 0) > now}
 
-def _fatal_kind(info):
+def _fatal_kind(info, last_pid=None):
     h = info.get("health") or {}
+    # Health from a dead predecessor must not impose its permanent
+    # backoff on the next spawn (stale-health class of bug).
+    health_pid = h.get("pid")
+    expected = info.get("pid") or last_pid
+    if not health_pid or (expected and health_pid != expected):
+        return None
     kind = h.get("fatal_kind")
     if kind:
         return kind
@@ -15757,8 +16002,8 @@ def _decide_hook(now, dry, reset):
         return done("silent", reason)
 
     daily = _maybe_daily_report(now, hs, dry, bool(active))
-    if daily:
-        return done("wake", "watchman-daily-report", **daily)
+    # Daily report must not block recovery on this tick: respawn
+    # first, then wake for the report below.
 
     recovered, backoff, pending_bots = [], [], []
     alive_erroring = False
@@ -15768,7 +16013,7 @@ def _decide_hook(now, dry, reset):
         bs = hs["bots"].setdefault(bot, {})
         if info["pid"]:
             # Stable for five minutes: forget earlier crash attempts.
-            if bs.get("last_spawn") and now - float(bs["last_spawn"]) >= 300:
+            if bs.get("last_spawn") and now - float(bs["last_spawn"]) >= 60:
                 bs["attempts"] = 0
                 bs["next_attempt"] = 0
             bs["last_pid"] = info["pid"]
@@ -15813,10 +16058,13 @@ def _decide_hook(now, dry, reset):
             else:
                 continue
         if info["pending"]:
-            # A delivered message needs the model; spawning another
-            # detached watchman would only redeliver it. Wake sparingly.
+            # A delivered message needs the model, but pending must
+            # never block polling recovery: before v3.9.43 the hook
+            # woke the model and spawned nothing, so if the side chat
+            # was busy/down the bot stayed disconnected indefinitely
+            # and newer messages were not even fetched. Spawn below
+            # and wake for the pending message as well.
             pending_bots.append(bot)
-            continue
         if not bs.get("down_since"):
             # Sustained timing from when it actually went down (last
             # heartbeat), not from when this hook first noticed; an
@@ -15833,7 +16081,7 @@ def _decide_hook(now, dry, reset):
                 and bs.get("counted_spawn") != last_spawn):
             bs["attempts"] = int(bs.get("attempts") or 0) + 1
             bs["counted_spawn"] = last_spawn
-            kind = _fatal_kind(info)
+            kind = _fatal_kind(info, bs.get("last_pid"))
             delay = HOOK_PERMANENT_DELAYS.get(kind) or HOOK_RECOVERY_DELAYS[
                 min(bs["attempts"] - 1, len(HOOK_RECOVERY_DELAYS) - 1)]
             bs["next_attempt"] = last_spawn + delay
@@ -15846,7 +16094,18 @@ def _decide_hook(now, dry, reset):
             backoff.append(bot)
             continue
         gap = info["heartbeat_age"]
-        pid, action = _spawn_watchman(bot, wait_s=12)
+        # Boot evidence must be read before the spawned watchman
+        # rewrites watchman.boot-id.
+        _boot_file = os.path.join(info["dir"], "watchman.boot-id")
+        try:
+            with open(_boot_file, encoding="utf-8") as _fh:
+                _prev_boot = _fh.read().strip() or None
+        except OSError:
+            _prev_boot = None
+        _boot_changed = bool(_prev_boot and _boot_id()
+                             and _prev_boot != _boot_id())
+        pid, action = _spawn_watchman(bot, wait_s=5,
+                                      hook_pair_queued=True)
         bs["last_spawn"] = now
         bs["counted_spawn"] = None
         hs["restarts"] = [t for t in hs["restarts"] if t >= now - 3600]
@@ -15868,16 +16127,19 @@ def _decide_hook(now, dry, reset):
             _imm = [x for x in _load_restart_journal()
                     if x.get("bot") == bot and x.get("immediate")
                     and _notice_direction(x.get("event"))]
+            _gap_reason = "muse-restart" if _boot_changed else "unexpected-gap"
             if not _imm or _notice_direction(
                     _imm[-1].get("event")) != "disconnect":
-                _side_chat_notice("stopped", "unexpected-gap", bot=bot,
+                _side_chat_notice("stopped", _gap_reason, bot=bot,
                                   pid=_old_pid, gap_s=_eff_gap, at=now)
-            _side_chat_notice("recovered", "hook-recovery", bot=bot,
-                              pid=pid, gap_s=_eff_gap, at=now)
+            _side_chat_notice("recovered",
+                              "muse-restart" if _boot_changed
+                              else "hook-recovery",
+                              bot=bot, pid=pid, gap_s=_eff_gap, at=now)
         else:
             bs["attempts"] = int(bs.get("attempts") or 0) + 1
             bs["counted_spawn"] = now
-            kind = _fatal_kind(info)
+            kind = _fatal_kind(info, bs.get("last_pid"))
             delay = HOOK_PERMANENT_DELAYS.get(kind) or HOOK_RECOVERY_DELAYS[
                 min(bs["attempts"] - 1, len(HOOK_RECOVERY_DELAYS) - 1)]
             bs["next_attempt"] = now + delay
@@ -15900,14 +16162,14 @@ def _decide_hook(now, dry, reset):
             bs = hs["bots"].get(bot) or {}
             if info["pid"]:
                 bs.pop("down_since", None)
-            elif bot not in pending_bots:
+            else:
                 since = bs.get("down_since")
                 if not since:
                     _gap0 = info["heartbeat_age"]
                     bs["down_since"] = (now - float(_gap0)
                                         if _is_num(_gap0) else now)
                 elif now - float(since) >= NOTICE_IMPORTANT_SECONDS:
-                    _kind = _fatal_kind(info)
+                    _kind = _fatal_kind(info, bs.get("last_pid"))
                     _err = str((info["health"] or {}).get(
                         "last_error") or "").strip()
                     if _kind or _err:
@@ -15944,6 +16206,9 @@ def _decide_hook(now, dry, reset):
                         notice_ids=[x["id"] for x in pend],
                         bots=sorted({x.get("bot") for x in pend}),
                         recovered=recovered, backoff=backoff)
+    if daily:
+        return done("wake", "watchman-daily-report",
+                    recovered=recovered, backoff=backoff, **daily)
     if pending_bots:
         if now - float(hs.get("last_pending_wake") or 0) \
                 >= HOOK_PENDING_WAKE_COOLDOWN or not hs.get("last_pending_wake"):

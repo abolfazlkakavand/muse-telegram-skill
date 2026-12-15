@@ -65,7 +65,7 @@ Never start a background `watch` on the plain path (it holds `watchman.lock`; th
 
 **Output `event: stopped`**: owner sent /stop. Relay `side_chat_notice` verbatim as its own side-chat message, then `notices ack --ids ID`; do not restart. The watchdog stays enabled but respects the stopped marker.
 
-**Output `event: unhealthy`**: if `side_chat_notice.immediate`, relay it verbatim as its own side-chat message, then `notices ack --ids ID`; if suppressed (transient/coalesced), end silently. Never disable the watchdog, never send «هوک نگهبان غیرفعال شد». It retries forever with sparse backoff; transient outages retry inside the watchman (`max_errors` = 0).
+**Watchman API failures**: it stays alive and retries in-process (sparse backoff for permanent-looking kinds), never exiting into hook backoff. Legacy `event: unhealthy`: relay immediate verbatim + ack; suppressed = silent. Never disable the watchdog, never send «هوک نگهبان غیرفعال شد».
 
 **Hook wake `watchman-notices`**: relay each pending notice from `notices list` verbatim as its OWN side-chat message in seq order, then one `notices ack --ids ID,...`. Do not start another watch if both already run.
 
@@ -125,4 +125,4 @@ Never start a background `watch` on the plain path (it holds `watchman.lock`; th
 - hooks/watchman-watchdog.sh
 
 ## Maturity
-🧪 Draft, v3.9.42. 
+🧪 Draft, v3.9.43. 

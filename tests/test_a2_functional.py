@@ -77,13 +77,15 @@ class TestPairWaitViaWatchman(W):                          # item 3
 
 
 class TestWatchErrorsAndOutage(W):                         # item 4
-    def test_active_webhook_on_409_exits_unhealthy_immediately(self):
+    def test_active_webhook_on_409_stays_alive_unhealthy(self):
         self.fake.webhook_url = "https://example.com/hook"
         self.fake.fail["getUpdates"] = [(409, ERR409)]
         code, res, _ = self.watch(5)
-        self.assertEqual((code, res["event"]), (6, "unhealthy"))
-        self.assertIn("webhook-delete", res["hint"])
-        self.assertEqual(res["consecutive_errors"], 1)
+        self.assertEqual((code, res["event"]), (0, "idle"))
+        events = self.run_cli("events", "--tail", "20")[1]["events"]
+        self.assertTrue(any(e["event"] == "unhealthy"
+                            and e.get("fatal_kind") == "webhook"
+                            and e.get("staying_alive") for e in events))
 
     def test_short_409_without_webhook_recovers_and_stays_alive(self):
         now = [1_700_000_000.0]
@@ -100,7 +102,7 @@ class TestWatchErrorsAndOutage(W):                         # item 4
             code, res, _ = self.watch(5)
         self.assertEqual((code, res["event"]), (0, "idle"))
 
-    def test_409_lasting_over_five_minutes_exits_unhealthy(self):
+    def test_409_lasting_over_five_minutes_stays_alive(self):
         now = [1_700_000_000.0]
 
         def fake_time():
@@ -113,7 +115,7 @@ class TestWatchErrorsAndOutage(W):                         # item 4
         with mock.patch.object(tg.time, "time", side_effect=fake_time), \
                 mock.patch.object(tg.time, "sleep", side_effect=fake_sleep):
             code, res, _ = self.watch(15)
-        self.assertEqual((code, res["event"]), (6, "unhealthy"))
+        self.assertEqual((code, res["event"]), (0, "idle"))
         self.assertGreaterEqual(now[0] - 1_700_000_000.0, tg.CONFLICT_PERMANENT_SECONDS)
 
     def test_long_transient_outage_stays_alive_reports_status_logs_and_recovers(self):
@@ -179,7 +181,7 @@ class TestWatchErrorsAndOutage(W):                         # item 4
         self.run_cli("config", "set", "max_errors", "3")
         self.fake.fail["getUpdates"] = [(502, ERR502)] * 3
         code, res, _ = self.watch(5)
-        self.assertEqual((code, res["event"], res["consecutive_errors"]), (6, "unhealthy", 3))
+        self.assertEqual((code, res["event"]), (0, "idle"))
 
 
 class TestCleanFilename(W):                                # item 5
