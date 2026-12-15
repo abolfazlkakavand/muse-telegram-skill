@@ -4,7 +4,7 @@ spec=importlib.util.spec_from_file_location("tg",ROOT/"connectors/telegram/bin/t
 tg=importlib.util.module_from_spec(spec);spec.loader.exec_module(tg)
 SRC=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
 class T(unittest.TestCase):
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.39")
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.40")
  def test_per_bot_names(self):
   self.assertIn("ربات اصلی (واچمن) قطع شد",tg._side_chat_notice("stopped","manual",bot="main")["text"])
   n=tg._side_chat_notice("started","restart",bot="file");self.assertIn("ربات فایل (واچمن) وصل شد",n["text"]);self.assertEqual(n["bot"],"file")

@@ -24,3 +24,6 @@ Real disconnect/connect transitions notify immediately (update, manual stop/star
 
 ## Both bots + disconnect/connect notices (v3.9.39)
 Daily/explicit update check runs for main AND file bot; notify/install result goes to both. The check compares the installed version with BOTH the GitHub `main` branch version (pinned to the exact checked commit for install) and the latest GitHub Release and offers whichever is newer — a stale Release must never hide a newer main. /checkupdate falls back from rate-limited GitHub API to raw main / web latest-release redirect. Real disconnect/connect notices and the daily summary queue for the side chat (`notices list|ack --ids`); coalesced repeats stay in the journal.
+
+## Fast transient poll recovery (v3.9.40)
+Transient getUpdates network/5xx errors retry after 1/2/4/8/15/30s (bounded), so a brief network reset recovers under the 60s threshold instead of being stretched by slow backoff into a spurious «Connection is back» notice; a real outage of 60s or more still notifies. 409 Conflict retries after 10/20/30s so a competing long-poll can expire, 429 keeps Telegram's `retry_after`, and fatal-error handling is unchanged. Every recovery logs `outage_recovered` with `duration_s`, `errors`, `error_codes`, `last_error_code` and `error_kinds` (no secrets) for diagnosis.

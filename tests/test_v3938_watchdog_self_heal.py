@@ -25,7 +25,7 @@ class T(unittest.TestCase):
         (d / "state.json").write_text(json.dumps(st))
         return d
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.39")
+        self.assertEqual(tg.VERSION, "3.9.40")
     def test_both_bots_recovered_with_one_pair_each(self):
         self.write_state("file")
         now = datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc).timestamp()
