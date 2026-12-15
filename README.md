@@ -22,7 +22,7 @@ Chat with your Muse from Telegram, in real time, through your own bot. It runs o
 - `/data` (private chat only): asks «بله ارسال کن ✅» / «خیر ارسال نکن ❌» natively at zero tokens; on yes, Muse sends a tidy bundle of your important info (memory, settings/alarms summary, selected files) in one file under 50 MB, split into ordered parts if larger. Secrets/state are never included, and it is honestly not the official in-app «Download your agent data» export.
 - Scoped bot menus synced automatically via `setMyCommands`: private chats get the full 16-command menu by default (18 when a server browser or Notte is configured, 19 with a server relay), groups a minimal menu (`/start`, `/status`, `/help`, `/pair`), each in English and Persian (`language_code: fa`, Persian descriptions): grouped by category — `/start`, `/help`, `/status`, `/used`, `/task`, `/alarms`, `/browser` (plus `/openmebrowser`, `/closemebrowser` only when a server browser or Notte is configured, and `/panel` only with a server relay, right after it), `/new`, `/stop`, `/clear`, `/memory`, `/data`, `/chats`, `/events`, `/checkupdate`, `/pair`.
 - Group controls: only the owner can add the bot (unauthorized adds leave immediately), three per-group modes (`owner`, `everyone`, `allowlist`), `/muse` trigger filter to avoid wasting tokens on normal group chat, and hourly rate limits. When the owner adds the bot, it first asks what Muse's job in the group is: answering questions or group control.
-- Self-healing: an optional watchdog restarts the watchman if Muse restarts, with a restart limit so it can never burn tokens in a loop. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.
+- Self-healing: an optional watchdog respawns the watchman detached at zero model tokens if Muse restarts, retries crash/permanent failures forever with sparse backoff, and never disables itself. Routine restarts are silent and summarized once at 09:00 local time for the previous day. Transient Telegram outages are retried with backoff without restarts or giving up (`max_errors=0` by default); after 30 minutes a `long_outage` event is logged, and when the connection returns you get a recovery notice.
 - Long-chat protection: after about 50 messages Muse saves a short memory and continues in a fresh chat, so each wake-up stays cheap. It asks first: it warns you with buttons, you can postpone the change by 10 or 20 messages, and you choose whether the fresh chat gets a full summary or only the main memory.
 - Usage alerts: Muse tells you in Telegram when the weekly quota passes 20, 40, 60, 80, 95 and 100 percent, when your extra tokens run low, and when the quota resets.
 - Safe by design: only chats paired with a one-time code or groups added by the owner can talk to Muse, every message-changing write (send, edit, delete, files, schedules) needs confirmation in code, sensitive changes (pairing, revoke, settings, group mode, memory, relay add/remove/secret, alarm delete) need a real owner tap in Telegram bound to that exact operation, repeated delivery does not repeat side effects when the agent reuses its operation id, and the bot token is never visible. Details in [SECURITY.md](SECURITY.md).
@@ -48,7 +48,7 @@ Follow the skill's Auth section: open the secure credential form for my bot toke
 3. Muse opens a secure page. Paste the token there, never in the chat.
 4. Tell Muse: "Run doctor for the Telegram skill", then "Pair my Telegram". Muse asks «برای نصب کدوم روش رو انتخاب میکنی؟ ۱ نصب دستی ۲ نصب با لینک مستقیم». Manual: Muse gives you an 8-digit code; send `/pair <code>` to your bot within 10 minutes. Direct link: Muse gives you a one-tap `t.me/<bot>?start=…` link (shown only to you in the app); tap it, press Start, then confirm in the app that the tapping account is really you — only then does it pair. The bot answers "Paired."
 5. Tell Muse: **"Telegram mode on"**. Do this from a dedicated side chat so your main chat stays clean.
-6. Muse will ask permission to install a small watchdog script. **Answer yes.** It is about 50 lines, runs `hook-check` every 60 seconds, and has no network access and no secrets. Muse requires your explicit approval for any executable script, so it will not install it without a yes. If you say no, everything still works, but the watchman stops whenever Muse restarts and you must say "Telegram mode on" again.
+6. Muse will ask permission to install a small watchdog script. **Answer yes.** It is about 50 lines, runs `hook-check` every 30 seconds and has no secrets. Muse requires your explicit approval for any executable script, so it will not install it without a yes. If you say no, everything still works, but the watchman stops whenever Muse restarts and you must say "Telegram mode on" again.
 7. Send your bot a message. Send `/status` to see the watchman, the session and the watchdog.
 
 **Main chat or side chat?** If you want the main chat to stay clean, open a dedicated side chat and connect the bot there (step 5). If you want all your work — in the app and in Telegram — to reach each other and be one, connect the bot to the main chat instead.
@@ -236,7 +236,7 @@ Then say «مرورگر زنده رو باز کن» to the bot and test it live:
 | `/start` in Telegram | short welcome and pointer to `/help` in paired chats (ignored in unpaired chats, no wake) |
 | `/pair <code>` in Telegram | pairs the chat with a one-time code |
 | `/status` in Telegram | health report from the watchman itself (including schedules), no Muse wake |
-| `/stop` in Telegram | stops the watchman and the watchdog; start again with "Telegram mode on" in Muse |
+| `/stop` in Telegram | stops the watchman; the watchdog stays enabled but respects the stop and never revives it; start again with "Telegram mode on" in Muse |
 | `/new` in Telegram | Muse asks whether to keep a full summary or rely on the main memory, then saves a short memory and continues in a fresh chat (private chat only) |
 | `/help` in Telegram | lists the commands, no Muse wake |
 | `/chats` in Telegram | lists paired chats (private chat only, no Muse wake) |
@@ -277,7 +277,7 @@ Messages arrive immediately by default — each message wakes Muse at once, with
 | An alert says `hook-not-configured` or `hook-check-failed` | The skill folder path inside the watchdog script is wrong. Ask Muse to reinstall the watchdog with the correct path. |
 | `doctor` fails with 404 | The token was not injected. Reinstall the skill and enter the token through the secure form. |
 | Error 409 | A webhook or another program is reading the same bot. An active webhook exits `unhealthy` right away; another poller exits after 2 minutes. Ask Muse for `webhook-info`, and `webhook-delete` if a webhook is set. |
-| "watchman failing, hook disabled" | The watchman crashed repeatedly. Ask Muse for `status` and `events --tail 10`, fix the cause, then say "Telegram mode on". |
+| Repeated watchman failures | The watchdog keeps retrying with backoff and reports them in the 09:00 summary; it never disables itself. Check `status` and `events --tail 10` if failures persist. |
 | The internet was down for a long time | The watchman keeps retrying with backoff instead of exiting (set `max_errors` to a non-zero number if you want a cap). Run `status` to see how long it has been retrying and the last error; once the connection returns it resumes automatically and notifies you. |
 | A reply came twice | Rare: Muse took longer than the 10-minute lease and the message was handed over again. Sends with `--ack-ids` (or an explicit `--operation-id`) are recorded in a durable ledger, so the redelivery returns the first result instead of sending again. Ask Muse for `events --tail 20` and open an issue if it keeps happening. |
 
@@ -299,7 +299,7 @@ CI runs the Python tests on Python 3.12, which is the only tested version. Layou
 
 ## Uninstall
 
-1. Tell Muse "Telegram mode off" (or send `/stop` to the bot) and disable the watchdog hook if you installed one.
+1. Tell Muse "Telegram mode off" (or send `/stop` to the bot). The watchdog respects the stopped marker; disable/remove it only if you are uninstalling.
 2. Remove the skill folder (`~/workspace/custom-skills/telegram/`) and, if you want pairing/state gone too, `~/workspace/telegram-state/`. Keeping the state folder keeps your pairing for a later reinstall.
 3. Revoke the bot token in `@BotFather` (`/revoke`) if you will not use the bot again; delete the bot there to remove it entirely.
 4. Optional servers: stop and disable the relay/gateway services on your own servers (`sudo systemctl disable --now muse-browser-relay` / `muse-file-gateway`) and remove their files and certificates when you are sure.

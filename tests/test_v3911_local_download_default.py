@@ -4,7 +4,7 @@ spec=importlib.util.spec_from_file_location("tg",ROOT/"connectors/telegram/bin/t
 tg=importlib.util.module_from_spec(spec); sys.modules["tg"]=tg; spec.loader.exec_module(tg)
 def read(p): return (ROOT/"connectors/telegram"/p).read_text()
 class T(unittest.TestCase):
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.24")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.38")
  def test_probe_403_old_gateway_falls_back(self):
   orig=tg._file_gateway_config; orig_open=tg._gateway_open
   tg._file_gateway_config=lambda: ("https://x:2096",None,None)
@@ -24,8 +24,8 @@ class T(unittest.TestCase):
   self.assertIn("only when truly necessary or the owner explicitly asks",fb)
   self.assertNotIn("prefer `fetch-send`",skill)
  def test_hook_persian_and_alive_watchman(self):
-  self.assertIn("واچمن دچار مشکل شده",read("SKILL.md"))
+  self.assertIn("never send «هوک نگهبان غیرفعال شد»",read("SKILL.md"))
   self.assertNotIn("watchman failing, hook disabled",read("SKILL.md"))
   src=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
-  self.assertIn('"watchman-alive"',src)
+  self.assertIn('"alive-erroring"',src)
 if __name__=="__main__": unittest.main()

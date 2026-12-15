@@ -6,7 +6,7 @@ OWNER = 111
 
 class TestStage1(V396):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.37")
+        self.assertEqual(tg.VERSION, "3.9.38")
 
     def test_nested_state_lock_no_deadlock(self):
         # status-start called _ledger_complete inside state_lock;
@@ -81,10 +81,16 @@ class TestStage1(V396):
             orig = tg._bot_state_dir
             tg._bot_state_dir = lambda bot: str(pathlib.Path(d) / bot)
             try:
-                a = tg._side_chat_notice("stopped", "update",
-                                         bot="main", pid=42)
-                b = tg._side_chat_notice("started", "update",
-                                         bot="main", pid=43)
+                # Only daily summaries queue; routine events journal.
+                a_id, _ = tg._queue_side_notice(
+                    {"bot": "main", "event": "daily-report", "reason": "daily",
+                     "pid": None, "version": tg.VERSION, "text": "r1",
+                     "report_date": "2026-12-13"})
+                b_id, _ = tg._queue_side_notice(
+                    {"bot": "main", "event": "daily-report", "reason": "daily",
+                     "pid": None, "version": tg.VERSION, "text": "r2",
+                     "report_date": "2026-12-14"})
+                a = {"id": a_id}
                 path = tg._notice_path("main")
                 pathlib.Path(path).write_text("{corrupt")
                 pending = tg._pending_side_notices()
@@ -93,9 +99,11 @@ class TestStage1(V396):
                 self.assertTrue(pending)
                 self.assertEqual(pending[0]["id"], a["id"])
                 # dedupe still knows the recovered notice
-                again = tg._side_chat_notice("stopped", "update",
-                                             bot="main", pid=42)
-                self.assertTrue(again["duplicate"])
+                again_id, again_dup = tg._queue_side_notice(
+                    {"bot": "main", "event": "daily-report", "reason": "daily",
+                     "pid": None, "version": tg.VERSION, "text": "r1",
+                     "report_date": "2026-12-13"})
+                self.assertTrue(again_dup); self.assertEqual(again_id, a_id)
             finally:
                 tg._bot_state_dir = orig
 
@@ -114,9 +122,11 @@ class TestStage1(V396):
             tg._send_watchman_notice = flaky
             outs = []; orig_out = tg.out; tg.out = outs.append
             try:
-                a = tg._side_chat_notice("started", "update",
-                                         bot="file", pid=7)
-                class A: action = "ack"; ids = a["id"]
+                a_id, _ = tg._queue_side_notice(
+                    {"bot": "file", "event": "daily-report", "reason": "daily",
+                     "pid": None, "version": tg.VERSION, "text": "r",
+                     "report_date": "2026-12-14"})
+                class A: action = "ack"; ids = a_id
                 for _ in range(5):
                     tg.cmd_notices(A())
                 self.assertEqual(len(calls),

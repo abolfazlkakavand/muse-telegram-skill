@@ -1,4 +1,4 @@
-"""Final token-burn audit guards (v3.9.37)."""
+"""Final token-burn audit guards (v3.9.38)."""
 import os, unittest
 from test_telegram import tg
 HERE=os.path.dirname(os.path.abspath(__file__)); ROOT=os.path.join(HERE,"..")
@@ -6,9 +6,9 @@ def read(*p):
  with open(os.path.join(ROOT,*p),encoding="utf-8") as fh: return fh.read()
 class TestTokenAudit(unittest.TestCase):
  def test_version(self):
-  self.assertEqual(tg.VERSION,"3.9.37")
-  self.assertIn('GATEWAY_VERSION = "3.9.37"',read("connectors","telegram","bin","file-gateway.py"))
-  self.assertIn('RELAY_VERSION = "3.9.37"',read("connectors","telegram","server-relay","server.js"))
+  self.assertEqual(tg.VERSION,"3.9.38")
+  self.assertIn('GATEWAY_VERSION = "3.9.38"',read("connectors","telegram","bin","file-gateway.py"))
+  self.assertIn('RELAY_VERSION = "3.9.38"',read("connectors","telegram","server-relay","server.js"))
  def test_read_once_and_sections_in_skill(self):
   sk=read("connectors","telegram","SKILL.md")
   self.assertIn("read-once",sk); self.assertIn("reference_sections",sk)
@@ -23,8 +23,8 @@ class TestTokenAudit(unittest.TestCase):
   self.assertEqual(secs,[{"file":"references/tasks.md","offset":1,"limit":15}])
  def test_notice_relay_short_but_separate(self):
   src=read("connectors","telegram","bin","telegram.py")
-  self.assertIn("ONE SEPARATE message",src)
-  self.assertNotIn("Never silent ",src)
+  self.assertIn("Do NOT relay this routine restart notice",src)
+  self.assertIn("09:00 daily restart summary",src)
 if __name__=="__main__": unittest.main()
 class TestTokenAudit2(unittest.TestCase):
  def test_auto_cleared_on_model_touch(self):

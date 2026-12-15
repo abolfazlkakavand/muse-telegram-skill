@@ -71,8 +71,8 @@ class TestCoreFastPathDocs(unittest.TestCase):
         core = read("SKILL.md")
         self.assertLess(core.index("Plain-message fast path"),
                         core.index("Reference routing (non-plain"))
-        self.assertIn("no routing decision beyond this paragraph", core)
-        self.assertIn("Do NOT start a background `watch` on the plain path",
+        self.assertIn("decide in one glance", core)
+        self.assertIn("Never start a background `watch` on the plain path",
                       core)
         # Usage is batched in parallel, never dropped, never serial
         # before the reply or the hold.
@@ -113,14 +113,13 @@ class TestCoreFastPathDocs(unittest.TestCase):
                        "`references/tasks.md`)",
                        "Group replies: public vs private (summary; "
                        "detail in `references/groups.md`)",
-                       "Message effects (summary; detail in "
-                       "`references/commands.md`)",
+                       "Message effects (detail `references/commands.md`)",
                        "Output form (summary; detail in "
                        "`references/commands.md`)"):
             self.assertIn(needle, core, needle)
 
     def test_version_bumped(self):
-        self.assertEqual(tg.VERSION, "3.9.24")
+        self.assertEqual(tg.VERSION, "3.9.38")
 
 
 class TestRotationKeepsInbox(W):
