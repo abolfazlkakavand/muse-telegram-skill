@@ -27,3 +27,7 @@ Daily/explicit update check runs for main AND file bot; notify/install result go
 
 ## Fast transient poll recovery (v3.9.40)
 Transient getUpdates network/5xx errors retry after 1/2/4/8/15/30s (bounded), so a brief network reset recovers under the 60s threshold instead of being stretched by slow backoff into a spurious «Connection is back» notice; a real outage of 60s or more still notifies. 409 Conflict retries after 10/20/30s so a competing long-poll can expire, 429 keeps Telegram's `retry_after`, and fatal-error handling is unchanged. Every recovery logs `outage_recovered` with `duration_s`, `errors`, `error_codes`, `last_error_code` and `error_kinds` (no secrets) for diagnosis.
+
+
+## Explanatory disconnect/connect notices (v3.9.41)
+Every real per-bot disconnect/connect notice explains itself in plain Persian: clear cause, current version, PID, downtime on reconnect when measured, and what recovery did. Update disconnect shows the old version and the target version; update connect shows `from -> to`, current version, downtime, recovery, and a short tidy changelog (bundled `RELEASE_NOTES_FA` for main/manual installs, sanitized release notes for native installs, honest fallback when no notes exist). Manual/`/stop`, auto-recovery, crash, network, sustained 409, webhook, invalid token and Muse restart are distinguished; an unknown cause is stated as unknown, never guessed. Notices stay separate, once, in seq order: side chat first, then Telegram on ack.

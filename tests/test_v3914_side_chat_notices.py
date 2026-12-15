@@ -10,11 +10,11 @@ class T(unittest.TestCase):
   if self.old is None:os.environ.pop("TELEGRAM_SKILL_HOME",None)
   else:os.environ["TELEGRAM_SKILL_HOME"]=self.old
   self.tmp.cleanup()
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.40")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.41")
  def test_notice_install_stop(self):
   n=tg._side_chat_notice("stopped","install",bot="main",pid=123,pending=0)
   self.assertEqual(n["target"],"side_chat");self.assertTrue(n["immediate"]);self.assertFalse(n["suppressed"])
-  for t in ["ربات اصلی (واچمن) قطع شد","دلیل: نصب نسخهٔ جدید","نسخه:","PID:","پیام در انتظار:"]: self.assertIn(t,n["text"])
+  for t in ["ربات اصلی (واچمن) قطع شد","دلیل: نصب نسخهٔ جدید","نسخه فعلی:","PID:","پیام در انتظار:"]: self.assertIn(t,n["text"])
   self.assertLess(len(n["text"]),300)
  def test_notice_failure(self):
   n=tg._side_chat_notice("failed","failure",detail="409 webhook")
