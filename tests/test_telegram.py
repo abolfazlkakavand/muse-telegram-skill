@@ -206,7 +206,8 @@ class Base(unittest.TestCase):
             k: os.environ.get(k)
             for k in ("TELEGRAM_SKILL_HOME", "TELEGRAM_SKILL_FILES_ROOT",
                       "MUSE_TELEGRAM_GLOBAL_LOCK_DIR",
-                      "MUSE_WATCHMAN_LOCK_TOKEN", "MUSE_WATCHMAN_LOCK_FDS")
+                      "MUSE_WATCHMAN_LOCK_TOKEN", "MUSE_WATCHMAN_LOCK_FDS",
+                      "MUSE_TELEGRAM_FAKE_TRANSPORT")
         }
         self._old_open = tg._open
         self._old_dc = tg._dc
@@ -219,6 +220,10 @@ class Base(unittest.TestCase):
         # with (or poll) the live bot.
         os.environ["MUSE_TELEGRAM_GLOBAL_LOCK_DIR"] = os.path.join(
             self.tmp, "locks")
+        # In-process fake transport (_open replaced below): the live-bot
+        # guard allows api() only under this explicit marker, and
+        # detached spawns strip it so no test child can poll live.
+        os.environ["MUSE_TELEGRAM_FAKE_TRANSPORT"] = "1"
         os.environ.pop("MUSE_WATCHMAN_LOCK_TOKEN", None)
         os.environ.pop("MUSE_WATCHMAN_LOCK_FDS", None)
         self.fake = FakeTG()

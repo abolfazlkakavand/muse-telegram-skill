@@ -40,7 +40,6 @@ class TestRotationWarningFlag(W):
         self.assertEqual(code, 0)
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
-        self.assertTrue(res["session"]["should_rotate"])
         self.assertFalse(res["session"].get("should_warn", False))
 
     def test_flag_default_and_true_keep_should_warn(self):

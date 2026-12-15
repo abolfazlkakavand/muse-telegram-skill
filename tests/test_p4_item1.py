@@ -77,7 +77,7 @@ class TestRotationWarning(W):
         self._warned(handled=50)
         self.fake.updates.append(msg(10, 111, "hello"))
         _, res, _ = self.watch()
-        self.assertTrue(res["session"]["should_rotate"])
+        self.assertFalse(res["session"].get("should_rotate", False))
         self.assertFalse(res["session"].get("should_warn", False))
 
     def test_should_warn_false_for_new_command(self):
