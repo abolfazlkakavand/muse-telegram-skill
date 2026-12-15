@@ -97,13 +97,13 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.43"
+VERSION = "3.9.44"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
-    "3.9.43": [
+    "3.9.44": [
         "واچمن در خطاهای تلگرام و شبکه دیگر خارج نمی‌شود و همان پروسس با فاصلهٔ امن دوباره وصل می‌شود",
         "شروع واچمن دیگر به پاسخ getMe وابسته نیست تا ریست شبکه آن را از کار نیندازد",
         "نگهبان بعد از کرش یا ری‌استارت محیط سریع‌تر و حتی با پیام در انتظار واچمن را برمی‌گرداند",
@@ -10697,7 +10697,7 @@ def _poll_error_kind(code):
 def _poll_error_backoff(errors, code, retry_after=None, fatal_kind=None):
     """Seconds to wait before the next getUpdates after `errors`.
 
-    The watchman stays alive for every API failure (v3.9.43): exiting
+    The watchman stays alive for every API failure (v3.9.44): exiting
     handed recovery to the hook's spawn backoff and could turn a
     transient fault into a 15-minute outage. Permanent-looking kinds
     retry sparsely in-process and recover by themselves when fixed.
@@ -14165,7 +14165,8 @@ def _credential_fingerprint():
             names.append(credential)
         if _url:
             names.append("gateway:" + _url)
-    names.extend(CRED_NAMES)
+    if BOT_NAME != "file":
+        names.extend(CRED_NAMES)
     parts = []
     try:
         dc = helper()
@@ -14188,13 +14189,15 @@ def _credential_fingerprint():
     # Generic credential NAMES are not identity: every install shares
     # them, so they would fence unrelated bots together (and, worse,
     # differ from a live fingerprint identity and bypass its fence).
-    return "|".join(parts) or None
+    if not parts:
+        return None
+    return "fp:" + hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
 def _bot_lock_identity():
     """Stable identity of THIS bot for the global getUpdates fence.
 
-    No network call belongs on the startup path (v3.9.43): the old
+    No network call belongs on the startup path (v3.9.44): the old
     getMe gate meant a brief network/proxy reset during environment
     restart or self-restart made the new watchman exit, after which
     hook spawn backoff could stretch the outage to minutes. Identity
@@ -15220,7 +15223,7 @@ def cmd_watch(a):
                     _touch(spath("watchman.heartbeat"))
                     return
                 # Optional housekeeping must never delay or kill the
-                # poll loop. Before v3.9.43 every loop synchronously
+                # poll loop. Before v3.9.44 every loop synchronously
                 # loaded/saved state for polls, update check, panel
                 # (relay request up to 5s) and spool before getUpdates;
                 # a slow relay/state lock therefore looked like a
@@ -15366,7 +15369,7 @@ def cmd_watch(a):
                     fatal_kind = "max-errors"
                 if fatal and fatal_kind != fatal_kind_seen:
                     # Permanent-looking is a classification, not an
-                    # exit (v3.9.43). Exiting used to hand recovery to
+                    # exit (v3.9.44). Exiting used to hand recovery to
                     # hook spawn backoff (up to 15 min) and churn the
                     # global lock; staying alive retries sparsely and
                     # recovers the moment the cause is fixed.
@@ -16059,7 +16062,7 @@ def _decide_hook(now, dry, reset):
                 continue
         if info["pending"]:
             # A delivered message needs the model, but pending must
-            # never block polling recovery: before v3.9.43 the hook
+            # never block polling recovery: before v3.9.44 the hook
             # woke the model and spawned nothing, so if the side chat
             # was busy/down the bot stayed disconnected indefinitely
             # and newer messages were not even fetched. Spawn below
