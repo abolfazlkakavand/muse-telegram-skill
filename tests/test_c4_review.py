@@ -23,7 +23,7 @@ class TestPhaseCDocsAgree(unittest.TestCase):
         self.security = read("SECURITY.md")
 
     def test_settings_commands_security_md_forbids_are_forbidden_in_skill_md_too(self):
-        rule = re.search(r"(?m)^3\. Run `pair` only when.*$", self.skill).group(0)
+        rule = re.search(r"(?m)^3\. Run `pair`/`pair-link` only when.*$", self.skill).group(0)
         for cmd in ("revoke", "config set", "groupmode", "webhook-delete",
                     "memory write"):
             self.assertIn(cmd, rule)

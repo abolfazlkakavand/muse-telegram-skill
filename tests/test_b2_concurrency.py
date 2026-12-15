@@ -107,18 +107,19 @@ class TestHookScriptFixes(unittest.TestCase):              # items 14, 33
         self.assertNotIn("hsurr:secret:tok", out_all)
         self.assertNotIn("AAH0123456789", out_all)
 
-    def test_disable_and_wake_calls_disable_after_run_and_wake(self):
-        # Seed hook state at circuit-breaker limit
+    def test_hook_never_disables_itself(self):
+        # Legacy circuit-breaker state must not disable the hook or
+        # wake the model for a routine recovery.
         hdir = os.path.join(self.env["TELEGRAM_SKILL_HOME"], "hook")
         os.makedirs(hdir, exist_ok=True)
         now = time.time()
         with open(os.path.join(hdir, "state.json"), "w") as fh:
-            json.dump({"restarts": [now - 60 * i for i in range(1, 7)],
-                       "failures": 0, "last_wake": 0}, fh)
-        lines, r = self.run_hook()
+            json.dump({"restarts": [now - 60 * i for i in range(1, 20)],
+                       "failures": 99, "last_wake": now - 1000}, fh)
+        lines, r = run_hook_lines = self.run_hook()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("DISABLE", lines)
-        self.assertTrue(lines[-1].startswith("WAKE circuit-breaker-limit"), lines)
+        self.assertNotIn("DISABLE", lines)
+        self.assertTrue(lines[-1].startswith("SILENT"), lines)
 
 
 class TestConcurrencyAndSignals(W):                        # items 15, 24, 33
@@ -200,8 +201,9 @@ class TestConcurrencyAndSignals(W):                        # items 15, 24, 33
 
     def test_decide_hook_resets_last_wake_and_failures_on_stopped_and_rotating(self):
         now = 1_700_000_000.0
-        self.hb(500, now)
-        self.assertEqual(tg.decide_hook(now, False)["action"], "wake")
+        self.pair(); self.hb(500, now)
+        with mock.patch.object(tg, "_spawn_watchman", return_value=(123, "started")):
+            self.assertEqual(tg.decide_hook(now, False)["reason"], "watchman-recovered")
         # Intentionally stopped clears last_wake and failures
         tg._write_text(tg.spath("watchman.stopped"), "now")
         self.assertEqual(tg.decide_hook(now + 200, False)["reason"], "intentionally-stopped")
@@ -209,8 +211,10 @@ class TestConcurrencyAndSignals(W):                        # items 15, 24, 33
         self.assertEqual((hs["last_wake"], hs["failures"]), (0, 0))
         os.unlink(tg.spath("watchman.stopped"))
 
-        # Wake again, then rotate -> clears last_wake and failures
-        self.assertEqual(tg.decide_hook(now + 300, False)["action"], "wake")
+        # Recover again, then rotate -> silent, no failures
+        os.unlink(tg.spath("watchman.heartbeat")); self.hb(500, now + 300)
+        with mock.patch.object(tg, "_spawn_watchman", return_value=(124, "started")):
+            self.assertEqual(tg.decide_hook(now + 300, False)["reason"], "watchman-recovered")
         self.put_state(session={"id": "x", "started": "", "handled": 0,
                                 "rotating_until": now + 600})
         self.assertEqual(tg.decide_hook(now + 500, False)["reason"], "rotating")

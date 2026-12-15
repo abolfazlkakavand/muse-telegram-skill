@@ -184,18 +184,21 @@ class TestPollAndPairWait(W):                              # 3, 13, 23, 29
 
 class TestOutage(W):                                       # 37, 40, 41
     def test_hook_leaves_an_alive_but_erroring_watchman_alone(self):
-        self.run_cli("config", "set", "max_errors", "5")
+        self.pair(); self.run_cli("config", "set", "max_errors", "5")
         self.fake.fail["getUpdates"] = [(502, ERR)] * 3
         self.watch(5)
         self.assertTrue(os.path.exists(tg.spath("watchman.alive")))
         now = tg.time.time()
         self.hb(500, now)                                    # no clean batch for a while
         tg._touch(tg.spath("watchman.alive"))
-        with mock.patch.object(tg, "_watch_pid", return_value=4242):
+        tg._write_json_file(tg.spath("health.json"),
+                            {"consecutive_errors": 3, "retrying": True,
+                             "last_error": "502"})
+        with mock.patch.object(tg, "_watch_pid_in", return_value=4242):
             r = tg.decide_hook(now, True)
         self.assertEqual((r["action"], r["reason"]), ("silent", "alive-erroring"))
-        r = tg.decide_hook(now, True)                        # process gone: normal logic
-        self.assertEqual(r["action"], "wake")
+        r = tg.decide_hook(now, True)                        # process gone: dry-run backoff, no wake
+        self.assertEqual((r["action"], r["reason"]), ("silent", "recovery-backoff"))
 
     def test_non_json_200_is_a_clean_error_not_a_traceback(self):
         with mock.patch.object(tg, "_read_json", side_effect=ValueError("<html>")):

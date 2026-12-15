@@ -169,11 +169,18 @@ class TestHookScript(unittest.TestCase):
                            text=True, timeout=30)
         return r.stdout.strip().splitlines()[-1], r
 
-    def test_stale_wakes_fresh_is_silent_stop_is_silent(self):
-        self.assertEqual(self.run_hook()[0], "WAKE watchman-stale")
+    def test_stale_recovers_silently_fresh_and_stop_are_silent(self):
+        state = os.path.join(self.env["TELEGRAM_SKILL_HOME"], "state.json")
+        with open(state, "w") as fh:
+            json.dump({"allowed_chats": [111], "owners": [111],
+                       "config": {}, "delivered": {},
+                       "session": {"rotating_until": 0}}, fh)
+        # Dead watchman: hook respawns it detached (here it exits on the
+        # fake credential, so backoff) — silent either way, never wake.
+        self.assertTrue(self.run_hook()[0].startswith("SILENT"))
         hb = os.path.join(self.env["TELEGRAM_SKILL_HOME"], "watchman.heartbeat")
         open(hb, "a").close()
-        self.assertEqual(self.run_hook()[0], "SILENT heartbeat-fresh")
+        self.assertTrue(self.run_hook()[0].startswith("SILENT"))
         open(os.path.join(self.env["TELEGRAM_SKILL_HOME"], "watchman.stopped"), "w").close()
         self.assertEqual(self.run_hook()[0], "SILENT intentionally-stopped")
 

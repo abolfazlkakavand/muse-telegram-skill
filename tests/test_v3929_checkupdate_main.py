@@ -1,4 +1,4 @@
-"""v3.9.37: /checkupdate must not trust a stale GitHub Release.
+"""v3.9.38: /checkupdate must not trust a stale GitHub Release.
 
 Tester bug: installed 3.9.8, latest Release 3.9.6, main already
 3.9.28 — the bot said "ahead, nothing to install". The check now
@@ -25,22 +25,22 @@ def candidate(version, source):
 
 class TestCheckupdateMain(Base):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.37")
+        self.assertEqual(tg.VERSION, "3.9.38")
 
     def test_main_newer_than_stale_release_wins(self):
         with mock.patch.object(tg, "_fetch_main_branch_update",
-                               return_value=candidate("3.9.37", "main")), \
+                               return_value=candidate("3.9.38", "main")), \
              mock.patch.object(tg, "_fetch_latest_github_release",
                                return_value=candidate("3.9.6", "release")):
             got = tg._fetch_latest_release()
-        self.assertEqual(got["version"], "3.9.37")
+        self.assertEqual(got["version"], "3.9.38")
         self.assertEqual(got["source"], "main")
 
     def test_equal_versions_prefer_release_and_one_failure_is_ok(self):
         with mock.patch.object(tg, "_fetch_main_branch_update",
-                               return_value=candidate("3.9.37", "main")), \
+                               return_value=candidate("3.9.38", "main")), \
              mock.patch.object(tg, "_fetch_latest_github_release",
-                               return_value=candidate("3.9.37", "release")):
+                               return_value=candidate("3.9.38", "release")):
             self.assertEqual(tg._fetch_latest_release()["source"], "release")
         with mock.patch.object(tg, "_fetch_main_branch_update",
                                side_effect=tg.CliError("down", 1)), \
@@ -50,12 +50,12 @@ class TestCheckupdateMain(Base):
 
     def test_main_fetch_pins_checked_commit(self):
         skill = base64.b64encode(
-            "## Maturity\n🧪 Draft, v3.9.37. \n".encode()).decode()
+            "## Maturity\n🧪 Draft, v3.9.38. \n".encode()).decode()
         payloads = [json.dumps({"commit": {"sha": SHA}}).encode(),
                     json.dumps({"content": skill}).encode()]
         with mock.patch.object(tg, "_github_get", side_effect=payloads) as get:
             got = tg._fetch_main_branch_update()
-        self.assertEqual(got["version"], "3.9.37")
+        self.assertEqual(got["version"], "3.9.38")
         self.assertEqual(got["commit_sha"], SHA)
         self.assertTrue(got["zipball_url"].endswith("/zipball/" + SHA))
         self.assertIn("ref=" + SHA, get.call_args_list[1].args[0])
@@ -66,20 +66,20 @@ class TestCheckupdateMain(Base):
         self.pair(OWNER)
         with mock.patch.object(tg, "_installed_skill_version", return_value="3.9.8"), \
              mock.patch.object(tg, "_fetch_main_branch_update",
-                               return_value=candidate("3.9.37", "main")), \
+                               return_value=candidate("3.9.38", "main")), \
              mock.patch.object(tg, "_fetch_latest_github_release",
                                return_value=candidate("3.9.6", "release")):
             report = tg._update_check(notify=True, force=True, explicit=True)
         self.assertTrue(report["ok"], report)
         self.assertTrue(report["update_available"], report)
-        self.assertEqual(report["latest_version"], "3.9.37")
+        self.assertEqual(report["latest_version"], "3.9.38")
         self.assertEqual(report["latest_source"], "main")
         self.assertTrue(report["notified"], report)
         st = tg.load_state()
         pend = st["update"]["pending"]
-        self.assertEqual(pend["version"], "3.9.37")
+        self.assertEqual(pend["version"], "3.9.38")
         self.assertEqual(pend["stage"], "notified")  # not installed
         notify = [b for m, b, _ in self.fake.calls
                   if m == "sendRichMessage"
-                  and "3.9.37" in b["rich_message"]["markdown"]]
+                  and "3.9.38" in b["rich_message"]["markdown"]]
         self.assertEqual(len(notify), 1)

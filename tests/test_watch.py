@@ -201,37 +201,53 @@ class TestWatch(W):
 class TestHook(W):
     NOW = 1_700_000_000.0
 
-    def test_fresh_is_silent_and_resets_failures(self):
+    def setUp(self):
+        super().setUp(); self.pair()
+
+    def test_fresh_is_silent(self):
         self.hb(10, self.NOW)
-        r = tg.decide_hook(self.NOW, False)
+        with mock.patch.object(tg, "_watch_pid_in", return_value=123):
+            r = tg.decide_hook(self.NOW, False)
         self.assertEqual((r["action"], r["reason"]), ("silent", "heartbeat-fresh"))
 
-    def test_stale_wakes_then_cooldown_then_two_failures_trip(self):
+    def test_dead_watchman_respawned_silently_no_disable(self):
         self.hb(500, self.NOW)
-        self.assertEqual(tg.decide_hook(self.NOW, False)["action"], "wake")
-        self.assertEqual(tg.decide_hook(self.NOW + 60, False)["reason"], "restart-cooldown")
-        self.assertEqual(tg.decide_hook(self.NOW + 200, False)["action"], "wake")
-        r = tg.decide_hook(self.NOW + 400, False)
-        self.assertEqual((r["action"], r["reason"]), ("disable_and_wake", "two-restart-failures"))
+        with mock.patch.object(tg, "_spawn_watchman", return_value=(456, "started")) as spawn:
+            r = tg.decide_hook(self.NOW, False)
+        spawn.assert_called_once_with("main", wait_s=12)
+        self.assertEqual((r["action"], r["reason"]), ("silent", "watchman-recovered"))
+        self.assertEqual(tg._load_restart_journal()[-1]["event"], "recovered")
 
-    def test_recovery_clears_failure_tracking(self):
+    def test_repeated_failure_backoff_never_disables(self):
         self.hb(500, self.NOW)
-        tg.decide_hook(self.NOW, False)
-        self.hb(5, self.NOW + 100)
-        tg.decide_hook(self.NOW + 100, False)
-        hs = tg._read_json_file(os.path.join(tg.spath("hook"), "state.json"), {})
-        self.assertEqual((hs["failures"], hs["last_wake"]), (0, 0))
-        self.hb(500, self.NOW + 1000)
-        self.assertEqual(tg.decide_hook(self.NOW + 1000, False)["action"], "wake")
+        with mock.patch.object(tg, "_spawn_watchman", return_value=(None, "failed")):
+            r1 = tg.decide_hook(self.NOW, False)
+            r2 = tg.decide_hook(self.NOW + 30, False)
+            r3 = tg.decide_hook(self.NOW + 61, False)
+        self.assertEqual(r1["reason"], "recovery-backoff")
+        self.assertEqual(r2["reason"], "recovery-backoff")
+        self.assertEqual(r3["reason"], "recovery-backoff")
+        self.assertNotIn("disable", json.dumps([r1, r2, r3]))
 
-    def test_restart_limit_trips_breaker(self):
+    def test_old_circuit_state_does_not_disable(self):
         os.makedirs(tg.spath("hook"), exist_ok=True)
         tg._write_json_file(os.path.join(tg.spath("hook"), "state.json"), {
-            "restarts": [self.NOW - 100 * i for i in range(1, 7)],
-            "failures": 0, "last_wake": 0})
+            "restarts": [self.NOW - 60 * i for i in range(1, 20)],
+            "failures": 99, "last_wake": self.NOW - 1000})
         self.hb(500, self.NOW)
-        r = tg.decide_hook(self.NOW, False)
-        self.assertEqual((r["action"], r["reason"]), ("disable_and_wake", "circuit-breaker-limit"))
+        with mock.patch.object(tg, "_spawn_watchman", return_value=(789, "started")):
+            r = tg.decide_hook(self.NOW, False)
+        self.assertEqual((r["action"], r["reason"]), ("silent", "watchman-recovered"))
+
+    def test_pending_wakes_sparingly(self):
+        self.put_state(delivered={"10": {"n": 1, "until": 0}})
+        self.hb(500, self.NOW)
+        with mock.patch.object(tg, "_spawn_watchman") as spawn:
+            r1 = tg.decide_hook(self.NOW, False)
+            r2 = tg.decide_hook(self.NOW + 60, False)
+        spawn.assert_not_called()
+        self.assertEqual((r1["action"], r1["reason"]), ("wake", "watchman-pending"))
+        self.assertEqual(r2["reason"], "pending-wake-cooldown")
 
     def test_rotating_and_dry_run_and_reset(self):
         self.put_state(session={"id": "x", "started": "", "handled": 0,
@@ -242,7 +258,8 @@ class TestHook(W):
         tg.decide_hook(self.NOW, True)
         hs = tg._read_json_file(os.path.join(tg.spath("hook"), "state.json"), {})
         self.assertEqual(hs, {})
-        tg.decide_hook(self.NOW, False)
+        with mock.patch.object(tg, "_spawn_watchman", return_value=(321, "started")):
+            tg.decide_hook(self.NOW, False)
         self.assertEqual(tg.decide_hook(self.NOW, False, reset=True)["action"], "reset")
 
     def test_cli_hook_check_prints_decision(self):

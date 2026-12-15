@@ -181,7 +181,7 @@ class TestV310Leftovers(W):                                # item 21
 
     def test_hook_lock_serializes_concurrent_decide_hook_calls(self):
         now = 1_700_000_000.0
-        self.hb(500, now)
+        self.pair(); self.hb(500, now)
         results = []
 
         def worker(i):
@@ -192,7 +192,7 @@ class TestV310Leftovers(W):                                # item 21
             t.start()
         for t in threads:
             t.join()
-        self.assertEqual(results.count("wake"), 1)
+        self.assertEqual(results.count("silent"), 6)
         hs = tg._read_json_file(os.path.join(tg.spath("hook"), "state.json"), {})
         self.assertEqual(len(hs["restarts"]), 1)
 

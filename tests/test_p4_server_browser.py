@@ -612,7 +612,7 @@ class TestOpenmebrowserNative(W):
         self.assertEqual(code, 0)
         self.assertEqual(res["event"], "idle")
         self.assertIsNone(self._sent_button_url())
-        self.assertTrue(any("مرورگری باز نیست" in (s.get("text") or "")
+        self.assertTrue(any("تنظیم نشده" in (s.get("text") or "")
                             for s in self.fake.sent))
 
     def test_openmebrowser_in_a_group_is_ignored(self):
@@ -719,7 +719,7 @@ class TestClosemebrowserNative(W):
         self.assertEqual(code, 0)
         self.assertEqual(res["event"], "idle")
         self.assertFalse(any("/close" in p for _, p, _, _ in _RelayHandler.seen))
-        self.assertTrue(any("مرورگری باز نیست" in (s.get("text") or "")
+        self.assertTrue(any("تنظیم نشده" in (s.get("text") or "")
                             for s in self.fake.sent))
 
     def test_close_when_relay_says_404_clears_state_anyway(self):

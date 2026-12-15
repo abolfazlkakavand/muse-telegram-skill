@@ -472,7 +472,7 @@ class TestNativeRouting(W):
         code, res = self._tap("/openmebrowser")
         self.assertEqual(code, 0)
         self.assertIsNone(self._sent_button_url())
-        self.assertTrue(any("باز نیست" in t for t in self._sent_texts()))
+        self.assertTrue(any("تنظیم نشده" in t or "باز نیست" in t for t in self._sent_texts()))
 
     def test_notte_shot_close_wakes_muse_and_keeps_the_record(self):
         # Row 79: the watchman cannot stop a Notte session, so the
@@ -504,7 +504,7 @@ class TestNativeRouting(W):
                      "--notte-mode", "shot")
         code, res = self._tap("/closemebrowser")
         self.assertEqual(code, 0)
-        self.assertTrue(any("چیزی برای بستن نیست" in t
+        self.assertTrue(any("تنظیم نشده" in t or "چیزی برای بستن نیست" in t
                             for t in self._sent_texts()))
 
     def _sent_button_text(self):
@@ -680,7 +680,7 @@ class TestRename(W):
         # live-mode "When" line — never as a button or label.
         self.assertNotIn("🌐 مرورگر روی سرور خودت", skill)
         code = read("connectors", "telegram", "bin", "telegram.py")
-        self.assertNotIn("مرورگر زنده", code)
+        self.assertNotIn("🌐 مرورگر زنده", code)
         self.assertNotIn("مرورگر روی سرور خودت", code)
         guide = read("connectors", "telegram", "docs",
                      "server-browser-setup.md")

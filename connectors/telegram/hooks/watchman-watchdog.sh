@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Watchdog hook for the Telegram watchman (Muse hook runtime).
 # All decisions live in `telegram.py hook-check` (unit-tested). This file only
-# maps its answer to the runtime functions: log, silent, wake, disable_after_run.
+# maps its answer to log/silent/wake. It never disables itself: recovery
+# retries forever with backoff inside telegram.py hook-check.
 # Install: copy to ~/hooks/scripts/ and replace __SKILL_DIR__ on the SKILL_DIR
 # line with the absolute path of this skill (see "Telegram mode ON" in SKILL.md).
 set -euo pipefail
@@ -27,7 +28,7 @@ print(json.dumps({"stderr": raw} if raw else {}))' 2>/dev/null || echo '{}'
 }
 
 # Configuration or runtime problems must not be silent, and must not burn
-# tokens either: wake at most once per hour (always visible in a dry run).
+# tokens either: wake at most once per day (always visible in a dry run).
 alert() {
   local reason="$1" details="${2-}" f="$HOOK_STATE/telegram-hook-alert" now last=0
   # Not "${2:-{}}": bash ends that expansion at the first "}", which leaves a
@@ -44,7 +45,7 @@ alert() {
   case "$last" in
     ''|*[!0-9]*) last=0 ;;
   esac
-  if [ $((now - last)) -ge 3600 ]; then
+  if [ $((now - last)) -ge 86400 ]; then
     mkdir -p "$HOOK_STATE"
     chmod 700 "$HOOK_STATE" 2>/dev/null || true
     (umask 077 && printf '%s\n' "$now" > "$f")
@@ -88,6 +89,8 @@ log "$REASON" "$DETAILS"
 
 case "$ACTION" in
   wake) wake "$REASON" "$DETAILS" ;;
-  disable_and_wake) disable_after_run; wake "$REASON" "$DETAILS" ;;
+  # Legacy actions from an older telegram.py must never disable the
+  # watchdog; treat them as a wake so recovery instructions run.
+  disable_and_wake) wake "$REASON" "$DETAILS" ;;
   *) silent "$REASON" "$DETAILS" ;;
 esac
