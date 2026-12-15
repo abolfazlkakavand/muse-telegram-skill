@@ -97,14 +97,14 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.48"
+VERSION = "3.9.49"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
-    "3.9.48": [
-        "واچمن هم‌زمان با جواب دوباره شروع می‌شود تا پیام بعدی پشت شروع دوباره و بررسی مصرف صف نشود",
+    "3.9.49": [
+        "واچمن هم‌زمان با جواب دوباره شروع می‌شود و نگهبان هنگام نصب مالکیت چت را نمی‌دزدد تا پیام بعدی معطل نشود",
         "هوک برای پیام تحویل‌شدهٔ واچمن چت بیدارباش تکراری نمی‌سازد و پیام بعدی را کند نمی‌کند",
         "بعد از جواب تلگرام پیام اضافهٔ «جواب داده شد» در سایدچت نمی‌آید",
         "بررسی مصرف فقط وقتی لازم است انجام می‌شود تا توکن و زمان نوبت کمتر شود",
@@ -16245,8 +16245,10 @@ def _decide_hook(now, dry, reset):
                 info["pid"] = None
             else:
                 continue
-        if info["pending"] and info.get("heartbeat_age") is not None \
-                and float(info["heartbeat_age"]) < HOOK_ATTACHED_GRACE_SECONDS:
+        if info.get("heartbeat_age") is not None and (
+                float(info["heartbeat_age"]) < HOOK_ATTACHED_GRACE_SECONDS
+                if info["pending"] else
+                float(info["heartbeat_age"]) < 90):
             # Attached-watchman grace: a watchman exits when it
             # delivers; the side-chat model owns the immediate
             # foreground/background restart. Detached-spawning here
@@ -16254,6 +16256,8 @@ def _decide_hook(now, dry, reset):
             # waited for the 30s hook + pending cooldown. Wake for
             # the message below; only self-heal detached if the
             # model has not restarted polling within the grace.
+            # No pending (handoff/update): 90s, so hook never steals
+            # attached ownership while side chat restarts watches.
             backoff.append(bot)
             continue
         if not bs.get("down_since"):

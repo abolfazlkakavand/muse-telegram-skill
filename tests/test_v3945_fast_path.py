@@ -1,4 +1,4 @@
-"""v3.9.48: greeting fast path must not wait on notices/hook."""
+"""v3.9.49: greeting fast path must not wait on notices/hook."""
 import importlib.util,json,os,pathlib,tempfile,unittest
 from unittest import mock
 ROOT=pathlib.Path(__file__).parents[1]
@@ -15,7 +15,7 @@ class T(unittest.TestCase):
   d=pathlib.Path(tg._bot_state_dir(bot));d.mkdir(parents=True,exist_ok=True)
   st={"allowed_chats":[111],"owners":[111],"bot_id":12345,"config":{"timezone":"Asia/Tehran"},"delivered":({"1":{"msg":{},"delivered_at":delivered_at,"arrived_at":delivered_at}} if pending else {}),"session":{}}
   (d/"state.json").write_text(json.dumps(st));return d
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.48");self.assertIn("3.9.48",tg.RELEASE_NOTES_FA)
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.49");self.assertIn("3.9.49",tg.RELEASE_NOTES_FA)
  def test_notices_do_not_ride_message_wake(self):
   self.assertNotIn('body["pending_side_notices"] = _pend_notices',SRC)
   self.assertNotIn("Also relay each pending disconnect/connect",SRC)
@@ -28,7 +28,7 @@ class T(unittest.TestCase):
   with mock.patch.object(tg,"_spawn_watchman",return_value=(2222,"started")) as spawn:
    r=tg.decide_hook(now,False)
   self.assertEqual(r["reason"],"watchman-pending")
-  self.assertEqual([c.args[0] for c in spawn.call_args_list],["file"])  # main attached grace
+  self.assertEqual([c.args[0] for c in spawn.call_args_list],[])  # attached grace, no steal
   # same ids within cooldown silent, new id wakes immediately
   r2=tg.decide_hook(now+30,False);self.assertEqual(r2["reason"],"pending-wake-cooldown")
   st=json.loads((pathlib.Path(tg._bot_state_dir("main"))/"state.json").read_text());st["delivered"]["2"]={"msg":{},"delivered_at":now+31};(pathlib.Path(tg._bot_state_dir("main"))/"state.json").write_text(json.dumps(st))
