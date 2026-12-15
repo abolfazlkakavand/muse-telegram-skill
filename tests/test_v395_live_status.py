@@ -102,7 +102,7 @@ class TestWorkWake(V395):
     def test_download_message_is_work_not_plain(self):
         res = self.deliver(
             "اینو دانلود کن https://example.com/app.apk و بفرست")
-        self.assertNotIn("PLAIN fast path", res["next"])
+        self.assertNotIn("PLAIN: python3 -S", res["next"])
         self.assertEqual(res.get("read_references"),
                          ["references/tasks.md"])
         self.assertIn("WORK, not plain", res["next"])
@@ -115,7 +115,7 @@ class TestWorkWake(V395):
 
     def test_plain_greeting_stays_plain(self):
         res = self.deliver("سلام")
-        self.assertIn("PLAIN fast path", res["next"])
+        self.assertIn("PLAIN: python3 -S", res["next"])
         self.assertNotIn("read_references", res)
 
 
@@ -232,10 +232,10 @@ class TestAckAutoDelete(V395):
 
 class TestDocsAndVersion(unittest.TestCase):
     def test_version_bumped_both(self):
-        self.assertEqual(tg.VERSION, "3.9.52")
-        self.assertIn('RELAY_VERSION = "3.9.52"',
+        self.assertEqual(tg.VERSION, "3.9.53")
+        self.assertIn('RELAY_VERSION = "3.9.53"',
                       read("server-relay", "server.js"))
-        self.assertIn("v3.9.52", read("SKILL.md"))
+        self.assertIn("v3.9.53", read("SKILL.md"))
 
     def test_docs_carry_work_rule(self):
         core = read("SKILL.md")

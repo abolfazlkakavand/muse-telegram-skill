@@ -24,7 +24,7 @@ class TestUsageRecord(Base):
         self.assertEqual(blank, {"weekly_pct": None, "weekly_reset": None,
                                  "weekly_alerted": 0, "token_pct": None,
                                  "tokens_left": None, "token_alerted": 0,
-                                 "weekly_exhausted": False})
+                                 "weekly_exhausted": False, "checked_at": None})
         self.assertEqual(tg._normalize_state({})["usage"], blank)
         bad = tg._normalize_state({"usage": {
             "weekly_pct": 101, "weekly_reset": 5, "weekly_alerted": -1,

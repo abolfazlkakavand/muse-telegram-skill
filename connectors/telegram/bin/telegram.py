@@ -58,7 +58,6 @@ Exit codes: 0 ok, 1 Telegram/network error, 2 usage, 3 confirmation required,
 """
 from __future__ import annotations
 
-import argparse
 import copy
 import hashlib
 import hmac
@@ -97,12 +96,17 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.52"
+VERSION = "3.9.53"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.53": [
+        "نشان تایپینگ همان لحظهٔ رسیدن پیام و بدون ساخت پروسس تازه فرستاده می‌شود",
+        "ارسال جواب و شروع دوبارهٔ واچمن با مسیر سریع‌تر و بدون ساخت parser کامل انجام می‌شود",
+        "پیام بیدارباش ساده کوتاه‌تر شد تا جواب سریع‌تر ساخته شود",
+    ],
     "3.9.52": [
         "واچمن هم‌زمان با جواب دوباره شروع می‌شود و نگهبان هنگام نصب مالکیت چت را نمی‌دزدد تا پیام بعدی معطل نشود",
         "هوک برای پیام تحویل‌شدهٔ واچمن چت بیدارباش تکراری نمی‌سازد و پیام بعدی را کند نمی‌کند",
@@ -996,7 +1000,7 @@ def _begin_watchman_self_restart(new_version):
         [VERSION, str(new_version), str(stopped.get("id") or "")])
     log_event("watch_self_restart", pid=os.getpid(),
               from_version=VERSION, to_version=new_version)
-    os.execv(sys.executable, [sys.executable, script] + sys.argv[1:])
+    os.execv(sys.executable, [sys.executable, "-S", script] + sys.argv[1:])
 
 def _finish_watchman_self_restart():
     """New process after _begin_watchman_self_restart.
@@ -1391,11 +1395,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise CliError("unexpected redirect refused", 1)
 
 
-_opener = urllib.request.build_opener(_NoRedirect)
+_opener = None
 
 
 def _open(req, timeout):
     """Single network choke point (tests replace it)."""
+    global _opener
+    if _opener is None:
+        _opener = urllib.request.build_opener(_NoRedirect)
     return _opener.open(req, timeout=timeout)
 
 
@@ -13833,6 +13840,59 @@ def _native_checkupdate(cid):
               notified=bool(report.get("notified")))
 
 
+def _fire_typing_now(updates):
+    """Send typing at raw receipt, before inbox/state/model wake.
+
+    The old plain path spawned a fresh Python CLI after _apply and
+    _effects; interpreter + 20k-line parse cost ~0.5-1s on the shared
+    VM, exactly the typing delay the owner saw. Forking the already
+    loaded watchman costs milliseconds and the child only makes the
+    one API call. It closes inherited fds first so it can never hold
+    the getUpdates fence after the parent delivers and exits.
+    """
+    try:
+        st = _read_json_file(os.path.join(state_dir(), "state.json"), {})
+        if (st.get("config") or {}).get("ack", "typing") != "typing":
+            return
+        owners = {x for x in (st.get("owners") or []) if _is_int(x)}
+        allowed = {x for x in (st.get("allowed_chats") or []) if _is_int(x)}
+        chats = []
+        for u in updates or []:
+            m = u.get("message") if isinstance(u, dict) else None
+            if not isinstance(m, dict):
+                continue
+            chat = m.get("chat") or {}
+            sender = m.get("from") or {}
+            cid = chat.get("id")
+            if (chat.get("type") == "private" and _is_int(cid)
+                    and cid in allowed and sender.get("id") in owners
+                    and cid not in chats):
+                chats.append(cid)
+        for cid in chats:
+            if hasattr(os, "fork"):
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.closerange(3, 1024)
+                    except Exception:
+                        pass
+                    try:
+                        api("sendChatAction",
+                            {"chat_id": cid, "action": "typing"},
+                            retry=False, timeout=2.0)
+                    except Exception:
+                        pass
+                    os._exit(0)
+            else:
+                threading.Thread(
+                    target=lambda: api(
+                        "sendChatAction",
+                        {"chat_id": cid, "action": "typing"},
+                        retry=False, timeout=2.0),
+                    daemon=True).start()
+    except Exception:
+        pass
+
 def _effects(fresh, natives, dropped, paired, ack_mode):
     """Side effects that need no model. Returns True when /stop was received."""
     stop = False
@@ -14202,19 +14262,9 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
     if not stop and ack_mode != "none":
         for cid in sorted({m["chat_id"] for m in fresh}):
             if _plain_owner:
-                # Owner wants the typing indicator back, but it must
-                # not delay the wake: fire it in a detached child
-                # (same bot) and deliver immediately.
-                try:
-                    _argv = [sys.executable, os.path.abspath(__file__)]
-                    if BOT_NAME == "file":
-                        _argv += ["--bot", "file"]
-                    _argv += ["typing", "--chat-id", str(cid)]
-                    subprocess.Popen(_argv, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL,
-                                     start_new_session=True)
-                except Exception:
-                    pass
+                # Typing was already fired at raw receipt by
+                # _fire_typing_now; a second send only adds load.
+                pass
             else:
                 try:
                     api("sendChatAction", {"chat_id": cid, "action": "typing"}, retry=False, timeout=2.0)
@@ -14705,7 +14755,6 @@ def _deliver():
             at = d.get("arrived_at")
             if _is_num(at):
                 arr_durations.append(round(now - at, 2))
-        save_state(st)
     limit = cfg(st, "rotate_after")
     ids = sorted(m["update_id"] for m in due)
     arg = ",".join(str(i) for i in ids)
@@ -14832,18 +14881,16 @@ def _deliver():
         if _other_bot_configured():
             _other = "--bot file " if BOT_NAME == "main" else ""
             body["next"] = (
-                f"PLAIN dual-bot fast path: ONE parallel block = {_pfx}send "
-                f"--ack-ids {arg} + background {_pfx}watch --if-running-ok"
-                f"{_usage} (keep background {_other}watch running too)"
-                f"{_record}. No foreground hot hold: it blocks the "
-                "other bot's wake in the shared side chat. "
-                "No reference read." + SILENT_END)
+                f"PLAIN: ONE block: python3 -S bin/telegram.py {_pfx}send "
+                f"--ack-ids {arg} + background python3 -S bin/telegram.py "
+                f"{_pfx}watch --if-running-ok{_usage}{_record}. "
+                "No hold/reference." + SILENT_END)
         else:
             body["next"] = (
-                f"PLAIN fast path: parallel {_pfx}send --ack-ids {arg}"
-                f"{_usage}; then foreground watch 120s"
-                f"{' parallel with usage record' if body['usage_due'] else ''}. "
-                "No background watch, no reference read." + SILENT_END)
+                f"PLAIN: python3 -S bin/telegram.py {_pfx}send "
+                f"--ack-ids {arg}{_usage}; then foreground watch 120s"
+                f"{' + usage record' if body['usage_due'] else ''}. "
+                "No background watch; no reference read." + SILENT_END)
     elif not any(m.get("pair_pending") for m in due):
         if "muse.nothing_to_do" not in body["next"]:
             body["next"] += SILENT_END
@@ -14876,6 +14923,7 @@ def _batch_wait_seconds(st, msgs):
 def _step(updates):
     """Handle one batch of updates. Returns True when an event was printed."""
     started = time.monotonic()
+    _fire_typing_now(updates)
     new, natives, paired = _apply(updates, include_edited=True, edits_in_place=True)
     _touch(spath("watchman.heartbeat"))             # only after a clean batch
     st = load_state()
@@ -15291,7 +15339,8 @@ def cmd_watch(a):
 
     try:
         signal.signal(signal.SIGTERM, _on_sigterm)
-    except ValueError:
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    except (ValueError, OSError):
         pass
     errors = loops = 0
     error_since = None
@@ -15821,7 +15870,7 @@ def _spawn_watchman(bot, wait_s=5, hook_pair_queued=False):
     if pid:
         return pid, "already-running"
     _unlink(os.path.join(sdir, "watchman.stopped"))
-    argv = [sys.executable, os.path.join(_skill_dir(), "bin", "telegram.py")]
+    argv = [sys.executable, "-S", os.path.join(_skill_dir(), "bin", "telegram.py")]
     if bot == "file":
         argv += ["--bot", "file"]
     argv += ["watch", "--detached"]
@@ -20083,7 +20132,7 @@ def _verify_installed(skill_dir, version):
     import subprocess
     cli = os.path.join(skill_dir, "bin", "telegram.py")
     try:
-        proc = subprocess.run([sys.executable, cli, "doctor"],
+        proc = subprocess.run([sys.executable, "-S", cli, "doctor"],
                               capture_output=True, text=True, timeout=90)
     except Exception as exc:
         raise CliError(f"verify failed to run doctor: {scrub(exc)}", 5)
@@ -20318,6 +20367,7 @@ def cmd_update_install(a):
 # argument parsing
 # --------------------------------------------------------------------------
 def build_parser():
+    import argparse
     p = argparse.ArgumentParser(
         prog="telegram.py", description="Safe Telegram Bot API CLI for Muse")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -20955,6 +21005,99 @@ def build_parser():
     return p
 
 
+class _FastArgs:
+    pass
+
+
+def _fast_parse(argv):
+    """Parse only the hot commands without building the full parser.
+
+    Building all ~78 subparsers cost ~40ms CPU (~150ms wall on the
+    shared VM) on every send/watch restart. Unknown flags/help return
+    None and the caller falls back to the full argparse parser, so
+    behaviour and errors for anything unusual are unchanged.
+    """
+    if not argv or argv[0] not in ("send", "watch", "ack", "typing"):
+        return None
+    cmd, rest = argv[0], argv[1:]
+    specs = {
+        "send": (cmd_send, {
+            "--chat-id": ("chat_id", str), "--reply-to": ("reply_to", int),
+            "--thread-id": ("thread_id", int), "--ack-ids": ("ack_ids", str),
+            "--ack-upto": ("ack_upto", int),
+            "--operation-id": ("operation_id", str),
+            "--text": ("text", str), "--text-file": ("text_file", str),
+            "--format": ("format", str), "--button": ("button", list),
+            "--button-row": ("button_row", list),
+            "--option": ("option", list),
+            "--from-part": ("from_part", int)}),
+        "watch": (cmd_watch, {"--max-loops": ("max_loops", int)}),
+        "ack": (cmd_ack, {"--upto": ("upto", int), "--ids": ("ids", str)}),
+        "typing": (cmd_typing, {"--chat-id": ("chat_id", str),
+                                "--action": ("action", str)}),
+    }
+    fn, valued = specs[cmd]
+    flags = {
+        "send": {"--silent": "silent", "--confirm": "confirm",
+                 "--no-preview": "no_preview", "--typing": "typing"},
+        "watch": {"--detached": "detached",
+                  "--if-running-ok": "if_running_ok"},
+        "ack": {}, "typing": {},
+    }[cmd]
+    a = _FastArgs()
+    a.cmd = cmd
+    a.func = fn
+    defaults = {
+        "send": dict(chat_id=None, reply_to=None, thread_id=None,
+                     silent=False, ack_ids=None, ack_upto=None,
+                     confirm=False, operation_id=None, text=None,
+                     text_file=None, format="plain", button=None,
+                     button_row=None, option=None, no_preview=False,
+                     typing=False, from_part=1),
+        "watch": dict(max_loops=0, detached=False, if_running_ok=False),
+        "ack": dict(upto=None, ids=None),
+        "typing": dict(chat_id=None, action="typing"),
+    }[cmd]
+    for k, v in defaults.items():
+        setattr(a, k, v)
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in flags:
+            setattr(a, flags[tok], True)
+            i += 1
+            continue
+        name, eq, inline = tok.partition("=")
+        if name not in valued:
+            return None
+        attr, typ = valued[name]
+        if eq:
+            value = inline
+            i += 1
+        elif i + 1 < len(rest):
+            value = rest[i + 1]
+            i += 2
+        else:
+            return None
+        try:
+            if typ is list:
+                cur = getattr(a, attr) or []
+                cur.append(value)
+                setattr(a, attr, cur)
+            else:
+                setattr(a, attr, typ(value))
+        except (TypeError, ValueError):
+            return None
+    if cmd in ("send", "typing") and not a.chat_id:
+        return None
+    if cmd == "send" and a.format not in _PARSE:
+        return None
+    if cmd == "typing" and a.action not in (
+            "typing", "upload_photo", "upload_document",
+            "record_voice", "choose_sticker"):
+        return None
+    return a
+
 def main(argv=None):
     global BOT_NAME
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -20965,7 +21108,7 @@ def main(argv=None):
                   file=sys.stderr)
             return 2
         BOT_NAME = argv[1]; argv = argv[2:]
-    args = build_parser().parse_args(argv)
+    args = _fast_parse(argv) or build_parser().parse_args(argv)
     try:
         args.func(args)
     except CliError as exc:

@@ -31,7 +31,7 @@ class TestPlainFastPathWake(W):
         code, res, _ = self.watch()
         self.assertEqual((code, res["event"]), (0, "messages"))
         self.assertNotIn("read_references", res)
-        self.assertIn("PLAIN fast path", res["next"])
+        self.assertIn("PLAIN: python3 -S", res["next"])
         self.assertIn("send --ack-ids 10", res["next"])
         self.assertIn("foreground watch 120s", res["next"])
         self.assertIn("No background watch", res["next"])
@@ -41,7 +41,7 @@ class TestPlainFastPathWake(W):
         self.pair()
         self.fake.updates.append(msg(10, OWNER, "/browser"))
         _, res, _ = self.watch()
-        self.assertNotIn("PLAIN fast path", res["next"])
+        self.assertNotIn("PLAIN: python3 -S", res["next"])
         self.assertEqual(res.get("read_references"),
                          ["references/browser.md"])
 
@@ -50,7 +50,7 @@ class TestPlainFastPathWake(W):
         self.fake.updates.append(msg(10, -100, "/muse سلام", sender=OWNER))
         _, res, _ = self.watch()
         if res.get("event") == "messages":
-            self.assertNotIn("PLAIN fast path", res["next"])
+            self.assertNotIn("PLAIN: python3 -S", res["next"])
 
     def test_rotation_warning_due_is_not_plain(self):
         self.pair()
@@ -61,7 +61,7 @@ class TestPlainFastPathWake(W):
         self.fake.updates.append(msg(10, OWNER, "سلام"))
         _, res, _ = self.watch()
         self.assertTrue(res["session"].get("should_warn"))
-        self.assertNotIn("PLAIN fast path", res["next"])
+        self.assertNotIn("PLAIN: python3 -S", res["next"])
         self.assertIn("references/rotation-memory-usage.md",
                       res.get("read_references") or [])
 
@@ -120,7 +120,7 @@ class TestCoreFastPathDocs(unittest.TestCase):
             self.assertIn(needle, core, needle)
 
     def test_version_bumped(self):
-        self.assertEqual(tg.VERSION, "3.9.52")
+        self.assertEqual(tg.VERSION, "3.9.53")
 
 
 class TestRotationKeepsInbox(W):
