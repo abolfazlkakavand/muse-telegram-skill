@@ -97,12 +97,16 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.46"
+VERSION = "3.9.47"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.47": [
+        "تست‌ها و نسخه‌های build دیگر نمی‌توانند با اعتبارنامهٔ ربات زنده پیام بگیرند و خطای تعارض 409 بسازند",
+        "قفل سراسری ربات دیگر با تنظیم محیطی در نصب زنده دور زده نمی‌شود",
+    ],
     "3.9.46": [
         "در حالت دو ربات، جواب یک ربات دیگر پشت حالت داغ ربات دیگر صف نمی‌شود و هر دو واچمن پس‌زمینه می‌مانند",
         "واچمن اصلی قبل از اولین دریافت پیام، کارهای پنل و آپدیت را اجرا نمی‌کند تا سلام معطل نشود",
@@ -1365,6 +1369,35 @@ def _open(req, timeout):
     return _opener.open(req, timeout=timeout)
 
 
+def _isolated_state_home():
+    """True when TELEGRAM_SKILL_HOME points away from the live state.
+
+    That override exists for tests/build copies. Such a process must
+    NEVER talk to the live bot: on 2026-12-15 a full test run spawned
+    a competing getUpdates consumer with the live credential and an
+    isolated lock dir, causing an 8-minute 409 outage. In-process
+    tests replace _open with a fake and set the fake-transport marker;
+    a real subprocess only gets the marker from its sitecustomize stub
+    that also fakes the transport. Detached spawns strip the marker
+    (see _spawn_watchman), so a test hook can never resurrect a live
+    poller in the background.
+    """
+    home = os.environ.get("TELEGRAM_SKILL_HOME")
+    if not home:
+        return False
+    live = os.path.expanduser("~/workspace/telegram-state")
+    return os.path.abspath(home) != os.path.abspath(live)
+
+
+def _guard_live_bot_access(method):
+    if _isolated_state_home() and \
+            os.environ.get("MUSE_TELEGRAM_FAKE_TRANSPORT") != "1":
+        raise CliError(
+            f"refusing live Telegram access ({method}) from isolated "
+            "test/build state; this guard prevents a second "
+            "getUpdates consumer and 409 conflicts", 5)
+
+
 def _read_json(resp):
     fn = getattr(helper(), "read_json_response", None)
     if fn:
@@ -1498,6 +1531,7 @@ def _gateway_open(req, timeout):
 
 def _gateway_api(method, params=None, *, timeout=60.0, multipart=None,
                  multipart_files=None):
+    _guard_live_bot_access(method)
     url, secret, credential = _file_gateway_config()
     if not url:
         raise CliError("ربات فایل وصل نیست؛ اول راه‌اندازی‌اش کن.", 5,
@@ -1926,6 +1960,7 @@ def _gateway_send_file(method, fields, field, path, filename,
 def api(method, params=None, *, timeout=30.0, multipart=None,
         multipart_files=None, retry=True):
     """Call a Bot API method and return its `result`."""
+    _guard_live_bot_access(method)
     if BOT_NAME == "file":
         return _gateway_api(method, params, timeout=timeout,
                             multipart=multipart,
@@ -14257,7 +14292,13 @@ def _bot_lock_identities():
 def _global_watch_lock_path(identity):
     # Fixed per-uid path, NOT under HOME/state: a build/test copy with
     # isolated HOME+state but the live token must hit the same fence.
-    base = os.environ.get("MUSE_TELEGRAM_GLOBAL_LOCK_DIR") or os.path.join(
+    # The override is a test-isolation knob ONLY: honoring it for the
+    # live state would let a stray process fence itself elsewhere and
+    # poll the same bot concurrently (409). Live state always uses
+    # the fixed per-uid fence.
+    override = os.environ.get("MUSE_TELEGRAM_GLOBAL_LOCK_DIR") \
+        if _isolated_state_home() else None
+    base = override or os.path.join(
         "/tmp", f"muse-telegram-{os.getuid()}", "locks")
     _ensure_private_dir(base)
     digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
@@ -15139,6 +15180,11 @@ def _boot_changed_since_last_watch():
 
 
 def cmd_watch(a):
+    # Isolated test/build state: exit immediately instead of lingering
+    # as a retrying stray process (it can never poll live, see
+    # _guard_live_bot_access; staying alive only looks like a second
+    # consumer and confuses recovery).
+    _guard_live_bot_access("getUpdates")
     lock = _lock_watch()
     mine = str(os.getpid())
     stopping = False
@@ -15667,6 +15713,12 @@ def _spawn_watchman(bot, wait_s=5, hook_pair_queued=False):
     the hook then wakes the model only because a real message needs an
     answer. The per-bot flock in cmd_watch prevents duplicate polling
     if an attached watchman races this spawn."""
+    if _isolated_state_home() and \
+            os.environ.get("MUSE_TELEGRAM_FAKE_TRANSPORT") != "1":
+        # Never spawn a detached watchman for isolated test/build
+        # state: the child strips the fake marker and would linger
+        # retrying against the live credential fence.
+        return None, "failed"
     sdir = _bot_state_dir(bot)
     os.makedirs(sdir, mode=0o700, exist_ok=True)
     pid = _watch_pid_in(sdir, bot)
@@ -15683,7 +15735,11 @@ def _spawn_watchman(bot, wait_s=5, hook_pair_queued=False):
     # spawn inheriting it could adopt an unrelated fd and bypass the
     # global per-bot fence (duplicate consumer / 409).
     for _k in ("MUSE_WATCHMAN_LOCK_ADOPT", "MUSE_WATCHMAN_LOCK_FDS",
-               "MUSE_WATCHMAN_LOCK_TOKEN"):
+               "MUSE_WATCHMAN_LOCK_TOKEN",
+               # A detached child must not inherit the in-process
+               # fake-transport allowance: without its own stub it
+               # would be a real live poller (2026-12-15 409).
+               "MUSE_TELEGRAM_FAKE_TRANSPORT"):
         env.pop(_k, None)
     if hook_pair_queued:
         env["MUSE_WATCHMAN_HOOK_PAIR_QUEUED"] = "1"

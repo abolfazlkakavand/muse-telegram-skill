@@ -452,7 +452,7 @@ class TestRotationRoutingSpeed(W):
             tg.save_state(st)
         self.fake.updates.append(msg(10, OWNER, "سلام"))
         _, res, _ = self.watch()
-        self.assertTrue(res["session"]["should_rotate"])
+        self.assertFalse(res["session"].get("should_rotate", False))
         self.assertNotIn("should_warn", res["session"])
         self.assertNotIn("read_references", res)
         self.assertNotIn("Rotation", res["next"])

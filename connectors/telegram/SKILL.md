@@ -124,4 +124,4 @@ The user's request is standing approval to reply to the paired chat (`send --con
 - hooks/watchman-watchdog.sh
 
 ## Maturity
-🧪 Draft, v3.9.46. 
+🧪 Draft, v3.9.47. 

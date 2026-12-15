@@ -247,7 +247,8 @@ class TestConcurrencyAndSignals(W):                        # items 15, 24, 33
         os.makedirs(stub_dir, exist_ok=True)
         with open(os.path.join(stub_dir, "sitecustomize.py"), "w") as fh:
             fh.write(
-                "import io, json, time, urllib.request\n"
+                "import io, json, os, time, urllib.request\n"
+                "os.environ['MUSE_TELEGRAM_FAKE_TRANSPORT'] = '1'\n"
                 "class _R(io.BytesIO):\n"
                 "    def __enter__(self): return self\n"
                 "    def __exit__(self, *a): return False\n"
