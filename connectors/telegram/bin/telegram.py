@@ -97,12 +97,17 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.44"
+VERSION = "3.9.45"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.45": [
+        "مسیر سریع پیام دوباره فوری شد؛ اعلان‌های قدیمی قطع‌ووصل جلوی جواب سلام را نمی‌گیرند",
+        "نگهبان دیگر واچمن چت را هنگام جواب‌دادن نمی‌دزدد و پیام معلق را بدون کول‌داون ده‌دقیقه‌ای بیدار می‌کند",
+        "اعلان‌های کهنه بدون اسپم تلگرام پاک می‌شوند",
+    ],
     "3.9.44": [
         "واچمن در خطاهای تلگرام و شبکه دیگر خارج نمی‌شود و همان پروسس با فاصلهٔ امن دوباره وصل می‌شود",
         "شروع واچمن دیگر به پاسخ getMe وابسته نیست تا ریست شبکه آن را از کار نیندازد",
@@ -993,11 +998,19 @@ def cmd_notices(a):
                             selected.append(dict(x))
                         x["acked"] = True
                         x["acked_at"] = x.get("acked_at") or time.time()
+                        if getattr(a, "silent", False):
+                            # Stale-notice cleanup: tombstone without
+                            # relaying or sending Telegram spam.
+                            x["silent"] = True
+                            x["telegram_sent"] = True
+                            x["telegram_attempts"] = NOTICE_TELEGRAM_MAX_ATTEMPTS
                 _save_notices(bot, items)
         # Only the daily summary queues here. Its Telegram copy is sent
         # natively by the hook at 09:00; ack after the side-chat copy
         # retries Telegram only if that native send definitely failed.
         for x in sorted(selected, key=_notice_sort_key):
+            if getattr(a, "silent", False):
+                continue
             if _send_watchman_notice(x["bot"], x):
                 telegram_sent.append(x["id"])
     pend = _pending_side_notices()
@@ -14603,9 +14616,10 @@ def _deliver():
             "notice": WAKE_NOTICE,
             "messages": [_wake_message(m) for m in due],
             "ack_ids": ids, "session": session, "next": next_msg}
-    _pend_notices = _pending_side_notices()
-    if _pend_notices:
-        body["pending_side_notices"] = _pend_notices
+    # Disconnect/connect notices deliberately do NOT ride a message
+    # wake: seven stale notices appended to a plain greeting made the
+    # side chat relay them before replying (~1 min). The hook wakes
+    # separately for notices after real messages are handled.
     if cfg(st, "lease_seconds") != 600:
         body["lease_seconds"] = cfg(st, "lease_seconds")
     refs = _read_references(due, should_warn, rotation_action)
@@ -14671,12 +14685,6 @@ def _deliver():
             "subscription-status; then parallel usage record + "
             "foreground watch 120s. No background watch, "
             "no reference read.")
-    if body.get("pending_side_notices"):
-        body["next"] += (" Also relay each pending disconnect/connect "
-                         "notice verbatim as its OWN side-chat message "
-                         "in seq order, then `notices ack --ids <ids>` "
-                         "(ack sends each to Telegram after the side "
-                         "chat); never combine bots or events.")
     out(body)
     return True
 
@@ -15812,7 +15820,8 @@ HOOK_RECOVERY_DELAYS = (5, 10, 20, 40, 60, 120, 300)
 HOOK_PERMANENT_DELAYS = {"credential": 300, "webhook": 300,
                          "conflict": 60, "max-errors": 300,
                          "crash": 300}
-HOOK_PENDING_WAKE_COOLDOWN = 600
+HOOK_PENDING_WAKE_COOLDOWN = 120
+HOOK_ATTACHED_GRACE_SECONDS = 90
 HOOK_HUNG_SECONDS = 300
 DAILY_REPORT_HOUR = 9
 
@@ -15924,13 +15933,18 @@ def _bot_hook_info(bot, now):
     sdir = _bot_state_dir(bot)
     st = _read_json_file(os.path.join(sdir, "state.json"), {})
     configured = bool(st.get("allowed_chats"))
-    pending = len([d for d in (st.get("delivered") or {}).values()
-                   if isinstance(d, dict) and not d.get("held")])
+    _pend = [(str(k), d) for k, d in (st.get("delivered") or {}).items()
+             if isinstance(d, dict) and not d.get("held")]
+    pending = len(_pend)
+    pending_ids = sorted(k for k, _d in _pend)
+    pending_since = min((float(d.get("delivered_at") or d.get("arrived_at") or now)
+                         for _k, d in _pend), default=None)
     health = _read_json_file(os.path.join(sdir, "health.json"), {})
     return {"bot": bot, "dir": sdir, "configured": configured,
             "stopped": os.path.exists(os.path.join(sdir, "watchman.stopped")),
             "pid": _watch_pid_in(sdir, bot) if configured else None,
-            "pending": pending, "health": health,
+            "pending": pending, "pending_ids": pending_ids,
+            "pending_since": pending_since, "health": health,
             "heartbeat_age": _age(os.path.join(sdir, "watchman.heartbeat"), now),
             "alive_age": _age(os.path.join(sdir, "watchman.alive"), now),
             "rotating": bot == "main" and
@@ -16009,6 +16023,12 @@ def _decide_hook(now, dry, reset):
     # first, then wake for the report below.
 
     recovered, backoff, pending_bots = [], [], []
+    pending_ids_all = []
+    for _info in active:
+        if _info.get("pending"):
+            pending_bots.append(_info["bot"])
+            pending_ids_all += [f'{_info["bot"]}:{x}'
+                                for x in _info.get("pending_ids") or []]
     alive_erroring = False
     notices_before = {x["id"] for x in _pending_side_notices()}
     for info in active:
@@ -16060,14 +16080,17 @@ def _decide_hook(now, dry, reset):
                 info["pid"] = None
             else:
                 continue
-        if info["pending"]:
-            # A delivered message needs the model, but pending must
-            # never block polling recovery: before v3.9.44 the hook
-            # woke the model and spawned nothing, so if the side chat
-            # was busy/down the bot stayed disconnected indefinitely
-            # and newer messages were not even fetched. Spawn below
-            # and wake for the pending message as well.
-            pending_bots.append(bot)
+        if info["pending"] and info.get("heartbeat_age") is not None \
+                and float(info["heartbeat_age"]) < HOOK_ATTACHED_GRACE_SECONDS:
+            # Attached-watchman grace: a watchman exits when it
+            # delivers; the side-chat model owns the immediate
+            # foreground/background restart. Detached-spawning here
+            # stole the lock, broke hot mode, and every later reply
+            # waited for the 30s hook + pending cooldown. Wake for
+            # the message below; only self-heal detached if the
+            # model has not restarted polling within the grace.
+            backoff.append(bot)
+            continue
         if not bs.get("down_since"):
             # Sustained timing from when it actually went down (last
             # heartbeat), not from when this hook first noticed; an
@@ -16195,6 +16218,21 @@ def _decide_hook(now, dry, reset):
     # Notices created by an agent command (manual/update) get a short
     # grace period so that agent relays+acks them itself; hook-created
     # pairs wake immediately. Re-wake at most every 10 minutes.
+    # Real messages outrank notices/daily: a notice wake must never
+    # consume the turn (or cooldown) a greeting is waiting on.
+    if pending_bots:
+        _ids_key = ",".join(sorted(pending_ids_all))
+        if (_ids_key != hs.get("last_pending_ids")
+                or now - float(hs.get("last_pending_wake") or 0)
+                >= HOOK_PENDING_WAKE_COOLDOWN):
+            hs["last_pending_wake"] = now
+            hs["last_pending_ids"] = _ids_key
+            hs["last_wake"] = now
+            return done("wake", "watchman-pending",
+                        bots=pending_bots, recovered=recovered,
+                        pending_ids=pending_ids_all)
+        return done("silent", "pending-wake-cooldown",
+                    bots=pending_bots, recovered=recovered)
     if not dry:
         pend = [x for x in _pending_side_notices()
                 if x.get("event") != "daily-report"]
@@ -16212,15 +16250,6 @@ def _decide_hook(now, dry, reset):
     if daily:
         return done("wake", "watchman-daily-report",
                     recovered=recovered, backoff=backoff, **daily)
-    if pending_bots:
-        if now - float(hs.get("last_pending_wake") or 0) \
-                >= HOOK_PENDING_WAKE_COOLDOWN or not hs.get("last_pending_wake"):
-            hs["last_pending_wake"] = now
-            hs["last_wake"] = now
-            return done("wake", "watchman-pending",
-                        bots=pending_bots, recovered=recovered)
-        return done("silent", "pending-wake-cooldown",
-                    bots=pending_bots, recovered=recovered)
     if recovered:
         return done("silent", "watchman-recovered", bots=recovered,
                     backoff=backoff)
@@ -20088,6 +20117,8 @@ def build_parser():
     sp = add("notices", cmd_notices, "pending side-chat notices")
     sp.add_argument("action", choices=["list","ack"])
     sp.add_argument("--ids", default=None)
+    sp.add_argument("--silent", action="store_true",
+                    help="ack stale notices without Telegram send")
     add("me", cmd_me, "bot identity")
     sp = add("file-bot", cmd_file_bot, "file bot gateway setup/status")
     sp.add_argument("action", choices=["setup", "status"])
