@@ -247,8 +247,9 @@ class TestDocs(unittest.TestCase):
         # plain turn without the hold is pinned as a bug.
         for needle in ("Plain-message fast path",
                        "Second tool block, in parallel",
-                       "Ending a plain turn without the foreground hold "
+                       "Ending a single-bot plain turn without the foreground hold "
                        "is a bug",
+                       "Dual-bot installs never hot-hold",
                        "can never delay the hold"):
             self.assertIn(needle, skill, needle)
 

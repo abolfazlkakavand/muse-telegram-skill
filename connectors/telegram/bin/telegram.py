@@ -97,12 +97,17 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.45"
+VERSION = "3.9.46"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.46": [
+        "در حالت دو ربات، جواب یک ربات دیگر پشت حالت داغ ربات دیگر صف نمی‌شود و هر دو واچمن پس‌زمینه می‌مانند",
+        "واچمن اصلی قبل از اولین دریافت پیام، کارهای پنل و آپدیت را اجرا نمی‌کند تا سلام معطل نشود",
+        "هشدار چرخشِ به‌تعویق‌افتاده دیگر پیام ساده را از مسیر سریع خارج نمی‌کند",
+    ],
     "3.9.45": [
         "مسیر سریع پیام دوباره فوری شد؛ اعلان‌های قدیمی قطع‌ووصل جلوی جواب سلام را نمی‌گیرند",
         "نگهبان دیگر واچمن چت را هنگام جواب‌دادن نمی‌دزدد و پیام معلق را بدون کول‌داون ده‌دقیقه‌ای بیدار می‌کند",
@@ -14548,6 +14553,23 @@ def _reference_sections(due, should_warn=False):
     return out_s
 
 
+def _other_bot_configured():
+    """True when the sibling bot is paired/configured in this install.
+
+    Both bots share ONE side-chat model queue. A 120s foreground hot
+    hold for one bot therefore blocks the other bot's wake turn for up
+    to two minutes (field bug v3.9.45: file bot fast, main ~66s while
+    the file hot hold owned the turn). Dual-bot plain wakes must end
+    the turn with both watches in the background instead."""
+    other = "file" if BOT_NAME == "main" else "main"
+    try:
+        st = _read_json_file(
+            os.path.join(_bot_state_dir(other), "state.json"), {})
+    except Exception:
+        return False
+    return bool(st.get("allowed_chats"))
+
+
 def _deliver():
     """Hand due inbox messages to Muse by printing them. True if printed."""
     due, dropped = _due()
@@ -14607,7 +14629,12 @@ def _deliver():
     # handled only matters for a rotation decision; omit it on
     # ordinary wakes (absent = not near rotation).
     session = {"handled": s["handled"]} if rotation_action else {}
-    if should_rotate:
+    # Only an actionable rotation rides the wake. A snoozed/warned
+    # session past the limit (main handled=63, snoozed to 72) used to
+    # carry should_rotate=true on every plain greeting; the model
+    # then left the fast path even though no action was due, while
+    # the file bot (handled<50) stayed plain and answered in ~2s.
+    if should_rotate and rotation_action:
         session["should_rotate"] = True
     if should_warn:
         session["should_warn"] = True
@@ -14680,11 +14707,22 @@ def _deliver():
                     and not any(m.get(k) for k in _special)
                     for m in due)):
         _pfx = "--bot file " if BOT_NAME == "file" else ""
-        body["next"] = (
-            f"PLAIN fast path: parallel {_pfx}send --ack-ids {arg} + "
-            "subscription-status; then parallel usage record + "
-            "foreground watch 120s. No background watch, "
-            "no reference read.")
+        if _other_bot_configured():
+            _other = "--bot file " if BOT_NAME == "main" else ""
+            body["next"] = (
+                f"PLAIN dual-bot fast path: parallel {_pfx}send "
+                f"--ack-ids {arg} + subscription-status; then "
+                f"parallel usage record + background {_pfx}watch "
+                f"(keep background {_other}watch running too) and "
+                "END TURN. No foreground hot hold: it blocks the "
+                "other bot's wake in the shared side chat. "
+                "No reference read.")
+        else:
+            body["next"] = (
+                f"PLAIN fast path: parallel {_pfx}send --ack-ids {arg} + "
+                "subscription-status; then parallel usage record + "
+                "foreground watch 120s. No background watch, "
+                "no reference read.")
     out(body)
     return True
 
@@ -15127,7 +15165,15 @@ def cmd_watch(a):
     typing_error_logged = False
     panel_fast_until = None
     fatal_kind_seen = None
-    housekeeping_at = {}
+    # Seed housekeeping clocks at process start: a watchman exits on
+    # every deliver, so an unseeded clock made EVERY restart run
+    # polls/update-check/panel/spool before its first getUpdates.
+    # Panel is main-only (relay request up to 5s), which is why main
+    # restarted slower than file. First poll goes first; periodic
+    # jobs run on their normal cadence from here.
+    _hk0 = time.time()
+    housekeeping_at = {"polls": _hk0, "update-check": _hk0,
+                       "panel": _hk0, "spool": _hk0}
     self_restart_candidate = None
     self_restart_since = None
     try:

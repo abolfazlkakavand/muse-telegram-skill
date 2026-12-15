@@ -7,8 +7,8 @@ tg = load("tg27", "connectors/telegram/bin/telegram.py")
 gw = load("gw27", "connectors/telegram/bin/file-gateway.py")
 class Stage5(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.45")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.45")
+        self.assertEqual(tg.VERSION, "3.9.46")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.46")
     def test_egress_script_safe_defaults(self):
         with open(os.path.join(ROOT, "connectors/telegram/hooks/browser-egress-firewall.sh"), encoding="utf-8") as fh:
             s = fh.read()
