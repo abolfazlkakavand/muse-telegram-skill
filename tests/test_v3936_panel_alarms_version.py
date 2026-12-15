@@ -2,7 +2,7 @@ import os,tempfile,time,unittest
 from unittest import mock
 from test_telegram import tg,Base
 class PanelFix(Base):
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.44")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.45")
  def test_installed_version_reads_disk_not_stale_process(self):
   with tempfile.TemporaryDirectory() as d:
    p=os.path.join(d,"telegram.py");open(p,"w").write('VERSION = "9.9.9"\n')

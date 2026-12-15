@@ -69,7 +69,7 @@ Never start a background `watch` on the plain path (it holds `watchman.lock`; th
 
 **Hook wake `watchman-notices`**: relay each pending notice from `notices list` verbatim as its OWN side-chat message in seq order, then one `notices ack --ids ID,...`. Do not start another watch if both already run.
 
-**Hook wake `watchman-pending`**: a real delivered message needs an answer. Relay any pending disconnect/connect notices first (above), start BOTH watches in the background (`watch` and `--bot file watch` when configured), then handle the pending message normally.
+**Hook wake `watchman-pending`**: a real delivered message needs an answer. Handle the pending message FIRST (notices never block a reply; relay them only after), start BOTH watches in the background (`watch` and `--bot file watch` when configured), then handle the pending message normally.
 
 **Hook wake `watchman-daily-report`**: relay the one pending daily summary from `notices list` verbatim as one side-chat message, then `notices ack --ids ID`. Legacy `two-restart-failures`/`circuit-breaker-limit` wakes (old code) must NOT disable anything or send a failure alert: run `watchmen-ensure --confirm` silently and end.
 
@@ -125,4 +125,4 @@ Never start a background `watch` on the plain path (it holds `watchman.lock`; th
 - hooks/watchman-watchdog.sh
 
 ## Maturity
-🧪 Draft, v3.9.44. 
+🧪 Draft, v3.9.45. 
