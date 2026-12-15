@@ -1,4 +1,4 @@
-"""Final token-burn audit guards (v3.9.39)."""
+"""Final token-burn audit guards (v3.9.40)."""
 import os, unittest
 from test_telegram import tg
 HERE=os.path.dirname(os.path.abspath(__file__)); ROOT=os.path.join(HERE,"..")
@@ -6,9 +6,9 @@ def read(*p):
  with open(os.path.join(ROOT,*p),encoding="utf-8") as fh: return fh.read()
 class TestTokenAudit(unittest.TestCase):
  def test_version(self):
-  self.assertEqual(tg.VERSION,"3.9.39")
-  self.assertIn('GATEWAY_VERSION = "3.9.39"',read("connectors","telegram","bin","file-gateway.py"))
-  self.assertIn('RELAY_VERSION = "3.9.39"',read("connectors","telegram","server-relay","server.js"))
+  self.assertEqual(tg.VERSION,"3.9.40")
+  self.assertIn('GATEWAY_VERSION = "3.9.40"',read("connectors","telegram","bin","file-gateway.py"))
+  self.assertIn('RELAY_VERSION = "3.9.40"',read("connectors","telegram","server-relay","server.js"))
  def test_read_once_and_sections_in_skill(self):
   sk=read("connectors","telegram","SKILL.md")
   self.assertIn("read-once",sk); self.assertIn("reference_sections",sk)

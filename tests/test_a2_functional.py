@@ -123,7 +123,7 @@ class TestWatchErrorsAndOutage(W):                         # item 4
         fail_count = {"n": 0}
 
         def flaky_open(req, timeout):
-            if req.full_url.endswith("/getUpdates") and fail_count["n"] < 45:
+            if req.full_url.endswith("/getUpdates") and fail_count["n"] < 90:
                 fail_count["n"] += 1
                 if fail_count["n"] % 3 == 1:
                     raise urllib.error.URLError("dns down")
@@ -142,7 +142,9 @@ class TestWatchErrorsAndOutage(W):                         # item 4
         with mock.patch.object(tg.time, "time", side_effect=fake_time), \
                 mock.patch.object(tg.time, "sleep", side_effect=fake_sleep):
             # Stop mid-outage (>30 min elapsed) to inspect status and long_outage event
-            code, res, _ = self.watch(37)
+            # v3.9.40 fast bounded backoff (cap 30s, was 60s): more
+            # loops to pass the same 30-minute long-outage mark.
+            code, res, _ = self.watch(75)
             self.assertEqual((code, res["event"]), (0, "idle"))
             with mock.patch.object(tg, "_watch_pid", return_value=4242):
                 _, st, _ = self.run_cli("status")
@@ -155,7 +157,7 @@ class TestWatchErrorsAndOutage(W):                         # item 4
             self.assertEqual(len([e for e in events if e["event"] == "long_outage"]), 1)
 
         # Now run a full outage -> recovery cycle in a single watch call
-        fail_count["n"] = 40
+        fail_count["n"] = 83  # 7 more failures: outage >= 60s
         sent_before = len(self.fake.sent)
         with mock.patch.object(tg.time, "time", side_effect=fake_time), \
                 mock.patch.object(tg.time, "sleep", side_effect=fake_sleep):

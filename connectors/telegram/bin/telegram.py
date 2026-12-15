@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.39"
+VERSION = "3.9.40"
 WATCHMAN_NOTICE_REASONS = {
     "install": "نصب نسخهٔ جدید",
     "update": "به‌روزرسانی اسکیل",
@@ -10237,6 +10237,37 @@ EXIT_UNHEALTHY = 6
 CONFLICT_PERMANENT_SECONDS = 120
 LONG_OUTAGE_SECONDS = 1800
 RECOVERY_NOTICE_MIN_SECONDS = 60
+# Poll-error retry delays (v3.9.40). A brief network reset used to be
+# stretched past the 60s recovery-notice threshold by the old linear
+# 5/10/15...s backoff plus long-poll timeouts, producing a spurious
+# "Connection is back" roughly daily. Transient network/5xx errors now
+# retry fast (bounded at 30s) so a seconds-long reset recovers well
+# under 60s; a real >=60s outage still notifies. 409 Conflict backs off
+# slower so a competing long-poll can expire; 429 keeps retry_after.
+TRANSIENT_POLL_BACKOFF = (1, 2, 4, 8, 15, 30)
+CONFLICT_POLL_BACKOFF = (10, 20, 30)
+
+
+def _poll_error_kind(code):
+    """Coarse, secret-free class of a getUpdates error for logging."""
+    if code == 409:
+        return "conflict"
+    if code == 429:
+        return "rate_limited"
+    if isinstance(code, int) and 500 <= code <= 599:
+        return "server"
+    if code is None:
+        return "network"
+    return "other"
+
+
+def _poll_error_backoff(errors, code, retry_after=None):
+    """Seconds to wait before the next getUpdates after `errors`
+    consecutive failures (1-based) with Telegram `error_code` `code`."""
+    if code == 429 and isinstance(retry_after, int) and retry_after > 0:
+        return retry_after
+    seq = CONFLICT_POLL_BACKOFF if code == 409 else TRANSIENT_POLL_BACKOFF
+    return seq[min(max(int(errors), 1), len(seq)) - 1]
 TYPING_INTERVAL = 4
 TYPING_MAX_SECONDS = 120
 MEMORY_HEADER = ("<!-- Notes written by Muse about the owner. Facts only. "
@@ -14453,6 +14484,9 @@ def cmd_watch(a):
         pass
     errors = loops = 0
     error_since = None
+    outage_error_codes = []
+    outage_error_kinds = []
+    outage_last_error_code = None
     conflict_since = None
     long_outage_logged = False
     last_typing = {}
@@ -14597,6 +14631,12 @@ def cmd_watch(a):
                 if error_since is None:
                     error_since = now
                 code = exc.extra.get("error_code")
+                outage_last_error_code = code
+                if code not in outage_error_codes:
+                    outage_error_codes.append(code)
+                _kind = _poll_error_kind(code)
+                if _kind not in outage_error_kinds:
+                    outage_error_kinds.append(_kind)
                 max_err = cfg(load_state(), "max_errors")
                 fatal = False
                 fatal_kind = None
@@ -14653,11 +14693,8 @@ def cmd_watch(a):
                     log_event("long_outage", minutes=int((now - error_since) // 60),
                               errors=errors, error_code=code)
                     long_outage_logged = True
-                if (code == 429 and isinstance(exc.extra.get("retry_after"), int)
-                        and exc.extra["retry_after"] > 0):
-                    backoff = exc.extra["retry_after"]
-                else:
-                    backoff = min(60, 5 * errors)
+                backoff = _poll_error_backoff(
+                    errors, code, exc.extra.get("retry_after"))
                 try:
                     in_wait = True
                     if stopping:
@@ -14679,13 +14716,23 @@ def cmd_watch(a):
                 menu_synced = _sync_bot_commands(force=False, timeout=5.0)
             if errors > 0:
                 outage_s = max(0, time.time() - error_since) if error_since is not None else 0
+                # Always log the recovery (even a brief reset) with
+                # secret-free diagnostics; the owner notice itself
+                # still requires a real >=60s outage.
+                log_event("outage_recovered", minutes=int(outage_s // 60),
+                          duration_s=round(outage_s, 1), errors=errors,
+                          error_codes=list(outage_error_codes),
+                          last_error_code=outage_last_error_code,
+                          error_kinds=list(outage_error_kinds))
                 if outage_s >= RECOVERY_NOTICE_MIN_SECONDS or long_outage_logged:
                     mins = max(1, int(outage_s // 60))
-                    log_event("outage_recovered", minutes=mins, errors=errors)
                     for cid in _owner_notify_chats(load_state()):
                         _say(cid, f"Connection is back (outage: {mins} minute(s)).")
             errors = 0
             error_since = None
+            outage_error_codes = []
+            outage_error_kinds = []
+            outage_last_error_code = None
             conflict_since = None
             long_outage_logged = False
             _health(True)
