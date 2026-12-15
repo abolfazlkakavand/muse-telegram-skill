@@ -18,11 +18,11 @@ FB = (ROOT / "connectors/telegram/references/file-bot.md").read_text()
 
 class Versions(unittest.TestCase):
     def test_versions(self):
-        self.assertEqual(tg.VERSION, "3.9.51")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.51")
-        self.assertIn('RELAY_VERSION = "3.9.51"',
+        self.assertEqual(tg.VERSION, "3.9.52")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.52")
+        self.assertIn('RELAY_VERSION = "3.9.52"',
                       (ROOT / "connectors/telegram/server-relay/server.js").read_text())
-        self.assertIn("v3.9.51", SKILL)
+        self.assertIn("v3.9.52", SKILL)
 
 class GatewayUpload(unittest.TestCase):
     def setUp(self):

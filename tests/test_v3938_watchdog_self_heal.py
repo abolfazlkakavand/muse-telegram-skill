@@ -25,7 +25,7 @@ class T(unittest.TestCase):
         (d / "state.json").write_text(json.dumps(st))
         return d
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.51")
+        self.assertEqual(tg.VERSION, "3.9.52")
     def test_both_bots_recovered_short_gap_journal_only(self):
         # Environment restart, both respawned quickly (<5 min gap):
         # journal/daily only, no wake, no pending spam (v3.9.42).
@@ -58,8 +58,8 @@ class T(unittest.TestCase):
             r1 = tg.decide_hook(now, False)
             r2 = tg.decide_hook(now + 1800, False)
             r3 = tg.decide_hook(now + 3601, False)
-        self.assertEqual(spawn.call_count, 3)  # v3.9.51: 5-min cap, not hourly
-        # Stale health (no pid) is ignored in v3.9.51: transient
+        self.assertEqual(spawn.call_count, 3)  # v3.9.52: 5-min cap, not hourly
+        # Stale health (no pid) is ignored in v3.9.52: transient
         # spawn failure is journal/backoff only, never a wake spam.
         self.assertEqual((r1["action"], r1["reason"]), ("silent", "recovery-backoff"))
         self.assertEqual(r2["reason"], "watchman-notices")

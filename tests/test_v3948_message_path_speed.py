@@ -1,4 +1,4 @@
-"""v3.9.51: one-segment plain path, no duplicate hook wake, silent end."""
+"""v3.9.52: one-segment plain path, no duplicate hook wake, silent end."""
 import importlib.util, json, os, pathlib, sys, tempfile, time, unittest
 from unittest import mock
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -10,7 +10,7 @@ SRC=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
 
 class V3948(unittest.TestCase):
  def test_version(self):
-  self.assertEqual(tg.VERSION,"3.9.51"); self.assertIn("3.9.51",tg.RELEASE_NOTES_FA)
+  self.assertEqual(tg.VERSION,"3.9.52"); self.assertIn("3.9.52",tg.RELEASE_NOTES_FA)
  def test_silent_end_everywhere(self):
   self.assertIn("Silent end (every wake)",SKILL)
   self.assertIn("muse.nothing_to_do",SKILL)

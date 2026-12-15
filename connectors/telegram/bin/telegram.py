@@ -97,13 +97,13 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.51"
+VERSION = "3.9.52"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
-    "3.9.51": [
+    "3.9.52": [
         "واچمن هم‌زمان با جواب دوباره شروع می‌شود و نگهبان هنگام نصب مالکیت چت را نمی‌دزدد تا پیام بعدی معطل نشود",
         "هوک برای پیام تحویل‌شدهٔ واچمن چت بیدارباش تکراری نمی‌سازد و پیام بعدی را کند نمی‌کند",
         "بعد از جواب تلگرام پیام اضافهٔ «جواب داده شد» در سایدچت نمی‌آید",
@@ -6413,7 +6413,7 @@ def cmd_send(a):
         _ledger_begin(operation_id, "send", op_payload)
     if a.typing:
         try:
-            api("sendChatAction", {"chat_id": cid, "action": "typing"}, retry=False)
+            api("sendChatAction", {"chat_id": cid, "action": "typing"}, retry=False, timeout=2.0)
         except CliError:
             pass
     ids, fallback = list(resumed_ids), False
@@ -13636,7 +13636,7 @@ def _maybe_panel_push(now=None):
             panel2["last_attempt_at"] = now
             st2["panel"] = panel2
             save_state(st2)
-        _panel_push(load_state(), timeout=5.0)
+        _panel_push(load_state(), timeout=2.0)
         return True
     except Exception as exc:  # the watchman must never die for the panel
         log_event("panel_push_failed", error=type(exc).__name__)
@@ -13698,11 +13698,11 @@ def _panel_watch_tick(now=None):
             try:
                 _status, resp = _relay_request(
                     load_state(), "GET", "/panel/refresh-status",
-                    timeout=5.0)
+                    timeout=2.0)
             except CliError:
                 resp = None  # old/down relay: periodic push still runs
             if isinstance(resp, dict) and resp.get("pending"):
-                _panel_push(load_state(), timeout=5.0)
+                _panel_push(load_state(), timeout=2.0)
                 with state_lock():
                     st2 = load_state()
                     panel2 = dict(st2.get("panel") or _blank_panel())
@@ -14217,7 +14217,7 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
                     pass
             else:
                 try:
-                    api("sendChatAction", {"chat_id": cid, "action": "typing"}, retry=False)
+                    api("sendChatAction", {"chat_id": cid, "action": "typing"}, retry=False, timeout=2.0)
                 except CliError:
                     pass
     if not stop and ack_mode == "react":
@@ -14669,7 +14669,8 @@ def _other_bot_configured():
             os.path.join(_bot_state_dir(other), "state.json"), {})
     except Exception:
         return False
-    return bool(st.get("allowed_chats"))
+    return bool(st.get("allowed_chats") or st.get("owners")
+                or st.get("bot_id") or st.get("gateway"))
 
 
 def _usage_due(now=None):
@@ -15269,7 +15270,8 @@ def cmd_watch(a):
     # consumer and confuses recovery).
     _guard_live_bot_access("getUpdates")
     try:
-        lock = _lock_watch()
+        lock = _lock_watch(
+            wait_seconds=0.2 if getattr(a, "if_running_ok", False) else 5.0)
     except CliError as exc:
         if getattr(a, "if_running_ok", False) and \
                 "another watchman is already running" in str(exc):
@@ -15321,8 +15323,8 @@ def cmd_watch(a):
             save_state(st)
         _write_text(spath("watchman.pid"), mine)
         _write_text(spath("watchman.mode"),
-                    "detached" if getattr(a, "detached", False)
-                    else "attached")
+                    ("detached" if getattr(a, "detached", False)
+                     else "attached") + f":{mine}")
         _unlink(spath("watchman.stopped"))
         _touch(spath("watchman.alive"))
         # Fresh, pid-scoped health before the first poll: a previous
@@ -15480,7 +15482,7 @@ def cmd_watch(a):
                 if now - last_at >= TYPING_INTERVAL:
                     try:
                         api("sendChatAction", {"chat_id": cid, "action": "typing"},
-                            retry=False)
+                            retry=False, timeout=2.0)
                         last_typing[cid] = now
                         typing_error_logged = False
                     except CliError as exc:
@@ -16133,6 +16135,17 @@ def _read_text_file(path):
         return ""
 
 
+def _watchman_mode(sdir):
+    """attached/detached of the CURRENT watchman pid only; a stale
+    mode file from a dead process must not decide hook wakes."""
+    raw = _read_text_file(os.path.join(sdir, "watchman.mode")).strip()
+    if ":" in raw:
+        mode, pid = raw.rsplit(":", 1)
+        cur = _read_text_file(os.path.join(sdir, "watchman.pid")).strip()
+        return mode if pid == cur and mode in ("attached", "detached") else None
+    return raw if raw in ("attached", "detached") else None
+
+
 def _bot_hook_info(bot, now):
     sdir = _bot_state_dir(bot)
     st = _read_json_file(os.path.join(sdir, "state.json"), {})
@@ -16151,8 +16164,7 @@ def _bot_hook_info(bot, now):
             "pending_since": pending_since, "health": health,
             "heartbeat_age": _age(os.path.join(sdir, "watchman.heartbeat"), now),
             "alive_age": _age(os.path.join(sdir, "watchman.alive"), now),
-            "mode": _read_text_file(
-                os.path.join(sdir, "watchman.mode")).strip() or None,
+            "mode": _watchman_mode(sdir),
             "rotating": bot == "main" and
             ((st.get("session") or {}).get("rotating_until") or 0) > now}
 
