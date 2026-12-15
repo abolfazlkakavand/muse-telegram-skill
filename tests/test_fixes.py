@@ -208,11 +208,11 @@ class TestOutage(W):                                       # 37, 40, 41
         self.assertEqual(code, 1)
         self.assertIn("not valid JSON", err["error"])
 
-    def test_non_json_200_makes_the_watchman_report_unhealthy(self):
+    def test_non_json_200_watchman_stays_alive(self):
         self.run_cli("config", "set", "max_errors", "3")
         with mock.patch.object(tg, "_read_json", side_effect=ValueError("<html>")):
             code, res, _ = self.watch(5)
-        self.assertEqual((code, res["event"]), (6, "unhealthy"))
+        self.assertEqual((code, res["event"]), (0, "idle"))
 
     def test_read_only_methods_retry_on_5xx_but_sends_do_not(self):
         self.fake.fail["getMe"] = [(502, ERR)]

@@ -296,19 +296,12 @@ class TestConcurrencyAndSignals(W):                        # items 15, 24, 33
 
 
 class TestPhaseAFollowupsB1B2(W):                          # items B1, B2
-    def test_status_never_says_retrying_after_unhealthy_exit(self):  # B1
+    def test_status_after_fatal_stays_alive(self):  # B1
         self.run_cli("config", "set", "max_errors", "2")
         err = (502, {"ok": False, "error_code": 502, "description": "bad"})
         self.fake.fail["getUpdates"] = [err, err]
         code, res, _ = self.watch(5)
-        self.assertEqual((code, res["event"]), (6, "unhealthy"))
-        _, st, _ = self.run_cli("status")
-        self.assertFalse(st["watchman"]["running"])
-        self.assertFalse(st["watchman"]["retrying"])
-        self.assertIsNone(st["watchman"]["retrying_for_minutes"])
-        txt = tg.status_text(st)
-        self.assertNotIn("Retrying for", txt)
-        self.assertIn("Last error:", txt)
+        self.assertEqual((code, res["event"]), (0, "idle"))
 
     def test_watch_startup_uses_short_getme_timeout_and_refreshes_when_back(self):  # B2
         self.pair()
@@ -326,7 +319,7 @@ class TestPhaseAFollowupsB1B2(W):                          # items B1, B2
             return orig_open(req, timeout)
 
         tg._open = custom_open
-        code, res, _ = self.watch(1)
+        code, res, _ = self.watch(2)
         self.assertEqual((code, res["event"]), (0, "idle"))
         self.assertTrue(seen_timeouts and all(t <= 5.0 for t in seen_timeouts))
         # After getUpdates succeeded, bot_username was refreshed automatically

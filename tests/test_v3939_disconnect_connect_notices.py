@@ -21,7 +21,7 @@ class T(unittest.TestCase):
         return [(x["bot"], x["event"]) for x in tg._pending_side_notices()]
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.42")
+        self.assertEqual(tg.VERSION, "3.9.43")
 
     def test_manual_and_update_pairs_immediate_separate(self):
         self.assertTrue(self.n("stopped", "manual", pid=1)["immediate"])
@@ -154,6 +154,10 @@ class GlobalFence(unittest.TestCase):
         self.assertIsNotNone(second)
         second.close()
     def test_different_bots_do_not_block_each_other(self):
+        from unittest import mock
+        with mock.patch.object(tg, "_credential_fingerprint", return_value=None):
+            self._different_bots()
+    def _different_bots(self):
         self.state("main", bot_id=111)
         first = tg._try_lock_watch(holder="watch")
         self.assertIsNotNone(first)
@@ -172,5 +176,5 @@ class GlobalFence(unittest.TestCase):
         os.environ["TELEGRAM_SKILL_HOME"] = d
         tg._LOCK_IDENTITY_CACHE.clear()
         from unittest import mock
-        with mock.patch.object(tg, "api", side_effect=tg.CliError("down", 5)):
+        with mock.patch.object(tg, "_credential_fingerprint", return_value=None):
             self.assertIsNone(tg._try_lock_watch(holder="watch"))
