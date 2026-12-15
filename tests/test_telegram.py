@@ -204,7 +204,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self._old_env = {
             k: os.environ.get(k)
-            for k in ("TELEGRAM_SKILL_HOME", "TELEGRAM_SKILL_FILES_ROOT")
+            for k in ("TELEGRAM_SKILL_HOME", "TELEGRAM_SKILL_FILES_ROOT",
+                      "MUSE_TELEGRAM_GLOBAL_LOCK_DIR",
+                      "MUSE_WATCHMAN_LOCK_TOKEN", "MUSE_WATCHMAN_LOCK_FDS")
         }
         self._old_open = tg._open
         self._old_dc = tg._dc
@@ -213,6 +215,12 @@ class Base(unittest.TestCase):
         os.makedirs(self.ws)
         os.environ["TELEGRAM_SKILL_HOME"] = os.path.join(self.tmp, "state")
         os.environ["TELEGRAM_SKILL_FILES_ROOT"] = self.ws
+        # Isolated global getUpdates fence: tests must never contend
+        # with (or poll) the live bot.
+        os.environ["MUSE_TELEGRAM_GLOBAL_LOCK_DIR"] = os.path.join(
+            self.tmp, "locks")
+        os.environ.pop("MUSE_WATCHMAN_LOCK_TOKEN", None)
+        os.environ.pop("MUSE_WATCHMAN_LOCK_FDS", None)
         self.fake = FakeTG()
         tg._open = self.fake.open
         tg._dc = None

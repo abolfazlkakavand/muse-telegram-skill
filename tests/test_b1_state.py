@@ -192,7 +192,8 @@ class TestV310Leftovers(W):                                # item 21
             t.start()
         for t in threads:
             t.join()
-        self.assertEqual(results.count("silent"), 6)
+        self.assertEqual(results.count("wake"), 1)  # one notice pair
+        self.assertEqual(results.count("silent"), 5)
         hs = tg._read_json_file(os.path.join(tg.spath("hook"), "state.json"), {})
         self.assertEqual(len(hs["restarts"]), 1)
 

@@ -4,7 +4,7 @@ from test_stage5_install_update import InstallBase, OWNER
 from test_telegram import tg
 
 class TestStage2(InstallBase):
-    def test_version(self): self.assertEqual(tg.VERSION,"3.9.38")
+    def test_version(self): self.assertEqual(tg.VERSION,"3.9.39")
     def test_concurrent_install_refused_by_lock(self):
         pend=self.approve()
         with tg._update_install_lock():

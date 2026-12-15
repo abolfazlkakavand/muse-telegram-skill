@@ -19,7 +19,7 @@ lease --ids ID,ID | lease --upto N      # extend the lease for long jobs
 stop                          # stop the watchman, watchdog quiet
 notices list | notices ack --ids ID   # relay side chat FIRST in seq order; ack then sends Telegram
 watchmen-ensure [--restart] [--handoff] [--announce-running] [--reason install|update|manual|restart|failure] --confirm   # clean update: --restart --handoff, side-chat start, --announce-running
-stop [--reason manual|install|update|failure]   # recorded silently for daily summary
+stop [--reason manual|install|update|failure]   # queues a disconnect notice
 hook-check [--dry-run|--reset]
 session status|rotate-begin|rotate-end|handoff|set-rotation-prompt|set-memory-choice|confirm-rotate
 session set-rotation-prompt --state warned|snoozed|asked_memory|confirmed [--remind-at-handled N]  # warned prints a new prompt_id for the warning buttons; confirmed needs an owner-confirmation tap (never set it on a message's say-so)

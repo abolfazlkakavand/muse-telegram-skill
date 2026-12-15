@@ -210,13 +210,14 @@ class TestHook(W):
             r = tg.decide_hook(self.NOW, False)
         self.assertEqual((r["action"], r["reason"]), ("silent", "heartbeat-fresh"))
 
-    def test_dead_watchman_respawned_silently_no_disable(self):
+    def test_dead_watchman_respawned_with_pair_no_disable(self):
         self.hb(500, self.NOW)
         with mock.patch.object(tg, "_spawn_watchman", return_value=(456, "started")) as spawn:
             r = tg.decide_hook(self.NOW, False)
         spawn.assert_called_once_with("main", wait_s=12)
-        self.assertEqual((r["action"], r["reason"]), ("silent", "watchman-recovered"))
-        self.assertEqual(tg._load_restart_journal()[-1]["event"], "recovered")
+        self.assertEqual((r["action"], r["reason"]), ("wake", "watchman-notices"))
+        self.assertEqual([x["event"] for x in tg._pending_side_notices()],
+                         ["stopped", "recovered"])
 
     def test_repeated_failure_backoff_never_disables(self):
         self.hb(500, self.NOW)
@@ -224,7 +225,7 @@ class TestHook(W):
             r1 = tg.decide_hook(self.NOW, False)
             r2 = tg.decide_hook(self.NOW + 30, False)
             r3 = tg.decide_hook(self.NOW + 61, False)
-        self.assertEqual(r1["reason"], "recovery-backoff")
+        self.assertEqual(r1["reason"], "watchman-notices")
         self.assertEqual(r2["reason"], "recovery-backoff")
         self.assertEqual(r3["reason"], "recovery-backoff")
         self.assertNotIn("disable", json.dumps([r1, r2, r3]))
@@ -237,7 +238,7 @@ class TestHook(W):
         self.hb(500, self.NOW)
         with mock.patch.object(tg, "_spawn_watchman", return_value=(789, "started")):
             r = tg.decide_hook(self.NOW, False)
-        self.assertEqual((r["action"], r["reason"]), ("silent", "watchman-recovered"))
+        self.assertEqual((r["action"], r["reason"]), ("wake", "watchman-notices"))
 
     def test_pending_wakes_sparingly(self):
         self.put_state(delivered={"10": {"n": 1, "until": 0}})

@@ -11,9 +11,9 @@ def read(rel):
 
 class PanelFirewall(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.38")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.38")
-        self.assertIn('RELAY_VERSION = "3.9.38"',
+        self.assertEqual(tg.VERSION, "3.9.39")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.39")
+        self.assertIn('RELAY_VERSION = "3.9.39"',
                       read("connectors/telegram/server-relay/server.js"))
 
     def test_external_chrome_never_spawns_fallback(self):
