@@ -97,17 +97,17 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.50"
+VERSION = "3.9.51"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
-    "3.9.50": [
+    "3.9.51": [
         "واچمن هم‌زمان با جواب دوباره شروع می‌شود و نگهبان هنگام نصب مالکیت چت را نمی‌دزدد تا پیام بعدی معطل نشود",
         "هوک برای پیام تحویل‌شدهٔ واچمن چت بیدارباش تکراری نمی‌سازد و پیام بعدی را کند نمی‌کند",
         "بعد از جواب تلگرام پیام اضافهٔ «جواب داده شد» در سایدچت نمی‌آید",
-        "بررسی مصرف فقط وقتی لازم است انجام می‌شود تا توکن و زمان نوبت کمتر شود",
+        "نشان تایپینگ بالای ربات برگشت، بدون اینکه جواب را کند کند",
     ],
     "3.9.47": [
         "تست‌ها و نسخه‌های build دیگر نمی‌توانند با اعتبارنامهٔ ربات زنده پیام بگیرند و خطای تعارض 409 بسازند",
@@ -946,8 +946,29 @@ def _send_watchman_notice(bot, notice):
 
 def _pending_side_notices():
     out = []
+    now = time.time()
     for bot in ("main", "file"):
-        out += [x for x in _load_notices(bot)
+        items = _load_notices(bot)
+        # Stale superseded notice (e.g. hook-recovery connect from an
+        # old version, never relayed, newer connect already acked):
+        # tombstone silently instead of waking the side chat forever
+        # and queueing behind real messages.
+        newest_acked_connect = max(
+            (float(x.get("at") or 0) for x in items
+             if x.get("acked") and _notice_direction(x.get("event")) == "connect"),
+            default=0)
+        changed = False
+        for x in items:
+            if (not x.get("acked") and x.get("event") != "daily-report"
+                    and now - float(x.get("at") or now) > 900
+                    and newest_acked_connect > float(x.get("at") or 0)):
+                x["acked"] = True
+                x["telegram_sent"] = True
+                changed = True
+        if changed:
+            with _notice_lock(bot):
+                _save_notices(bot, items)
+        out += [x for x in items
                 if not x.get("acked") and (x.get("immediate")
                                            or x.get("event")
                                            == "daily-report")]
@@ -14178,12 +14199,27 @@ def _effects(fresh, natives, dropped, paired, ack_mode):
         and not m.get("owner_command") and not _is_work_message(m)
         and not m.get("attachments") and not m.get("callback")
         for m in fresh)
-    if not stop and ack_mode != "none" and not _plain_owner:
+    if not stop and ack_mode != "none":
         for cid in sorted({m["chat_id"] for m in fresh}):
-            try:
-                api("sendChatAction", {"chat_id": cid, "action": "typing"}, retry=False)
-            except CliError:
-                pass
+            if _plain_owner:
+                # Owner wants the typing indicator back, but it must
+                # not delay the wake: fire it in a detached child
+                # (same bot) and deliver immediately.
+                try:
+                    _argv = [sys.executable, os.path.abspath(__file__)]
+                    if BOT_NAME == "file":
+                        _argv += ["--bot", "file"]
+                    _argv += ["typing", "--chat-id", str(cid)]
+                    subprocess.Popen(_argv, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+                except Exception:
+                    pass
+            else:
+                try:
+                    api("sendChatAction", {"chat_id": cid, "action": "typing"}, retry=False)
+                except CliError:
+                    pass
     if not stop and ack_mode == "react":
         for m in fresh:
             try:
