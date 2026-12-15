@@ -12,5 +12,5 @@ class FirewallCdpReply(unittest.TestCase):
         self.assertIn('timeout 120 systemctl restart muse-browser-relay.service',s)
         self.assertIn('waiting for relay /health',s)
     def test_version(self):
-        self.assertIn('VERSION = "3.9.51"',read('connectors/telegram/bin/telegram.py'))
+        self.assertIn('VERSION = "3.9.52"',read('connectors/telegram/bin/telegram.py'))
 if __name__=='__main__': unittest.main()
