@@ -72,14 +72,14 @@ class TestCoreFastPathDocs(unittest.TestCase):
         self.assertLess(core.index("Plain-message fast path"),
                         core.index("Reference routing (non-plain"))
         self.assertIn("decide in one glance", core)
-        self.assertIn("Never start a background `watch` on the single-bot plain path",
+        self.assertIn("Never background-watch single-bot plain",
                       core)
         self.assertIn("Dual-bot installs never hot-hold", core)
         # Usage is batched in parallel, never dropped, never serial
         # before the reply or the hold.
         self.assertIn("subscription-status status", core)
         self.assertIn("usage record", core)
-        self.assertIn("never dropped, never before the reply", core)
+        self.assertIn("only when wake `usage_due: true`", core)
         self.assertIn("Ending a single-bot plain turn without the foreground hold "
                       "is a bug", core)
 
@@ -120,7 +120,7 @@ class TestCoreFastPathDocs(unittest.TestCase):
             self.assertIn(needle, core, needle)
 
     def test_version_bumped(self):
-        self.assertEqual(tg.VERSION, "3.9.47")
+        self.assertEqual(tg.VERSION, "3.9.48")
 
 
 class TestRotationKeepsInbox(W):
