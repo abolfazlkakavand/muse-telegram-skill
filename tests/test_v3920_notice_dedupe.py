@@ -18,5 +18,5 @@ class T(unittest.TestCase):
    finally:
     if old is None:os.environ.pop("TELEGRAM_SKILL_HOME",None)
     else:os.environ["TELEGRAM_SKILL_HOME"]=old
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.50")
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.51")
 if __name__=="__main__":unittest.main()

@@ -247,7 +247,7 @@ class TestHook(W):
                                return_value=(456, "started")) as spawn:
             r1 = tg.decide_hook(self.NOW, False)
             r2 = tg.decide_hook(self.NOW + 60, False)
-        # v3.9.50: pending never blocks respawn of a dead watchman.
+        # v3.9.51: pending never blocks respawn of a dead watchman.
         self.assertGreaterEqual(spawn.call_count, 1)
         self.assertEqual(r1["action"], "wake")
         self.assertIn(r2["reason"], ("pending-wake-cooldown", "watchman-pending", "watchman-notices"))

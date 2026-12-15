@@ -1,4 +1,4 @@
-"""v3.9.50: main bot must be as fast as file bot in dual-bot installs.
+"""v3.9.51: main bot must be as fast as file bot in dual-bot installs.
 
 Field evidence 2026-12-15: file greeting ack 1.8-3.8s, main greeting
 ack 31s then redelivered at 66s. Causes: (1) a 120s foreground hot
@@ -29,8 +29,8 @@ class TestMainFastPath(W):
             {"allowed_chats": [OWNER], "owners": [OWNER]}))
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.50")
-        self.assertIn("3.9.50", tg.RELEASE_NOTES_FA)
+        self.assertEqual(tg.VERSION, "3.9.51")
+        self.assertIn("3.9.51", tg.RELEASE_NOTES_FA)
 
     def test_dual_bot_plain_no_foreground_hold(self):
         self.pair()
