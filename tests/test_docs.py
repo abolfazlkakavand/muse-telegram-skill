@@ -51,7 +51,7 @@ class TestDocs(unittest.TestCase):
         block = text.split("## Files", 1)[1].split("\n## ", 1)[0]
         files = re.findall(r"^- (\S+)$", block, re.M)
         self.assertEqual(sorted(files),
-                         ["SKILL.md", "bin/file-gateway.py", "bin/jalali.py", "bin/telegram.py",
+                         ["SKILL.md", "bin/file-gateway.py", "bin/jalali.py", "bin/telegram.py", "bin/tg.py",
                           "data/countries.json",
                           "hooks/browser-egress-firewall.sh",
                           "hooks/browser-relay-hardening.sh",

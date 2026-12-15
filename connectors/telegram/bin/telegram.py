@@ -96,12 +96,15 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.53"
+VERSION = "3.9.54"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.54": [
+        "ارسال جواب و شروع واچمن با اجرای سریع‌تر انجام می‌شود تا تأخیر اضافه کمتر شود",
+    ],
     "3.9.53": [
         "نشان تایپینگ همان لحظهٔ رسیدن پیام و بدون ساخت پروسس تازه فرستاده می‌شود",
         "ارسال جواب و شروع دوبارهٔ واچمن با مسیر سریع‌تر و بدون ساخت parser کامل انجام می‌شود",
@@ -10981,7 +10984,7 @@ def _watch_pid():
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
             cmd = fh.read()
-        if b"telegram.py" not in cmd or b"watch" not in cmd:
+        if (b"telegram.py" not in cmd and b"tg.py" not in cmd) or b"watch" not in cmd:
             return None
     except OSError:
         pass  # no /proc: trust the pid file
@@ -14521,7 +14524,7 @@ def _default_live_watchman_pid(identity):
             os.kill(pid, 0)
             with open(f"/proc/{pid}/cmdline", "rb") as fh:
                 cmd = fh.read()
-            if b"telegram.py" in cmd and b"watch" in cmd:
+            if (b"telegram.py" in cmd or b"tg.py" in cmd) and b"watch" in cmd:
                 return pid
         except Exception:
             continue
@@ -14881,13 +14884,13 @@ def _deliver():
         if _other_bot_configured():
             _other = "--bot file " if BOT_NAME == "main" else ""
             body["next"] = (
-                f"PLAIN: ONE block: python3 -S bin/telegram.py {_pfx}send "
-                f"--ack-ids {arg} + background python3 -S bin/telegram.py "
+                f"PLAIN: ONE block: python3 -S bin/tg.py {_pfx}send "
+                f"--ack-ids {arg} + background python3 -S bin/tg.py "
                 f"{_pfx}watch --if-running-ok{_usage}{_record}. "
                 "No hold/reference." + SILENT_END)
         else:
             body["next"] = (
-                f"PLAIN: python3 -S bin/telegram.py {_pfx}send "
+                f"PLAIN: python3 -S bin/tg.py {_pfx}send "
                 f"--ack-ids {arg}{_usage}; then foreground watch 120s"
                 f"{' + usage record' if body['usage_due'] else ''}. "
                 "No background watch; no reference read." + SILENT_END)
@@ -15819,7 +15822,7 @@ def _watch_pid_in(sdir, bot):
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
             cmd = fh.read()
-        if b"telegram.py" not in cmd or b"watch" not in cmd:
+        if (b"telegram.py" not in cmd and b"tg.py" not in cmd) or b"watch" not in cmd:
             return None
         if bot == "file" and b"file" not in cmd:
             return None
