@@ -97,7 +97,7 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.41"
+VERSION = "3.9.42"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
@@ -107,6 +107,12 @@ RELEASE_NOTES_FA = {
         "قطعی‌های کوتاه شبکه سریع‌تر بازیابی می‌شوند و کمتر به پیام «اتصال برگشت» می‌رسند",
         "خطای تعارض 409 و محدودیت سرعت تلگرام همچنان با فاصلهٔ امن تلاش می‌شوند",
         "علت و مدت قطعی‌ها دقیق‌تر در لاگ ثبت می‌شود",
+    ],
+    "3.9.42": [
+        "اعلان قطع و وصل واچمن فقط برای قطعی مهم ۵ دقیقه یا بیشتر می‌آید",
+        "قطعی کوتاه شبکه، بازیابی خودکار و ری‌استارت محیط فقط در گزارش روزانه ثبت می‌شود",
+        "سلامت پروسس قبلی بعد از راه‌اندازی دوباره اشتباهاً قطعی طولانی حساب نمی‌شود",
+        "قطع و وصل دستی و آپدیت همچنان فوری اعلام می‌شود",
     ],
     "3.9.41": [
         "اعلان قطع و وصل واچمن علت را ساده و روشن توضیح می‌دهد",
@@ -210,10 +216,17 @@ def _record_restart_event(event, reason, bot=None, pid=None, detail=None,
     return rec, False
 
 NOTICE_ALWAYS_REASONS = {"manual", "owner-stop", "update", "install"}
-NOTICE_FLAP_WINDOW_SECONDS = 900       # one pair per incident / 15 min
-NOTICE_RAPID_FLAP_SECONDS = 120        # disconnect <2 min after connect
+# Owner rule v3.9.42: only important notices interrupt the owner.
+# Manual/update/install disconnect+connect are immediate. Every other
+# disconnect (network, self-heal, environment/Muse restart, crash,
+# transient 409) is journal/daily-report only while it lasts <5 min;
+# at >=5 min exactly one important disconnect is sent, and the
+# recovery is sent only because that important disconnect was sent.
+NOTICE_IMPORTANT_SECONDS = 300
+NOTICE_FLAP_WINDOW_SECONDS = 900       # stopped remind: 15 min at most
 NOTICE_FAILURE_REMIND_SECONDS = 3600   # sustained failure: hourly at most
-NOTICE_GAP_PAIR_SECONDS = 20           # real no-watchman gap worth a pair
+NOTICE_GAP_JOURNAL_SECONDS = 20        # journal a no-watchman gap >=20s
+NOTICE_GAP_PAIR_SECONDS = NOTICE_IMPORTANT_SECONDS
 
 def _notice_direction(event):
     if event in ("stopped", "failed"):
@@ -222,24 +235,35 @@ def _notice_direction(event):
         return "connect"
     return None
 
-def _notice_immediate(event, reason, bot, pid=None, detail=None,
-                      at=None, force=False):
-    """Owner rule v3.9.39: real disconnect/connect transitions notify
-    immediately (update, manual stop/start, self disconnect/reconnect),
-    but fake/useless restart spam does not.
+def _important_disconnect_pending(bot):
+    """True when the last immediate transition is an unmatched
+    (important/manual/update) disconnect for this bot."""
+    imm = [x for x in _load_restart_journal()
+           if x.get("bot") == bot and x.get("immediate")
+           and _notice_direction(x.get("event"))]
+    return bool(imm) and _notice_direction(imm[-1].get("event")) == "disconnect"
 
-    State machine over the journal's immediate transitions, per bot:
-    - manual/update/install always notify, except a duplicate observer
-      of the same direction with no opposite transition between.
-    - a connect with no unmatched disconnect is fake (already-running,
-      handoff, ensure re-announce) and is suppressed.
-    - rapid flapping is coalesced: a disconnect under 2 minutes after a
-      connect, or another pair inside 15 minutes of a completed pair,
-      is journal-only. If it stays down, the hook forces one sustained
-      disconnect notice after 2 minutes, then the reconnect pair.
-    - transient 409 conflicts never raise a scary immediate failure;
-      only a sustained conflict (forced by the hook / fatal after
-      2 minutes) or a permanent webhook/credential failure does.
+def _notice_immediate(event, reason, bot, pid=None, detail=None,
+                      at=None, force=False, gap_s=None):
+    """Decide whether a transition interrupts the owner now.
+
+    - manual/update/install/owner-stop always notify, except a
+      duplicate observer of the same direction with no opposite
+      transition between.
+    - a non-manual connect notifies only paired with a prior unmatched
+      immediate disconnect (recovery only if an important disconnect
+      was actually sent); connect-only/already-running/handoff and
+      <5 min self-heal recoveries are journal-only.
+    - a non-manual disconnect notifies only when it is proven
+      sustained: ``force`` (the hook verified >=5 min down/erroring
+      for the CURRENT process), a measured ``gap_s`` >= 5 min, a
+      permanent webhook/credential failure, or a conflict that lasted
+      past the threshold. Everything else is journal/daily only.
+    - ``force`` never overrides coalescing: while an important
+      disconnect is already unmatched, repeats remind at most hourly
+      (failed) / every 15 min (stopped), however they are forced.
+      (v3.9.41 bug: a forced notice upgraded a coalesced pair based
+      on a previous process's stale health, spamming both bots.)
     """
     direction = _notice_direction(event)
     if direction is None or reason == "handoff":
@@ -263,31 +287,32 @@ def _notice_immediate(event, reason, bot, pid=None, detail=None,
                     last.get("version") == VERSION:
                 return False
         return True
-    if event == "failed" and not force:
-        text = str(detail or "").lower()
-        if ("409" in text or "conflict" in text) and \
-                "webhook" not in text and "lasted" not in text:
-            return False
     if direction == "connect":
-        # Only paired with a prior unmatched disconnect.
+        # Only paired with a prior unmatched important disconnect.
         return last_dir == "disconnect"
     # Disconnect / failure.
     if last_dir == "disconnect":
         remind = NOTICE_FAILURE_REMIND_SECONDS if event == "failed" \
             else NOTICE_FLAP_WINDOW_SECONDS
-        return force or at - last_at >= remind
+        return at - last_at >= remind
     if force:
         return True
-    if last_dir == "connect":
-        if at - last_at < NOTICE_RAPID_FLAP_SECONDS:
-            return False
-        # A completed pair inside the flap window coalesces further
-        # flapping into the journal + daily summary.
-        prev = imm[-2] if len(imm) >= 2 else None
-        if prev and _notice_direction(prev.get("event")) == "disconnect" \
-                and at - last_at < NOTICE_FLAP_WINDOW_SECONDS:
-            return False
-    return True
+    try:
+        if gap_s is not None and float(gap_s) >= NOTICE_IMPORTANT_SECONDS:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if event == "failed":
+        text = str(detail or "").lower()
+        # Permanent failures need the owner (webhook/credential) and a
+        # conflict that already lasted past the threshold is proven
+        # sustained; transient network/409/crash stays journal-only
+        # until the hook proves >=5 min for the current process.
+        if "webhook" in text or "lasted" in text or any(
+                x in text for x in ("401", "404", "unauthorized",
+                                    "credential")):
+            return True
+    return False
 
 _VERSION_TEXT_RE = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\Z")
 
@@ -573,8 +598,7 @@ def _notice_explanation(event, reason, detail=None, ctx=None):
             return ("واچمن پاسخ نمی‌داد و هنگ کرده بود",
                     "نگهبان آن را متوقف کرد و دوباره راه می‌اندازد")
         if any(x in low for x in ("network", "timeout", "timed out",
-                                  "connection", "502", "503", "504",
-                                  "قطعی بیش از")):
+                                  "connection", "502", "503", "504")):
             return ("ارتباط با تلگرام قطع شده یا پاسخ تلگرام "
                     "نرسیده است",
                     "تلاش خودکار برای وصل‌شدن ادامه دارد")
@@ -656,14 +680,15 @@ def _side_chat_notice(event, reason, bot=None, pid=None, pending=None,
              "502", "503", "504"))
         if clean_detail and not known_failure \
                 and clean_detail not in cause \
-                and "قطعی بیش از ۲ دقیقه" not in clean_detail \
+                and "قطعی بیش از" not in clean_detail \
                 and "هنگ کرده بود" not in clean_detail:
             lines.append(f"جزئیات: {clean_detail}")
     if ctx and direction == "connect" and ctx.get("changes"):
         lines += ["", "📋 تغییرات این نسخه:"]
         lines += [f"• {item}" for item in ctx["changes"]]
     immediate = _notice_immediate(event, reason, bot, pid=pid,
-                                  detail=detail, at=at, force=force)
+                                  detail=detail, at=at, force=force,
+                                  gap_s=gap_s)
     notice = {"target": "side_chat" if immediate else "restart_journal",
               "event": event, "bot": bot, "reason": reason, "pid": pid,
               "version": current_version, "text": "\n".join(lines),
@@ -10621,16 +10646,15 @@ ROT_LATER_TEXT = "باشه، همین چت می‌مونه؛ چند پیام د�
 ROT_SNOOZE_TEXT = "باشه، ۲۰ پیام دیگه یادآوری می‌کنم."
 EVENT_LINES = 500
 EXIT_UNHEALTHY = 6
-CONFLICT_PERMANENT_SECONDS = 120
+CONFLICT_PERMANENT_SECONDS = 300
 LONG_OUTAGE_SECONDS = 1800
-RECOVERY_NOTICE_MIN_SECONDS = 60
-# Poll-error retry delays (v3.9.40). A brief network reset used to be
-# stretched past the 60s recovery-notice threshold by the old linear
-# 5/10/15...s backoff plus long-poll timeouts, producing a spurious
-# "Connection is back" roughly daily. Transient network/5xx errors now
-# retry fast (bounded at 30s) so a seconds-long reset recovers well
-# under 60s; a real >=60s outage still notifies. 409 Conflict backs off
-# slower so a competing long-poll can expire; 429 keeps retry_after.
+RECOVERY_NOTICE_MIN_SECONDS = 300
+# Poll-error retry delays (v3.9.40, threshold v3.9.42). Transient
+# network/5xx errors retry fast (bounded at 30s) so a brief reset
+# recovers silently; "Connection is back" is sent only for a real
+# >=5 min outage (or when an important disconnect was already sent).
+# 409 Conflict backs off slower so a competing long-poll can expire
+# and is only fatal after 5 sustained minutes; 429 keeps retry_after.
 TRANSIENT_POLL_BACKOFF = (1, 2, 4, 8, 15, 30)
 CONFLICT_POLL_BACKOFF = (10, 20, 30)
 
@@ -10860,13 +10884,28 @@ def _kill_watch(pid):
     return None
 
 
+# When this process started. Health is scoped to (pid, started_at):
+# a previous watchman's health.json must never be read as the new
+# process's sustained outage (v3.9.41 environment-restart spam: the
+# hook respawned both bots, then forced "sustained >2 min" failures
+# from the dead processes' stale error_since before the new processes
+# had even completed a first poll).
+_PROCESS_STARTED_AT = time.time()
+
 def _health(ok, err=None, errors=0, error_since=None, retrying=None,
             error_code=None, fatal_kind=None):
     old = _read_json_file(spath("health.json"), {})
+    if not isinstance(old, dict):
+        old = {}
     is_retrying = False if ok else (bool(retrying) if retrying is not None else errors > 0)
-    since = (None if (ok or not is_retrying)
-             else (error_since if error_since is not None else old.get("error_since")))
+    # Never carry a previous process's error_since forward: sustained
+    # timing starts at THIS process's first current error, which the
+    # caller passes explicitly; omitted means unknown, not stale.
+    since = error_since if (is_retrying and error_since is not None) else None
     _write_json_file(spath("health.json"), {
+        "pid": os.getpid(),
+        "process_started_at": _PROCESS_STARTED_AT,
+        "updated_at": time.time(),
         "last_ok": iso(time.time()) if ok else old.get("last_ok"),
         "last_error": None if ok else scrub(err)[:200],
         "consecutive_errors": errors,
@@ -10874,6 +10913,56 @@ def _health(ok, err=None, errors=0, error_since=None, retrying=None,
         "retrying": is_retrying,
         "error_code": None if ok else error_code,
         "fatal_kind": None if ok else fatal_kind})
+
+def _reset_health_for_process():
+    """Fresh health at watchman spawn, before the first poll: clear a
+    previous process's errors/error_since so neither the hook nor
+    /status can mistake them for this process failing. last_ok (a
+    historical fact) is preserved."""
+    old = _read_json_file(spath("health.json"), {})
+    if not isinstance(old, dict):
+        old = {}
+    _write_json_file(spath("health.json"), {
+        "pid": os.getpid(),
+        "process_started_at": _PROCESS_STARTED_AT,
+        "updated_at": time.time(),
+        "last_ok": old.get("last_ok"),
+        "last_error": None,
+        "consecutive_errors": 0,
+        "error_since": None,
+        "retrying": False,
+        "error_code": None,
+        "fatal_kind": None})
+
+def _health_is_current(health, pid):
+    """Health belongs to the live watchman pid (not a dead predecessor
+    or a reused pid from an earlier start). Legacy health without a
+    pid is untrusted for sustained-outage timing."""
+    if not isinstance(health, dict) or not pid:
+        return False
+    return health.get("pid") == pid
+
+def _current_health_error_since(info, now):
+    """error_since only when it provably belongs to the CURRENT live
+    process and its first current error; otherwise None (stale health
+    from before a restart/spawn is ignored, never forced)."""
+    health = info.get("health") or {}
+    if not _health_is_current(health, info.get("pid")):
+        return None
+    if not (health.get("consecutive_errors") or 0) > 0:
+        return None
+    since = health.get("error_since")
+    if not _is_num(since) or float(since) > now:
+        return None
+    started = health.get("process_started_at")
+    if _is_num(started) and float(since) < float(started) - 5:
+        return None
+    updated = health.get("updated_at")
+    if _is_num(updated) and now - float(updated) > 300:
+        # A live erroring watchman rewrites health on every retry
+        # (<=~55s); older than 5 min is not current evidence.
+        return None
+    return float(since)
 
 
 def _session(st):
@@ -11069,6 +11158,10 @@ def gather_status():
     pid = _watch_pid()
     hs = _read_json_file(os.path.join(spath("hook"), "state.json"), {})
     h = _read_json_file(spath("health.json"), {})
+    if not isinstance(h, dict):
+        h = {}
+    if pid is not None and h.get("pid") is not None and h.get("pid") != pid:
+        h = {}  # stale health from a previous watchman process
     s = st.get("session") or {}
     errs = h.get("consecutive_errors", 0)
     error_since = h.get("error_since")
@@ -14888,16 +14981,20 @@ def cmd_watch(a):
         _write_text(spath("watchman.pid"), mine)
         _unlink(spath("watchman.stopped"))
         _touch(spath("watchman.alive"))
+        # Fresh, pid-scoped health before the first poll: a previous
+        # process's error_since must not look like this process has
+        # been failing since before it started.
+        _reset_health_for_process()
         # Gap with no watchman running: time since the previous watchman's
         # last heartbeat (None on the very first start).
         gap_s = _age(spath("watchman.heartbeat"))
         log_event("watch_start", pid=os.getpid(), gap_s=gap_s)
-        # Real transition notices, coalesced by _side_chat_notice:
-        # an unmatched disconnect pairs with this connect (manual /
-        # update / failure recovery); a >=20s no-watchman gap with no
-        # recorded disconnect (Muse/runtime restart killed it) queues
-        # one disconnect+connect pair. A recent handoff is an internal
-        # transfer, not a disconnect, and stays silent.
+        # Transition notices, coalesced by _side_chat_notice: an
+        # unmatched important/manual/update disconnect pairs with this
+        # connect. A no-watchman gap (environment/Muse restart killed
+        # it) is journaled from 20s but only interrupts the owner at
+        # >=5 min; shorter self-heals go to the daily report only. A
+        # recent handoff is an internal transfer, not a disconnect.
         _journal = [x for x in _load_restart_journal()
                     if x.get("bot") == BOT_NAME]
         _imm = [x for x in _journal if x.get("immediate")
@@ -14908,7 +15005,7 @@ def cmd_watch(a):
                 _imm[-1].get("reason") if _imm[-1].get("reason")
                 in NOTICE_ALWAYS_REASONS else "hook-recovery",
                 pid=os.getpid(), gap_s=gap_s)
-        elif gap_s is not None and gap_s >= NOTICE_GAP_PAIR_SECONDS \
+        elif gap_s is not None and gap_s >= NOTICE_GAP_JOURNAL_SECONDS \
                 and not any(x.get("reason") == "handoff"
                             and time.time() - float(x.get("at") or 0) < 600
                             for x in _journal):
@@ -15049,7 +15146,8 @@ def cmd_watch(a):
                     if not fatal and now - conflict_since >= CONFLICT_PERMANENT_SECONDS:
                         fatal = True
                         fatal_kind = "conflict"
-                        hint = ("Conflict (409) lasted more than 2 minutes: another "
+                        err_text = (err_text + " (lasted >5 minutes)")[:200]
+                        hint = ("Conflict (409) lasted more than 5 minutes: another "
                                 "consumer is polling this bot. Stop it (or check "
                                 "`webhook-info`) before restarting `watch`.")
                 else:
@@ -15075,7 +15173,8 @@ def cmd_watch(a):
                                   "retries indefinitely with sparse "
                                   "backoff.")})
                     sys.exit(EXIT_UNHEALTHY)
-                _health(False, exc, errors, error_since=error_since, retrying=True)
+                _health(False, exc, errors, error_since=error_since,
+                        retrying=True, error_code=code)
                 if not long_outage_logged and now - error_since >= LONG_OUTAGE_SECONDS:
                     log_event("long_outage", minutes=int((now - error_since) // 60),
                               errors=errors, error_code=code)
@@ -15105,13 +15204,18 @@ def cmd_watch(a):
                 outage_s = max(0, time.time() - error_since) if error_since is not None else 0
                 # Always log the recovery (even a brief reset) with
                 # secret-free diagnostics; the owner notice itself
-                # still requires a real >=60s outage.
+                # requires a real >=5 min / important outage.
                 log_event("outage_recovered", minutes=int(outage_s // 60),
                           duration_s=round(outage_s, 1), errors=errors,
                           error_codes=list(outage_error_codes),
                           last_error_code=outage_last_error_code,
                           error_kinds=list(outage_error_kinds))
-                if outage_s >= RECOVERY_NOTICE_MIN_SECONDS or long_outage_logged:
+                # Only important recoveries interrupt: a >=5 min
+                # outage, or one whose important disconnect notice
+                # was already sent. Shorter network/self-heal
+                # recoveries are log + daily-report only, coalesced.
+                if outage_s >= RECOVERY_NOTICE_MIN_SECONDS \
+                        or _important_disconnect_pending(BOT_NAME):
                     mins = max(1, int(outage_s // 60))
                     for cid in _owner_notify_chats(load_state()):
                         _say(cid, f"Connection is back (outage: {mins} minute(s)).")
@@ -15215,7 +15319,7 @@ def cmd_stop(a):
         out({"ok": False, "killed_pid": killed, "still_running": True,
              "error": "watchman is still running after SIGTERM/SIGKILL",
              "side_chat_notice": _side_chat_notice(
-                 "failed", "failure", pid=killed,
+                 "failed", "failure", pid=killed, force=True,
                  detail="بعد از دستور توقف هنوز در حال اجراست")})
         sys.exit(1)
     _notice = (_side_chat_notice("stopped", reason, pid=killed)
@@ -15510,9 +15614,9 @@ def _daily_report_text(report_date, events, tz):
         lines.append("• خطاها: " + "، ".join(
             f"{k} ×{_ltr(v)}" for k, v in sorted(kinds.items())))
     lines.append("• نگهبان فعال است و در صورت قطع، خودش با فاصلهٔ "
-                 "افزایشی دوباره وصل می‌شود؛ قطع‌ووصل واقعی فوری "
-                 "اعلام می‌شود و تکرارهای پشت‌سرهم در همین گزارش "
-                 "خلاصه می‌شوند.")
+                 "افزایشی دوباره وصل می‌شود؛ فقط قطع دستی/آپدیت و "
+                 "قطعی ۵ دقیقه یا بیشتر فوری اعلام می‌شود و "
+                 "قطعی‌های کوتاه‌تر در همین گزارش خلاصه می‌شوند.")
     return "\n".join(lines)
 
 def _maybe_daily_report(now, hs, dry, any_active):
@@ -15615,8 +15719,9 @@ def _decide_hook(now, dry, reset):
 
     The hook itself respawns dead watchmen detached at zero model
     tokens. It NEVER disables itself. Model wakes are only for a real
-    pending message, one coalesced disconnect/connect notice pair per
-    incident, and the once-daily 09:00 summary. Crash/permanent
+    pending message, an important (>=5 min / manual / update)
+    disconnect/connect notice, and the once-daily 09:00 summary;
+    shorter self-heals are journal/daily only. Crash/permanent
     failures retry forever with sparse backoff, so a transient fault
     can never strand the bot behind a disabled hook or an app-only
     recovery step."""
@@ -15667,19 +15772,24 @@ def _decide_hook(now, dry, reset):
                 bs["attempts"] = 0
                 bs["next_attempt"] = 0
             bs["last_pid"] = info["pid"]
-            if (info["health"].get("consecutive_errors") or 0) > 0:
+            bs.pop("down_since", None)
+            _since = _current_health_error_since(info, now)
+            if _since is not None:
                 alive_erroring = True
-                # Sustained outage (>2 min, incl. 409 conflict): one
-                # disconnect notice; transient errors stay silent and
-                # the reconnect pairs with it. Coalescing in
-                # _side_chat_notice prevents repeats.
-                _since = info["health"].get("error_since")
-                if not dry and _is_num(_since) \
-                        and now - float(_since) >= 120:
+                # Sustained outage of the CURRENT process (>=5 min
+                # since its first current error): one important
+                # disconnect notice with the accurate recorded cause;
+                # transient errors and stale health from a previous
+                # process stay silent (journal/daily only).
+                if not dry and now - _since >= NOTICE_IMPORTANT_SECONDS:
+                    _err = str(info["health"].get("last_error") or "").strip()
+                    _detail = ("قطعی بیش از ۵ دقیقه ادامه دارد؛ "
+                               "تلاش خودکار برای وصل‌شدن ادامه دارد")
+                    if _err:
+                        _detail = f"{_detail}؛ آخرین خطا: {_err}"[:200]
                     _side_chat_notice(
                         "failed", "failure", bot=bot, pid=info["pid"],
-                        detail="قطعی بیش از ۲ دقیقه ادامه دارد؛ "
-                               "تلاش خودکار برای وصل‌شدن ادامه دارد",
+                        detail=_detail, gap_s=now - _since,
                         at=now, force=True)
             # Hung process: alive file is touched every loop/backoff;
             # five silent minutes means it is wedged, not polling.
@@ -15707,6 +15817,12 @@ def _decide_hook(now, dry, reset):
             # detached watchman would only redeliver it. Wake sparingly.
             pending_bots.append(bot)
             continue
+        if not bs.get("down_since"):
+            # Sustained timing from when it actually went down (last
+            # heartbeat), not from when this hook first noticed; an
+            # environment restart can kill hook and watchmen together.
+            _gap0 = info["heartbeat_age"]
+            bs["down_since"] = now - float(_gap0) if _is_num(_gap0) else now
         if dry:
             backoff.append(bot)
             continue
@@ -15740,19 +15856,24 @@ def _decide_hook(now, dry, reset):
             bs["last_pid"] = pid
             bs["last_success"] = now
             recovered.append(bot)
-            # One disconnect+connect pair per incident: queue the
-            # disconnect first if none is unmatched (environment
-            # restart killed it silently), then the reconnect.
-            # _side_chat_notice coalesces rapid flapping.
+            _down_since = bs.pop("down_since", None)
+            _eff_gap = gap
+            if _is_num(_down_since):
+                _eff_gap = max(float(gap or 0), now - float(_down_since))
+            info["pid"] = pid
+            # Journal the disconnect+connect pair; _side_chat_notice
+            # interrupts only if the gap was >=5 min (or an important
+            # disconnect is already unmatched, pairing the recovery).
+            # A <5 min environment/self-heal recovery is daily-only.
             _imm = [x for x in _load_restart_journal()
                     if x.get("bot") == bot and x.get("immediate")
                     and _notice_direction(x.get("event"))]
             if not _imm or _notice_direction(
                     _imm[-1].get("event")) != "disconnect":
                 _side_chat_notice("stopped", "unexpected-gap", bot=bot,
-                                  pid=_old_pid, gap_s=gap, at=now)
+                                  pid=_old_pid, gap_s=_eff_gap, at=now)
             _side_chat_notice("recovered", "hook-recovery", bot=bot,
-                              pid=pid, gap_s=gap, at=now)
+                              pid=pid, gap_s=_eff_gap, at=now)
         else:
             bs["attempts"] = int(bs.get("attempts") or 0) + 1
             bs["counted_spawn"] = now
@@ -15767,25 +15888,44 @@ def _decide_hook(now, dry, reset):
                 detail=(f"راه‌اندازی خودکار ناموفق ({kind or 'crash'})؛ "
                         f"تلاش بعدی خودکار است"), at=now)
 
-    # Sustained disconnect that was coalesced as rapid flapping:
-    # after 2 minutes still down, force the one disconnect notice.
+    # Sustained disconnect: still down >=5 min (from the actual
+    # down_since, not first hook sighting) forces the one important
+    # disconnect notice; force never overrides coalescing, so an
+    # already-announced outage is not re-announced. Cause is stated
+    # accurately: a recorded fatal kind/last error when there is one,
+    # otherwise unknown -- never generically labelled "network".
     if not dry:
         for info in active:
             bot = info["bot"]
             bs = hs["bots"].get(bot) or {}
-            if not info["pid"] and bot in backoff:
+            if info["pid"]:
+                bs.pop("down_since", None)
+            elif bot not in pending_bots:
                 since = bs.get("down_since")
                 if not since:
-                    bs["down_since"] = now
-                elif now - float(since) >= 120:
-                    _side_chat_notice(
-                        "stopped", "unexpected-gap", bot=bot,
-                        pid=bs.get("last_pid"),
-                        detail="قطعی بیش از ۲ دقیقه ادامه دارد؛ "
-                               "تلاش خودکار برای وصل‌شدن ادامه دارد",
-                        at=now, force=True)
-            elif info["pid"]:
-                bs.pop("down_since", None)
+                    _gap0 = info["heartbeat_age"]
+                    bs["down_since"] = (now - float(_gap0)
+                                        if _is_num(_gap0) else now)
+                elif now - float(since) >= NOTICE_IMPORTANT_SECONDS:
+                    _kind = _fatal_kind(info)
+                    _err = str((info["health"] or {}).get(
+                        "last_error") or "").strip()
+                    if _kind or _err:
+                        _detail = ("قطعی بیش از ۵ دقیقه ادامه دارد؛ "
+                                   "تلاش خودکار برای وصل‌شدن ادامه دارد")
+                        if _err:
+                            _detail = f"{_detail}؛ آخرین خطا: {_err}"[:200]
+                        _side_chat_notice(
+                            "failed", "failure", bot=bot,
+                            pid=bs.get("last_pid"), detail=_detail,
+                            gap_s=now - float(since), at=now, force=True)
+                    else:
+                        _side_chat_notice(
+                            "stopped", "unexpected-gap", bot=bot,
+                            pid=bs.get("last_pid"),
+                            detail="قطعی بیش از ۵ دقیقه ادامه دارد؛ "
+                                   "تلاش خودکار برای وصل‌شدن ادامه دارد",
+                            gap_s=now - float(since), at=now, force=True)
     # Wake once per incident for queued disconnect/connect notices.
     # Notices created by an agent command (manual/update) get a short
     # grace period so that agent relays+acks them itself; hook-created

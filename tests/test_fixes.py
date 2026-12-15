@@ -192,7 +192,9 @@ class TestOutage(W):                                       # 37, 40, 41
         self.hb(500, now)                                    # no clean batch for a while
         tg._touch(tg.spath("watchman.alive"))
         tg._write_json_file(tg.spath("health.json"),
-                            {"consecutive_errors": 3, "retrying": True,
+                            {"pid": 4242, "process_started_at": now - 600,
+                             "updated_at": now, "error_since": now - 60,
+                             "consecutive_errors": 3, "retrying": True,
                              "last_error": "502"})
         with mock.patch.object(tg, "_watch_pid_in", return_value=4242):
             r = tg.decide_hook(now, True)

@@ -100,7 +100,7 @@ class TestWatchErrorsAndOutage(W):                         # item 4
             code, res, _ = self.watch(5)
         self.assertEqual((code, res["event"]), (0, "idle"))
 
-    def test_409_lasting_over_two_minutes_exits_unhealthy(self):
+    def test_409_lasting_over_five_minutes_exits_unhealthy(self):
         now = [1_700_000_000.0]
 
         def fake_time():
@@ -109,10 +109,10 @@ class TestWatchErrorsAndOutage(W):                         # item 4
         def fake_sleep(sec):
             now[0] += sec
 
-        self.fake.fail["getUpdates"] = [(409, ERR409)] * 10
+        self.fake.fail["getUpdates"] = [(409, ERR409)] * 15
         with mock.patch.object(tg.time, "time", side_effect=fake_time), \
                 mock.patch.object(tg.time, "sleep", side_effect=fake_sleep):
-            code, res, _ = self.watch(10)
+            code, res, _ = self.watch(15)
         self.assertEqual((code, res["event"]), (6, "unhealthy"))
         self.assertGreaterEqual(now[0] - 1_700_000_000.0, tg.CONFLICT_PERMANENT_SECONDS)
 
@@ -146,7 +146,7 @@ class TestWatchErrorsAndOutage(W):                         # item 4
             # loops to pass the same 30-minute long-outage mark.
             code, res, _ = self.watch(75)
             self.assertEqual((code, res["event"]), (0, "idle"))
-            with mock.patch.object(tg, "_watch_pid", return_value=4242):
+            with mock.patch.object(tg, "_watch_pid", return_value=os.getpid()):
                 _, st, _ = self.run_cli("status")
             self.assertTrue(st["watchman"]["retrying"])
             self.assertGreaterEqual(st["watchman"]["retrying_for_minutes"], 30)
@@ -157,11 +157,11 @@ class TestWatchErrorsAndOutage(W):                         # item 4
             self.assertEqual(len([e for e in events if e["event"] == "long_outage"]), 1)
 
         # Now run a full outage -> recovery cycle in a single watch call
-        fail_count["n"] = 83  # 7 more failures: outage >= 60s
+        fail_count["n"] = 70  # 20 more failures: outage >= 5 min
         sent_before = len(self.fake.sent)
         with mock.patch.object(tg.time, "time", side_effect=fake_time), \
                 mock.patch.object(tg.time, "sleep", side_effect=fake_sleep):
-            code, res, _ = self.watch(10)
+            code, res, _ = self.watch(25)
         self.assertEqual((code, res["event"]), (0, "idle"))
         notices = [s["text"] for s in self.fake.sent[sent_before:]
                    if "Connection is back" in s["text"]]

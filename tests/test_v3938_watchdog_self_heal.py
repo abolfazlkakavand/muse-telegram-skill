@@ -25,22 +25,23 @@ class T(unittest.TestCase):
         (d / "state.json").write_text(json.dumps(st))
         return d
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.41")
-    def test_both_bots_recovered_with_one_pair_each(self):
+        self.assertEqual(tg.VERSION, "3.9.42")
+    def test_both_bots_recovered_short_gap_journal_only(self):
+        # Environment restart, both respawned quickly (<5 min gap):
+        # journal/daily only, no wake, no pending spam (v3.9.42).
         self.write_state("file")
         now = datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc).timestamp()
         with mock.patch.object(tg, "_spawn_watchman",
                                side_effect=[(101, "started"), (102, "started")]) as spawn:
             r = tg.decide_hook(now, False)
         self.assertEqual(spawn.call_count, 2)
-        self.assertEqual((r["action"], r["reason"]), ("wake", "watchman-notices"))
+        self.assertEqual((r["action"], r["reason"]), ("silent", "watchman-recovered"))
         self.assertEqual([(x["bot"], x["event"]) for x in tg._load_restart_journal()],
                          [("main", "stopped"), ("main", "recovered"),
                           ("file", "stopped"), ("file", "recovered")])
-        pend = tg._pending_side_notices()
-        self.assertEqual([(x["bot"], x["event"]) for x in pend],
-                         [("main", "stopped"), ("main", "recovered"),
-                          ("file", "stopped"), ("file", "recovered")])
+        self.assertTrue(all(not x["immediate"]
+                            for x in tg._load_restart_journal()))
+        self.assertEqual(tg._pending_side_notices(), [])
     def test_intentional_stop_never_revived(self):
         d = pathlib.Path(tg._bot_state_dir("main")); (d / "watchman.stopped").write_text("x")
         now = datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc).timestamp()

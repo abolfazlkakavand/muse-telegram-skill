@@ -1,4 +1,4 @@
-"""v3.9.41: every disconnect/connect notice explains itself.
+"""v3.9.42: every disconnect/connect notice explains itself.
 
 Update notices carry the version transition and a short tidy
 changelog; manual/auto/crash/network/409/webhook/token/Muse-restart
@@ -37,27 +37,27 @@ class T(unittest.TestCase):
         return tg._side_chat_notice(event, reason, at=self.t + dt, **kw)
 
     def test_version_and_bundled_notes(self):
-        self.assertEqual(tg.VERSION, "3.9.41")
+        self.assertEqual(tg.VERSION, "3.9.42")
         self.assertIn(tg.VERSION, tg.RELEASE_NOTES_FA)
         self.assertTrue(2 <= len(tg.RELEASE_NOTES_FA[tg.VERSION]) <= 4)
 
     def test_update_pair_transition_downtime_changelog_both_bots(self):
         for bot, pid in (("main", 13810), ("file", 9534)):
             down = self.n("stopped", "update", bot=bot, pid=pid,
-                          from_version="3.9.40", to_version="3.9.41")
+                          from_version="3.9.40", to_version="3.9.42")
             self.assertIn("به‌روزرسانی اسکیل از نسخه ⁦3.9.40⁩ "
-                          "به نسخه ⁦3.9.41⁩", down["text"])
+                          "به نسخه ⁦3.9.42⁩", down["text"])
             self.assertIn("نسخه فعلی: ⁦3.9.40⁩", down["text"])
             self.assertNotIn("تغییرات این نسخه", down["text"])
             up = self.n("started", "update", 2, bot=bot, pid=pid,
-                        from_version="3.9.40", to_version="3.9.41")
-            self.assertIn("نسخه فعلی: ⁦3.9.41⁩", up["text"])
+                        from_version="3.9.40", to_version="3.9.42")
+            self.assertIn("نسخه فعلی: ⁦3.9.42⁩", up["text"])
             self.assertIn("مدت قطعی: ⁦2⁩ ثانیه", up["text"])
             self.assertIn("بازیابی: نسخهٔ جدید اجرا شد", up["text"])
             self.assertIn("📋 تغییرات این نسخه:", up["text"])
             self.assertIn("• اعلان قطع و وصل واچمن", up["text"])
             self.assertEqual(up["from_version"], "3.9.40")
-            self.assertEqual(up["to_version"], "3.9.41")
+            self.assertEqual(up["to_version"], "3.9.42")
             self.assertTrue(up["changes"])
         pend = tg._pending_side_notices()
         self.assertEqual([(x["bot"], x["event"]) for x in pend],
@@ -124,7 +124,7 @@ class T(unittest.TestCase):
                 notice = self.n("failed", "failure", pid=10 + i,
                                 detail=detail, force=True)
                 self.assertIn(expected, notice["text"], detail)
-                self.assertIn("نسخه فعلی: ⁦3.9.41⁩", notice["text"])
+                self.assertIn("نسخه فعلی: ⁦3.9.42⁩", notice["text"])
                 self.assertIn("وضعیت:", notice["text"])
         os.environ["TELEGRAM_SKILL_HOME"] = self.tmp.name
 

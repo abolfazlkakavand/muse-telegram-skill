@@ -21,7 +21,7 @@ class T(unittest.TestCase):
         return [(x["bot"], x["event"]) for x in tg._pending_side_notices()]
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.41")
+        self.assertEqual(tg.VERSION, "3.9.42")
 
     def test_manual_and_update_pairs_immediate_separate(self):
         self.assertTrue(self.n("stopped", "manual", pid=1)["immediate"])
@@ -39,26 +39,36 @@ class T(unittest.TestCase):
         self.assertEqual(self.pend(), [])
 
     def test_self_disconnect_reconnect_pair_then_flap_coalesced(self):
-        self.assertTrue(self.n("stopped", "unexpected-gap", pid=1)["immediate"])
-        self.assertTrue(self.n("recovered", "hook-recovery", 40, pid=2)["immediate"])
-        # Rapid flapping inside 15 min: journal only, no new notices.
+        # <5 min self-heal: journal/daily only, no interruption.
+        self.assertTrue(self.n("stopped", "unexpected-gap", pid=1,
+                               gap_s=134)["suppressed"])
+        self.assertTrue(self.n("recovered", "hook-recovery", 40, pid=2,
+                               gap_s=134)["suppressed"])
+        self.assertEqual(self.pend(), [])
+        # >=5 min gap: one important disconnect + its recovery.
+        self.assertTrue(self.n("stopped", "unexpected-gap", 400, pid=2,
+                               gap_s=400)["immediate"])
+        self.assertTrue(self.n("recovered", "hook-recovery", 440, pid=3,
+                               gap_s=400)["immediate"])
+        # Rapid flapping after that: journal only, no new notices.
         for i in range(5):
-            self.assertTrue(self.n("stopped", "unexpected-gap", 80 + i * 60,
-                                   pid=2 + i)["suppressed"])
-            self.assertTrue(self.n("recovered", "hook-recovery", 110 + i * 60,
-                                   pid=3 + i)["suppressed"])
+            self.assertTrue(self.n("stopped", "unexpected-gap", 480 + i * 60,
+                                   pid=3 + i, gap_s=30)["suppressed"])
+            self.assertTrue(self.n("recovered", "hook-recovery", 510 + i * 60,
+                                   pid=4 + i, gap_s=30)["suppressed"])
         self.assertEqual(self.pend(), [("main", "stopped"), ("main", "recovered")])
-        # After the flap window a fresh pair notifies again.
-        self.assertTrue(self.n("stopped", "unexpected-gap", 1000, pid=9)["immediate"])
-        self.assertTrue(self.n("recovered", "hook-recovery", 1040, pid=10)["immediate"])
 
     def test_sustained_disconnect_forced_after_coalesce(self):
-        self.n("stopped", "unexpected-gap", pid=1)
-        self.n("recovered", "hook-recovery", 40, pid=2)
+        self.n("stopped", "unexpected-gap", pid=1, gap_s=60)
+        self.n("recovered", "hook-recovery", 40, pid=2, gap_s=60)
         self.assertTrue(self.n("stopped", "unexpected-gap", 80, pid=2)["suppressed"])
-        forced = self.n("stopped", "unexpected-gap", 220, pid=2, force=True)
+        # Hook proves >=5 min still down: one important disconnect.
+        forced = self.n("stopped", "unexpected-gap", 380, pid=2, force=True)
         self.assertTrue(forced["immediate"])
-        self.assertTrue(self.n("recovered", "hook-recovery", 400, pid=3)["immediate"])
+        # Force never overrides coalescing of the announced outage.
+        self.assertTrue(self.n("stopped", "unexpected-gap", 400, pid=2,
+                               force=True)["suppressed"])
+        self.assertTrue(self.n("recovered", "hook-recovery", 500, pid=3)["immediate"])
 
     def test_transient_409_silent_sustained_and_webhook_notify(self):
         self.assertTrue(self.n("failed", "failure",
@@ -66,11 +76,11 @@ class T(unittest.TestCase):
                                       "by other getUpdates request")["suppressed"])
         self.assertEqual(self.pend(), [])
         sustained = self.n("failed", "failure", 180,
-                           detail="telegram error 409: Conflict (lasted >2 minutes)")
+                           detail="telegram error 409: Conflict (lasted >5 minutes)")
         self.assertTrue(sustained["immediate"])
         # Repeat failure inside the hour coalesces; reconnect pairs.
         self.assertTrue(self.n("failed", "failure", 300,
-                               detail="telegram error 409: Conflict (lasted >2 minutes)",
+                               detail="telegram error 409: Conflict (lasted >5 minutes)",
                                pid=5)["suppressed"])
         self.assertTrue(self.n("recovered", "hook-recovery", 600, pid=6)["immediate"])
 
@@ -83,8 +93,8 @@ class T(unittest.TestCase):
         self.assertEqual(len(self.pend()), 2)
 
     def test_per_bot_independent(self):
-        self.n("stopped", "unexpected-gap", bot="main", pid=1)
-        self.n("stopped", "unexpected-gap", bot="file", pid=2)
+        self.n("stopped", "unexpected-gap", bot="main", pid=1, gap_s=400)
+        self.n("stopped", "unexpected-gap", bot="file", pid=2, gap_s=400)
         self.n("recovered", "hook-recovery", 40, bot="file", pid=3)
         self.n("recovered", "hook-recovery", 50, bot="main", pid=4)
         self.assertEqual(self.pend(), [("main", "stopped"), ("file", "stopped"),
