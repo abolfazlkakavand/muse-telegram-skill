@@ -96,12 +96,16 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.55"
+VERSION = "3.9.56"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.56": [
+        "مسیر سریع ارسال با سرور برگشت: وقتی می‌گویی با سرور بگیر و بفرست، سرور مستقیم دانلود و ارسال می‌کند",
+        "در این مسیر مرورگر، جستجوی وب، خواندن دوبارهٔ دستورها و دانلود محلی انجام نمی‌شود",
+    ],
     "3.9.55": [
         "حالت داغ سریع هر دو ربات برگشت؛ پیام بعدی در همان نوبت و بدون بیدارباش سرد جواب می‌گیرد",
         "هر دو ربات هم‌زمان دریافت می‌شوند تا پیام یک ربات پشت حالت داغ ربات دیگر صف نشود",
@@ -7923,6 +7927,46 @@ _WORK_KEYWORDS = (
 )
 
 
+# Explicit server fetch-send fast path (v3.9.56, owner stage 1).
+# Root cause of the ~40s sends: an explicit «با سرور بگیر و بفرست»
+# was routed as generic WORK (read references/tasks.md first, URL
+# file = download yourself), so the agent opened a browser / web
+# search / re-read instructions / delegated before the server ever
+# fetched. This detector recognises ONLY the owner's own private
+# words asking for the server to fetch AND send; its wake carries
+# no read_references and a directive `next` that forbids browser,
+# web search, reference re-reads, local download and delegation.
+SERVER_FETCH_LABEL = "سرور فایل را دانلود و ارسال می‌کند"
+_SERVER_PHRASES = ("با سرور", "از سرور", "سرور خودم", "سرورم",
+                   "روی سرور", "سرور فایل", "fetch-send",
+                   "server fetch", "my server")
+_SERVER_GET = ("بگیر", "دریافت", "دانلود", "fetch", "download", "get")
+_SERVER_SEND = ("بفرست", "ارسال", "send")
+
+
+def _server_fetch_request(m):
+    """True when the owner explicitly asks his server to fetch a
+    file and send it («با سرور دریافت کن و بعد بفرست» and close
+    variants). Owner private words only — never forwarded text,
+    groups, non-owners, commands or callbacks."""
+    if not isinstance(m, dict) or not m.get("from_owner") \
+            or m.get("chat_type") != "private" \
+            or m.get("owner_command") or m.get("callback") \
+            or m.get("live_status_cancel") or m.get("pair_pending") \
+            or m.get("group_reply_choice") or m.get("poll_closed") \
+            or m.get("forward_origin"):
+        return False
+    text = m.get("text") or ""
+    if text.strip().startswith("/"):
+        return False
+    norm = text.replace("ي", "ی").replace("ك", "ک") \
+        .replace("‌", " ").lower()
+    if not any(w in norm for w in _SERVER_PHRASES):
+        return False
+    return (any(w in norm for w in _SERVER_GET)
+            and any(w in norm for w in _SERVER_SEND))
+
+
 def _work_label(m):
     """Honest live-status label when an owner-private message asks for
     real work (download/file/link/build/fix/research/...), else None.
@@ -7939,6 +7983,8 @@ def _work_label(m):
     text = m.get("text") or ""
     if text.strip().startswith("/"):
         return None
+    if _server_fetch_request(m):
+        return SERVER_FETCH_LABEL
     # Arabic-script variants the owner may type (ي/ك) match the
     # Persian forms; ZWNJ becomes a space so «درست‌کن» still matches
     # the «درست کن» phrase.
@@ -8087,6 +8133,8 @@ def _status_text(rec, now=None):
     fa = _STATUS_LABEL_FA.get(label.lower())
     if fa:
         label = fa
+    if label == SERVER_FETCH_LABEL:
+        return f"⏳ {label}…\nزمان گذشته: {elapsed}"
     if re.search(r"[\u0600-\u06FF]", label):
         return f"⏳ میوز داره {label}…\nزمان گذشته: {elapsed}"
     return (f"⏳ Muse is {label}…\n"
@@ -14651,7 +14699,7 @@ def _read_references(due, should_warn=False, rotation_action=False):
     for m in due:
         if m.get("owner_command"):
             tags.add(m["owner_command"])
-        if _is_work_message(m):
+        if _is_work_message(m) and not _server_fetch_request(m):
             tags.add("work")
         for key in ("live_status_cancel", "group_reply_choice",
                     "pair_pending", "revoke_backup", "poll_closed"):
@@ -14695,7 +14743,7 @@ def _reference_sections(due, should_warn=False):
     for m in due:
         if m.get("owner_command"):
             tags.append(m["owner_command"])
-        if _is_work_message(m):
+        if _is_work_message(m) and not _server_fetch_request(m):
             tags.append("work")
         for key in ("live_status_cancel", "poll_closed"):
             if m.get(key):
@@ -14850,15 +14898,40 @@ def _deliver():
             f"{_pfx}status-start --chat-id {m['chat_id']} "
             f"--task-id {m['update_id']}:work --label '{label}' "
             f"--confirm" for m, label in work)
-        work_next = (
-            "WORK, not plain: FIRST parallel block = background "
-            f"{'watch-both' if _other_bot_configured() else 'watch'} + {starts}. Then read references/tasks.md "
-            "(section in reference_sections) before other work. "
-            f"Reply + ack --ack-ids {arg} at end. Redelivery: "
-            f"completed-check --ids {arg} FIRST; completed = ack "
-            "only. URL file: download yourself to "
-            "~/workspace/downloads/, send --delete-after-send; "
-            "fetch-send only if necessary/owner asks." + SILENT_END)
+        if all(_server_fetch_request(m) for m, _ in work):
+            # Explicit server fetch-send: no reference read, no
+            # browser/web search, no local download, no delegation.
+            body["server_fetch_fast_path"] = True
+            _fm = work[0][0]
+            work_next = (
+                "SERVER FETCH-SEND FAST PATH, not plain: FIRST "
+                "parallel block = background "
+                f"{'watch-both' if _other_bot_configured() else 'watch'} + {starts}. "
+                "Then IMMEDIATELY fetch-send on the file server: "
+                f"python3 -S bin/tg.py --bot file fetch-send "
+                f"--chat-id {_fm['chat_id']} --url <direct https "
+                f"link> --ack-ids {_fm['update_id']} "
+                f"--status-task-id {_fm['update_id']}:work "
+                "--confirm. If the message has no direct link, "
+                "resolve it with ONE direct source lookup only "
+                "(e.g. the project's GitHub/F-Droid release API), "
+                "then fetch-send at once. FORBIDDEN on this path: "
+                "browser, web search, re-reading SKILL.md or any "
+                "reference, local download, url-probe, delegation/"
+                "subagent. The server downloads and sends; never "
+                "download it yourself. Redelivery: "
+                f"completed-check --ids {arg} FIRST; completed = "
+                "ack only, never resend." + SILENT_END)
+        else:
+            work_next = (
+                "WORK, not plain: FIRST parallel block = background "
+                f"{'watch-both' if _other_bot_configured() else 'watch'} + {starts}. Then read references/tasks.md "
+                "(section in reference_sections) before other work. "
+                f"Reply + ack --ack-ids {arg} at end. Redelivery: "
+                f"completed-check --ids {arg} FIRST; completed = ack "
+                "only. URL file: download yourself to "
+                "~/workspace/downloads/, send --delete-after-send; "
+                "fetch-send only if necessary/owner asks." + SILENT_END)
         if len(chats_in_due) > 1:
             body["next"] = next_msg + " " + work_next
         else:

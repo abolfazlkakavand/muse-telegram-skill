@@ -6,7 +6,7 @@ tg=importlib.util.module_from_spec(spec);sys.modules["tg55"]=tg;spec.loader.exec
 SKILL=(ROOT/"connectors/telegram/SKILL.md").read_text();SRC=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
 class V3955(unittest.TestCase):
  def test_version(self):
-  self.assertEqual(tg.VERSION,"3.9.55");self.assertIn("3.9.55",tg.RELEASE_NOTES_FA);self.assertIn("v3.9.55",SKILL)
+  self.assertEqual(tg.VERSION,"3.9.56");self.assertIn("3.9.56",tg.RELEASE_NOTES_FA);self.assertIn("v3.9.56",SKILL)
  def test_combined_hot_hold(self):
   self.assertIn("def cmd_watch_both",SRC);self.assertIn("watch-both yield_ms=120000",SRC)
   self.assertIn("polls BOTH bots",SKILL);self.assertIn("no cold wake",SKILL)
