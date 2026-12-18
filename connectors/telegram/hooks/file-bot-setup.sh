@@ -165,11 +165,11 @@ read -rp "owner chat id (numeric): " OWNER_CHAT_ID
   die "All five values are required; rerun."
 
 # --- Local Bot API server: prebuilt download, source-build fallback. ---
-PREBUILT_URL="https://github.com/abolfazlmsr/muse-telegram-skill/releases/download/v3.9.59/telegram-bot-api-ubuntu24.04-x86_64.tar.gz"
+PREBUILT_URL="https://github.com/abolfazlmsr/muse-telegram-skill/releases/download/v3.9.60/telegram-bot-api-ubuntu24.04-x86_64.tar.gz"
 # SHA256 pinned HERE, in the script the owner reviewed — never fetched
 # from the same release as the binary (whoever controls that release
 # would control both). Bump only with a new reviewed prebuilt.
-PREBUILT_SHA256="0ec54c6bd04e1c512c0c10d661666e52415d0bc443a19b9bd04b0ad5eb2f0247"
+PREBUILT_SHA256="6f1987a7e91814cc4a2096b2181ad8e4f049984ff226566ae28dbe874e707122"
 if [ ! -x /usr/local/bin/telegram-bot-api ]; then
   if [ "$PREBUILT_OK" = 1 ]; then
     echo "Downloading prebuilt telegram-bot-api (Ubuntu 24.04 x86_64)..."

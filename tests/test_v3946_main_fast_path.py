@@ -29,8 +29,8 @@ class TestMainFastPath(W):
             {"allowed_chats": [OWNER], "owners": [OWNER]}))
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.59")
-        self.assertIn("3.9.59", tg.RELEASE_NOTES_FA)
+        self.assertEqual(tg.VERSION, "3.9.60")
+        self.assertIn("3.9.60", tg.RELEASE_NOTES_FA)
 
     def test_dual_bot_plain_combined_hot_hold(self):
         self.pair()

@@ -53,8 +53,8 @@ class T(unittest.TestCase):
         return d
 
     def test_version_and_notes(self):
-        self.assertEqual(tg.VERSION, "3.9.59")
-        self.assertIn("3.9.59", tg.RELEASE_NOTES_FA)
+        self.assertEqual(tg.VERSION, "3.9.60")
+        self.assertIn("3.9.60", tg.RELEASE_NOTES_FA)
 
     def test_lock_identity_needs_no_network(self):
         with mock.patch.object(tg, "api",

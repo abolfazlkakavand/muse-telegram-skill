@@ -35,7 +35,7 @@ class NoLivePollFromTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.59")
+        self.assertEqual(tg.VERSION, "3.9.60")
 
     def test_isolated_state_refuses_live_api(self):
         with self.assertRaises(tg.CliError) as cm:
