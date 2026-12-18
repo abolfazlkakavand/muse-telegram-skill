@@ -15,7 +15,7 @@ class T(unittest.TestCase):
   d=pathlib.Path(tg._bot_state_dir(bot));d.mkdir(parents=True,exist_ok=True)
   st={"allowed_chats":[111],"owners":[111],"bot_id":12345,"config":{"timezone":"Asia/Tehran"},"delivered":({"1":{"msg":{},"delivered_at":delivered_at,"arrived_at":delivered_at}} if pending else {}),"session":{}}
   (d/"state.json").write_text(json.dumps(st));return d
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.55");self.assertIn("3.9.53",tg.RELEASE_NOTES_FA)
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.56");self.assertIn("3.9.53",tg.RELEASE_NOTES_FA)
  def test_notices_do_not_ride_message_wake(self):
   self.assertNotIn('body["pending_side_notices"] = _pend_notices',SRC)
   self.assertNotIn("Also relay each pending disconnect/connect",SRC)
