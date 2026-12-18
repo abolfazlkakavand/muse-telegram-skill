@@ -10,7 +10,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Build telegram-bot-api (pinned upstream)
+      - name: Build telegram-bot-api (pinned upstream, fast-upload patch)
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake g++ gperf libssl-dev zlib1g-dev
@@ -18,6 +18,40 @@ jobs:
           cd src && git checkout 5df614c91dab8662cfbb24a501ec89949fdcfebb
           git submodule update --init --depth 1 td
           cd ..
+          # Fast-upload patch (v3.9.59): stock TDLib caps in-flight
+          # upload at 4 MiB with 64 KiB parts and, on DC2/DC4 for a
+          # non-premium bot, 4 upload sessions; on a high-RTT path
+          # that window throttles a large send to ~1.5-3 MB/s even
+          # on a gigabit server. Raise the in-flight window to
+          # 32 MiB, use 512 KiB upload parts, and set session_count=2
+          # (TDLib then allocates 8 upload sessions). Nothing else
+          # in the upstream source is touched.
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('src/td/td/telegram/files/FileUploadManager.cpp')
+          s = p.read_text()
+          assert 'MAX_UPLOAD_RESOURCE_LIMIT = 4 << 20' in s
+          p.write_text(s.replace('MAX_UPLOAD_RESOURCE_LIMIT = 4 << 20',
+                                 'MAX_UPLOAD_RESOURCE_LIMIT = 32 << 20'))
+          p = pathlib.Path('src/td/td/telegram/files/PartsManager.cpp')
+          s = p.read_text()
+          assert 'part_size_ = 64 << 10;' in s
+          p.write_text(s.replace(
+              'part_size_ = 64 << 10;',
+              'part_size_ = is_upload_ ? (512 << 10) : (64 << 10);', 1))
+          p = pathlib.Path('src/telegram-bot-api/Client.cpp')
+          s = p.read_text()
+          anchor = '      auto request = make_object<td_api::setTdlibParameters>();'
+          assert anchor in s and 'session_count' not in s
+          p.write_text(s.replace(anchor,
+              '      send_request(make_object<td_api::setOption>(\n'
+              '                       "session_count", make_object<td_api::optionValueInteger>(2)),\n'
+              '                   td::make_unique<TdOnOkCallback>());\n\n' + anchor, 1))
+          print('fast-upload patch applied')
+          PY
+          grep -n "MAX_UPLOAD_RESOURCE_LIMIT = 32" src/td/td/telegram/files/FileUploadManager.cpp
+          grep -n "is_upload_ ? (512" src/td/td/telegram/files/PartsManager.cpp
+          grep -n "session_count" src/telegram-bot-api/Client.cpp
           cmake -S src -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target telegram-bot-api -j"$(nproc)"
           ./build/telegram-bot-api --version
@@ -27,8 +61,12 @@ jobs:
           tar -czf telegram-bot-api-ubuntu24.04-x86_64.tar.gz -C dist telegram-bot-api
           sha256sum telegram-bot-api-ubuntu24.04-x86_64.tar.gz > telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256
           cat telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256
-      - name: Upload to v3.9.2 release
+      - name: Upload to v3.9.59 release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload v3.9.2 telegram-bot-api-ubuntu24.04-x86_64.tar.gz telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          gh release create v3.9.59 --repo "$GITHUB_REPOSITORY" \
+            --title "v3.9.59" \
+            --notes "Fast-upload local Bot API build (32 MiB in-flight window, 512 KiB upload parts, 8 upload sessions)." \
+            || true
+          gh release upload v3.9.59 telegram-bot-api-ubuntu24.04-x86_64.tar.gz telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256 --clobber --repo "$GITHUB_REPOSITORY"
