@@ -18,7 +18,7 @@ jobs:
           cd src && git checkout 5df614c91dab8662cfbb24a501ec89949fdcfebb
           git submodule update --init --depth 1 td
           cd ..
-          # Fast-upload patch (v3.9.60): stock TDLib caps in-flight
+          # Fast-upload patch (v3.9.59): stock TDLib caps in-flight
           # upload at 4 MiB with 64 KiB parts and, on DC2/DC4 for a
           # non-premium bot, 4 upload sessions; on a high-RTT path
           # that window throttles a large send to ~1.5-3 MB/s even
