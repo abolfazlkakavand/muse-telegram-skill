@@ -118,7 +118,7 @@ class TestCoreFastPathDocs(unittest.TestCase):
             self.assertIn(needle, core, needle)
 
     def test_version_bumped(self):
-        self.assertEqual(tg.VERSION, "3.9.56")
+        self.assertEqual(tg.VERSION, "3.9.57")
 
 
 class TestRotationKeepsInbox(W):

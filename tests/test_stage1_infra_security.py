@@ -22,7 +22,7 @@ class TestVersion(W):
         m = re.search(r'RELAY_VERSION = "([^"]+)"', relay)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), tg.VERSION)
-        self.assertEqual(tg.VERSION, "3.9.56")
+        self.assertEqual(tg.VERSION, "3.9.57")
 
     def test_doctor_shows_skill_and_relay_version(self):
         self.pair()
