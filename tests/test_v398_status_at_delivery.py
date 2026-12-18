@@ -17,4 +17,4 @@ class V398(W):
   m={"update_id":778,"chat_id":111,"from_owner":True,"chat_type":"private","text":"x"}
   tg._start_work_status_now([(m,"کار می‌کنه")],now)
   self.assertNotIn("778:work",tg.load_state().get("live_statuses") or {})
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.57")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.58")

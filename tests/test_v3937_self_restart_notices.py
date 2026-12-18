@@ -11,7 +11,7 @@ class SelfRestartNotices(unittest.TestCase):
   if self.old is None:os.environ.pop("TELEGRAM_SKILL_HOME",None)
   else:os.environ["TELEGRAM_SKILL_HOME"]=self.old
   self.tmp.cleanup()
- def test_version(self):self.assertEqual(tg.VERSION,"3.9.57")
+ def test_version(self):self.assertEqual(tg.VERSION,"3.9.58")
  def test_begin_queues_update_disconnect_then_execs(self):
   with mock.patch.object(tg.os,"execv") as ex:tg._begin_watchman_self_restart("3.9.53")
   ex.assert_called_once();self.assertEqual([x["event"] for x in tg._pending_side_notices()],["stopped"])

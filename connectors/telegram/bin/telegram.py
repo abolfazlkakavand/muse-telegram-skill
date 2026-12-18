@@ -96,12 +96,16 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.57"
+VERSION = "3.9.58"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.58": [
+        "گلوگاه آپلود سرور برطرف شد: دانلود، ذخیره موقت و ارسال به تلگرام موازی انجام می‌شوند و دیگر پشت سر هم نمی‌ایستند",
+        "برچسب وضعیت ارسال سروری در تمام مسیر درست گزارش می‌شود: سرور دانلود و ارسال می‌کند",
+    ],
     "3.9.57": [
         "برچسب وضعیت ارسال سروری در تمام مسیر درست گزارش می‌شود: سرور دانلود و ارسال می‌کند",
         "گزارش روزانه ری‌استارت محیط را از قطعی واقعی جدا می‌کند و مدت قطعی از زمان واقعی حساب می‌شود",
@@ -7949,7 +7953,7 @@ _WORK_KEYWORDS = (
 )
 
 
-# Explicit server fetch-send fast path (v3.9.57, owner stage 1).
+# Explicit server fetch-send fast path (v3.9.58, owner stage 1).
 # Root cause of the ~40s sends: an explicit «با سرور بگیر و بفرست»
 # was routed as generic WORK (read references/tasks.md first, URL
 # file = download yourself), so the agent opened a browser / web
