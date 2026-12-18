@@ -1,0 +1,167 @@
+{
+ "batch": [
+  {
+   "message": {
+    "chat": {
+     "id": 111,
+     "type": "private"
+    },
+    "date": 1700000000,
+    "from": {
+     "first_name": "Ali",
+     "id": 111
+    },
+    "message_id": 10,
+    "text": "first"
+   },
+   "update_id": 10
+  },
+  {
+   "message": {
+    "chat": {
+     "id": 999,
+     "type": "private"
+    },
+    "date": 1700000000,
+    "from": {
+     "first_name": "Stranger",
+     "id": 999
+    },
+    "message_id": 11,
+    "text": "spam"
+   },
+   "update_id": 11
+  },
+  {
+   "message": {
+    "chat": {
+     "id": 111,
+     "type": "private"
+    },
+    "date": 1700000000,
+    "from": {
+     "first_name": "Ali",
+     "id": 111
+    },
+    "message_id": 12,
+    "text": "second"
+   },
+   "update_id": 12
+  }
+ ],
+ "batch_expect": {
+  "absent_text": "spam",
+  "ack_ids": [
+   10,
+   12
+  ],
+  "event": "messages",
+  "offset_after": 13,
+  "texts_in_order": [
+   "first",
+   "second"
+  ]
+ },
+ "comment": "Telegram update handling contract via `watch --max-loops 1` against the fake Bot API. Typing (sendChatAction) for an owner private message is fired at raw receipt, before inbox processing advances the durable offset. Messages are delivered in update_id order, ack_ids ascending, offset confirmed past every fetched update (including ignored strangers), unacked messages stay in the durable inbox and are not redelivered inside their lease.",
+ "no_typing_cases": [
+  {
+   "name": "stranger_private",
+   "update": {
+    "message": {
+     "chat": {
+      "id": 999,
+      "type": "private"
+     },
+     "date": 1700000000,
+     "from": {
+      "first_name": "Stranger",
+      "id": 999
+     },
+     "message_id": 10,
+     "text": "hi"
+    },
+    "update_id": 10
+   }
+  },
+  {
+   "config_ack": "none",
+   "name": "ack_mode_none",
+   "update": {
+    "message": {
+     "chat": {
+      "id": 111,
+      "type": "private"
+     },
+     "date": 1700000000,
+     "from": {
+      "first_name": "Ali",
+      "id": 111
+     },
+     "message_id": 10,
+     "text": "سلام"
+    },
+    "update_id": 10
+   }
+  }
+ ],
+ "owner_message": {
+  "message": {
+   "chat": {
+    "id": 111,
+    "type": "private"
+   },
+   "date": 1700000000,
+   "from": {
+    "first_name": "Ali",
+    "id": 111
+   },
+   "message_id": 10,
+   "text": "سلام"
+  },
+  "update_id": 10
+ },
+ "paired_state": {
+  "allowed_chats": [
+   111
+  ],
+  "bot_username": "mybot",
+  "config": {
+   "ack": "typing"
+  },
+  "delivered": {},
+  "offset": 10,
+  "owner_of": {
+   "111": 111
+  },
+  "owners": [
+   111
+  ],
+  "version": 4
+ },
+ "typing_before_processing": {
+  "comment": "bot_username unknown + /status@mybot forces a getMe inside processing; the fake delays getMe so the forked typing call lands while state offset is still the pre-batch value, and before the native status reply is sent.",
+  "delay": {
+   "getMe": 0.6
+  },
+  "expect_offset_after": 11,
+  "expect_typing_state_offset": 10,
+  "state_bot_username": null,
+  "update": {
+   "message": {
+    "chat": {
+     "id": 111,
+     "type": "private"
+    },
+    "date": 1700000000,
+    "from": {
+     "first_name": "Ali",
+     "id": 111
+    },
+    "message_id": 10,
+    "text": "/status@mybot"
+   },
+   "update_id": 10
+  },
+  "expect_typing_before": "sendMessage"
+ }
+}

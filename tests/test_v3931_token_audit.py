@@ -8,7 +8,7 @@ class TestTokenAudit(unittest.TestCase):
  def test_version(self):
   self.assertEqual(tg.VERSION,"3.9.55")
   self.assertIn('GATEWAY_VERSION = "3.9.55"',read("connectors","telegram","bin","file-gateway.py"))
-  self.assertIn('RELAY_VERSION = "3.9.55"',read("connectors","telegram","server-relay","server.js"))
+  self.assertIn('RELAY_VERSION = "3.9.55"',read("connectors","telegram","server-relay","lib","config.js"))
  def test_read_once_and_sections_in_skill(self):
   sk=read("connectors","telegram","SKILL.md")
   self.assertIn("read-once",sk); self.assertIn("reference_sections",sk)

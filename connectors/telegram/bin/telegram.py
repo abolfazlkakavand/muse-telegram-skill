@@ -93,10 +93,21 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
-# Release version. Bump this and RELAY_VERSION in server-relay/server.js
-# together for every release; tests assert that they match. A "-dev" suffix
-# means this build is newer than the last published release.
+# Release version. Single source of truth: ../VERSION (read below at
+# runtime when present). The literal here is only the fallback for a
+# lone copied file; a consistency test asserts VERSION file, this
+# fallback, GATEWAY_VERSION and RELAY_VERSION all match, so bump
+# them together. A "-dev" suffix means this build is newer than the
+# last published release.
 VERSION = "3.9.55"
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "..", "VERSION"), encoding="utf-8") as _vf:
+        _v = _vf.read().strip()
+    if re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", _v):
+        VERSION = _v
+except OSError:
+    pass
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
@@ -1182,7 +1193,7 @@ REVOKE_BACKUP_KEEP_PER_CHAT = 3
 REVOKE_BACKUP_KEEP_TOTAL = 20
 _REVOKE_BACKUP_ID_RE = re.compile(r"[0-9]{8}T[0-9]{6}-[0-9a-f]{8}\Z")
 RELAY_UPDATE_COMMAND = ("cd ~/browser-relay && git pull && "
-                        "cd connectors/telegram/server-relay && npm install && "
+                        "cd connectors/telegram/server-relay && npm ci && "
                         "sudo systemctl restart muse-browser-relay")
 # Live status (capability stage 3): one editable message per task in the
 # owner's private chat. Edits are throttled to at most one per second and
@@ -10988,7 +10999,8 @@ def _watch_pid():
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
             cmd = fh.read()
-        if (b"telegram.py" not in cmd and b"tg.py" not in cmd) or b"watch" not in cmd:
+        if (b"telegram.py" not in cmd and b"tg.py" not in cmd
+                and b"telegram-core" not in cmd) or b"watch" not in cmd:
             return None
     except OSError:
         pass  # no /proc: trust the pid file
@@ -14528,7 +14540,8 @@ def _default_live_watchman_pid(identity):
             os.kill(pid, 0)
             with open(f"/proc/{pid}/cmdline", "rb") as fh:
                 cmd = fh.read()
-            if (b"telegram.py" in cmd or b"tg.py" in cmd) and b"watch" in cmd:
+            if (b"telegram.py" in cmd or b"tg.py" in cmd
+                    or b"telegram-core" in cmd) and b"watch" in cmd:
                 return pid
         except Exception:
             continue
@@ -15782,9 +15795,34 @@ def _configured_bots():
     return bots
 
 
+def _core_bin():
+    core_bin = os.environ.get("TELEGRAM_CORE_BIN") or ""
+    if core_bin and os.path.isfile(core_bin) \
+            and os.access(core_bin, os.X_OK):
+        return core_bin
+    return None
+
+
+def _core_watch_selected(bot):
+    """Stage 10 full-core-swap preparation, default-off.
+
+    TELEGRAM_CORE_WATCH_BOT=main|file selects the Rust watch for
+    exactly that bot (stage 9); =both selects it for BOTH bots
+    (detached hook spawn and watch-both attached children).
+    TELEGRAM_CORE_BIN must name an existing executable. Anything
+    else stays Python, and a selected Rust watch still execs
+    back to the Python watch immediately (same PID, fence held)
+    for anything outside its supported surface."""
+    return os.environ.get("TELEGRAM_CORE_WATCH_BOT") in (bot, "both") \
+        and _core_bin() is not None
+
+
 def _spawn_attached_watch(bot):
-    argv = [sys.executable, "-S",
-            os.path.join(_skill_dir(), "bin", "tg.py")]
+    if _core_watch_selected(bot):
+        argv = [_core_bin()]
+    else:
+        argv = [sys.executable, "-S",
+                os.path.join(_skill_dir(), "bin", "tg.py")]
     if bot == "file":
         argv += ["--bot", "file"]
     argv += ["watch"]
@@ -15813,6 +15851,15 @@ def cmd_watch_both(a):
     terminating the sibling (its inbox is durable; the next reply
     restarts both). No message is queued behind a hold, and waiting
     consumes no model tokens."""
+    # Stage 10: TELEGRAM_CORE_WATCH_BOTH=1 execs the Rust parent
+    # (same PID; it spawns Rust watch children per bot, each with
+    # its Python fallback). Default-off; a failed exec falls
+    # through to this Python parent unchanged.
+    if os.environ.get("TELEGRAM_CORE_WATCH_BOTH") == "1" and _core_bin():
+        try:
+            os.execv(_core_bin(), [_core_bin(), "watch-both"])
+        except OSError:
+            pass
     _guard_live_bot_access("getUpdates")
     lock_path = os.path.join(primary_state_dir(), "watch-both.lock")
     lock_fh = open(lock_path, "a+")
@@ -16035,7 +16082,8 @@ def _watch_pid_in(sdir, bot):
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
             cmd = fh.read()
-        if (b"telegram.py" not in cmd and b"tg.py" not in cmd) or b"watch" not in cmd:
+        if (b"telegram.py" not in cmd and b"tg.py" not in cmd
+                and b"telegram-core" not in cmd) or b"watch" not in cmd:
             return None
         if bot == "file" and b"file" not in cmd:
             return None
@@ -16086,7 +16134,17 @@ def _spawn_watchman(bot, wait_s=5, hook_pair_queued=False):
     if pid:
         return pid, "already-running"
     _unlink(os.path.join(sdir, "watchman.stopped"))
-    argv = [sys.executable, "-S", os.path.join(_skill_dir(), "bin", "telegram.py")]
+    # Rust watch only when explicitly selected for this bot
+    # (TELEGRAM_CORE_WATCH_BOT=main|file|both, stage 9/10) and
+    # the core binary exists. Default stays Python. The Rust
+    # watch execs back to this Python watch immediately (same
+    # PID, fence held) for anything outside its supported
+    # surface, so Python remains the fallback for both bots.
+    if _core_watch_selected(bot):
+        argv = [_core_bin()]
+    else:
+        argv = [sys.executable, "-S",
+                os.path.join(_skill_dir(), "bin", "telegram.py")]
     if bot == "file":
         argv += ["--bot", "file"]
     argv += ["watch", "--detached"]
@@ -20198,7 +20256,8 @@ def _skill_manifest(skill_md_text):
         raise CliError("release SKILL.md Files manifest is unusable", 5)
     for name in files:
         if not _SKILL_FILE_RE.fullmatch(name) or ".." in name.split("/") \
-                or not name.endswith(_SKILL_FILE_EXTS):
+                or not (name.endswith(_SKILL_FILE_EXTS)
+                        or name == "VERSION"):
             raise CliError(f"unsafe path in release manifest: {name}", 5)
     if "SKILL.md" not in files or "bin/telegram.py" not in files:
         raise CliError("release manifest misses SKILL.md or "

@@ -15,8 +15,9 @@ import vm from "node:vm";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_JS = fs.readFileSync(
   path.join(__dirname, "..", "public", "app.js"), "utf8");
+// Stage 11: the viewer WebSocket handler moved to lib/ws.js.
 const SERVER_JS = fs.readFileSync(
-  path.join(__dirname, "..", "server.js"), "utf8");
+  path.join(__dirname, "..", "lib", "ws.js"), "utf8");
 
 function makeElement(id) {
   const listeners = new Map();

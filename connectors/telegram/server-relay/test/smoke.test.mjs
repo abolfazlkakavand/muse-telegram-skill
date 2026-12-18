@@ -1,6 +1,6 @@
 // Smoke test for the relay: auth, /health, static files, WebSocket auth.
 // Needs no Chrome: session creation is expected to fail with 503 when
-// Chrome is unavailable. Run with `npm test` after `npm install`.
+// Chrome is unavailable. Run with `npm test` after `npm ci`.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";

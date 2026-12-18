@@ -1,6 +1,14 @@
 version: 2
 updates:
+  # Action SHA pins in .github/workflows/*.yml.
   - package-ecosystem: github-actions
     directory: /
+    schedule:
+      interval: monthly
+  # Relay runtime dependency (ws). Bumps arrive as PRs updating
+  # package.json + package-lock.json together; `npm ci` everywhere
+  # (CI, docs, relay update command) installs exactly the lockfile.
+  - package-ecosystem: npm
+    directory: /connectors/telegram/server-relay
     schedule:
       interval: monthly

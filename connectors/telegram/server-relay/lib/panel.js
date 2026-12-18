@@ -1,3 +1,4 @@
+// GENERATED from TypeScript source in src/ by scripts/build-ts.mjs — do not edit.
 // Mini-app dashboard ("panel") state + authorization (capability
 // stage 6, item 17). Pure logic only — server.js owns the HTTP routes.
 //
@@ -51,38 +52,32 @@
 // chat contents, no memory text, no tokens, no relay secret. This
 // module additionally caps its size and shape so a bad push cannot
 // turn the relay into a file store.
-
 import crypto from "node:crypto";
 import { verifyInitData } from "./initdata.js";
-
 export const PANEL_SNAPSHOT_MAX_BYTES = 64 * 1024;
 export const PANEL_TOKEN_MAX_TTL_MS = 3 * 60 * 60 * 1000; // skill mints 2h
 export const PANEL_INITDATA_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 export const PANEL_INITDATA_SIGNED_MAX_AGE_MS = 60 * 60 * 1000;
-
 export function blankPanel() {
-  return {
-    snapshot: null,        // last pushed snapshot object
-    snapshotAt: 0,         // ms epoch when the relay received it
-    ownerId: "",           // paired owner id registered by the skill
-    tokenHash: "",         // sha256 hex of the live panel token
-    tokenExpiresAt: 0,     // ms epoch
-    refreshRequestedAt: 0, // ms epoch of the last refresh tap
-    refreshSeq: 0,         // increments per accepted refresh request
-  };
+    return {
+        snapshot: null, // last pushed snapshot object
+        snapshotAt: 0, // ms epoch when the relay received it
+        ownerId: "", // paired owner id registered by the skill
+        tokenHash: "", // sha256 hex of the live panel token
+        tokenExpiresAt: 0, // ms epoch
+        refreshRequestedAt: 0, // ms epoch of the last refresh tap
+        refreshSeq: 0, // increments per accepted refresh request
+    };
 }
-
 function safeEqualStr(a, b) {
-  const ba = Buffer.from(String(a || ""), "utf8");
-  const bb = Buffer.from(String(b || ""), "utf8");
-  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+    const ba = Buffer.from(String(a || ""), "utf8");
+    const bb = Buffer.from(String(b || ""), "utf8");
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
-
 export function panelTokenHash(token) {
-  return crypto.createHash("sha256").update(String(token || ""), "utf8")
-    .digest("hex");
+    return crypto.createHash("sha256").update(String(token || ""), "utf8")
+        .digest("hex");
 }
-
 // Validate + apply one authenticated snapshot push from the skill.
 // Body: {owner_id, snapshot, panel_token_hash?, panel_token_expires_at?}
 // The token fields are present only when the skill mints a fresh
@@ -90,127 +85,145 @@ export function panelTokenHash(token) {
 // must not rotate or clear the live token. Returns {ok} or
 // {ok:false, error}. Mutates `panel` only on success.
 export function applyPanelPush(panel, body, nowMs = Date.now()) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return { ok: false, error: "panel push needs an object body" };
-  }
-  const ownerId = body.owner_id;
-  if (!Number.isInteger(ownerId) || ownerId <= 0) {
-    return { ok: false, error: "owner_id must be a positive integer" };
-  }
-  const snapshot = body.snapshot;
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return { ok: false, error: "snapshot must be an object" };
-  }
-  let serialized;
-  try {
-    serialized = JSON.stringify(snapshot);
-  } catch {
-    return { ok: false, error: "snapshot is not JSON-serializable" };
-  }
-  if (!serialized || Buffer.byteLength(serialized, "utf8")
-      > PANEL_SNAPSHOT_MAX_BYTES) {
-    return { ok: false, error: "snapshot too large" };
-  }
-  const hasHash = body.panel_token_hash !== undefined
-    && body.panel_token_hash !== null;
-  const hasExpiry = body.panel_token_expires_at !== undefined
-    && body.panel_token_expires_at !== null;
-  if (hasHash !== hasExpiry) {
-    return { ok: false,
-             error: "panel_token_hash and panel_token_expires_at go together" };
-  }
-  let tokenHash = panel.tokenHash;
-  let tokenExpiresAt = panel.tokenExpiresAt;
-  if (hasHash) {
-    if (typeof body.panel_token_hash !== "string"
-        || !/^[0-9a-f]{64}$/.test(body.panel_token_hash)) {
-      return { ok: false, error: "panel_token_hash must be sha256 hex" };
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return { ok: false, error: "panel push needs an object body" };
     }
-    const exp = Number(body.panel_token_expires_at);
-    if (!Number.isFinite(exp) || exp <= nowMs
-        || exp > nowMs + PANEL_TOKEN_MAX_TTL_MS) {
-      return { ok: false, error: "panel_token_expires_at out of range" };
+    const fields = body;
+    const ownerId = fields.owner_id;
+    if (typeof ownerId !== "number" || !Number.isInteger(ownerId)
+        || ownerId <= 0) {
+        return { ok: false, error: "owner_id must be a positive integer" };
     }
-    tokenHash = body.panel_token_hash;
-    tokenExpiresAt = exp;
-  }
-  // A different owner registering (re-pair) retires any token minted
-  // for the previous owner unless this same push mints a fresh one.
-  if (panel.ownerId && panel.ownerId !== String(ownerId) && !hasHash) {
-    tokenHash = "";
-    tokenExpiresAt = 0;
-  }
-  panel.snapshot = snapshot;
-  panel.snapshotAt = nowMs;
-  panel.ownerId = String(ownerId);
-  panel.tokenHash = tokenHash;
-  panel.tokenExpiresAt = tokenExpiresAt;
-  return { ok: true };
+    const snapshot = fields.snapshot;
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+        return { ok: false, error: "snapshot must be an object" };
+    }
+    let serialized;
+    try {
+        serialized = JSON.stringify(snapshot);
+    }
+    catch {
+        return { ok: false, error: "snapshot is not JSON-serializable" };
+    }
+    if (!serialized || Buffer.byteLength(serialized, "utf8")
+        > PANEL_SNAPSHOT_MAX_BYTES) {
+        return { ok: false, error: "snapshot too large" };
+    }
+    const hasHash = fields.panel_token_hash !== undefined
+        && fields.panel_token_hash !== null;
+    const hasExpiry = fields.panel_token_expires_at !== undefined
+        && fields.panel_token_expires_at !== null;
+    if (hasHash !== hasExpiry) {
+        return { ok: false,
+            error: "panel_token_hash and panel_token_expires_at go together" };
+    }
+    let tokenHash = panel.tokenHash;
+    let tokenExpiresAt = panel.tokenExpiresAt;
+    if (hasHash) {
+        if (typeof fields.panel_token_hash !== "string"
+            || !/^[0-9a-f]{64}$/.test(fields.panel_token_hash)) {
+            return { ok: false, error: "panel_token_hash must be sha256 hex" };
+        }
+        const exp = Number(fields.panel_token_expires_at);
+        if (!Number.isFinite(exp) || exp <= nowMs
+            || exp > nowMs + PANEL_TOKEN_MAX_TTL_MS) {
+            return { ok: false, error: "panel_token_expires_at out of range" };
+        }
+        tokenHash = fields.panel_token_hash;
+        tokenExpiresAt = exp;
+    }
+    // A different owner registering (re-pair) retires any token minted
+    // for the previous owner unless this same push mints a fresh one.
+    if (panel.ownerId && panel.ownerId !== String(ownerId) && !hasHash) {
+        tokenHash = "";
+        tokenExpiresAt = 0;
+    }
+    panel.snapshot = snapshot;
+    panel.snapshotAt = nowMs;
+    panel.ownerId = String(ownerId);
+    panel.tokenHash = tokenHash;
+    panel.tokenExpiresAt = tokenExpiresAt;
+    return { ok: true };
 }
-
 // Parse (without trusting) the user id + auth_date out of initData.
 // The signature check, when configured, is verifyInitData's job.
 export function parseInitData(initData) {
-  if (typeof initData !== "string" || !initData
-      || initData.length > 8192) {
-    return null;
-  }
-  let params;
-  try {
-    params = new URLSearchParams(initData);
-  } catch {
-    return null;
-  }
-  let user = null;
-  try {
-    user = JSON.parse(params.get("user") || "null");
-  } catch {
-    return null;
-  }
-  if (!user || !Number.isInteger(user.id) || user.id <= 0) return null;
-  const authDate = Number(params.get("auth_date") || "0");
-  if (!Number.isFinite(authDate) || authDate <= 0) return null;
-  return { userId: user.id, authDate };
+    if (typeof initData !== "string" || !initData
+        || initData.length > 8192) {
+        return null;
+    }
+    let params;
+    try {
+        params = new URLSearchParams(initData);
+    }
+    catch {
+        return null;
+    }
+    let user = null;
+    try {
+        user = JSON.parse(params.get("user") || "null");
+    }
+    catch {
+        return null;
+    }
+    if (!user || typeof user !== "object")
+        return null;
+    const userId = user.id;
+    if (typeof userId !== "number" || !Number.isInteger(userId)
+        || userId <= 0)
+        return null;
+    const authDate = Number(params.get("auth_date") || "0");
+    if (!Number.isFinite(authDate) || authDate <= 0)
+        return null;
+    return { userId, authDate };
 }
-
 // Authorize one /panel/data request. `opts`: {initDataSecretHex,
 // envOwnerId, nowMs}. Returns {ok:true, userId} or
 // {ok:false, status, error} — error strings are stable and carry no
 // detail an attacker could use to tell which check failed beyond
 // "not ready" vs "unauthorized".
 export function authorizePanel(panel, body, opts = {}) {
-  const nowMs = opts.nowMs ?? Date.now();
-  if (!panel.snapshot || !panel.ownerId) {
-    return { ok: false, status: 404, error: "panel_not_ready" };
-  }
-  const deny = { ok: false, status: 401, error: "unauthorized" };
-  if (!body || typeof body !== "object" || Array.isArray(body)) return deny;
-  const token = body.panel_token;
-  if (typeof token !== "string" || !token || token.length > 256) return deny;
-  if (!panel.tokenHash || panel.tokenExpiresAt <= nowMs) return deny;
-  if (!safeEqualStr(panelTokenHash(token), panel.tokenHash)) return deny;
-  const parsed = parseInitData(body.init_data);
-  if (!parsed) return deny;
-  if (String(parsed.userId) !== panel.ownerId) return deny;
-  const envOwnerId = String(opts.envOwnerId || "").trim();
-  if (envOwnerId && String(parsed.userId) !== envOwnerId) return deny;
-  const ageMs = nowMs - parsed.authDate * 1000;
-  if (ageMs > PANEL_INITDATA_MAX_AGE_MS || ageMs < -5 * 60 * 1000) {
-    return deny;
-  }
-  const secretHex = String(opts.initDataSecretHex || "").trim();
-  // Mandatory (v3.9.27): no configured HMAC secret => fail closed.
-  // The unsigned initData user id is a client-supplied claim; the
-  // panel token alone must not turn it into authorization.
-  if (!/^[0-9a-fA-F]{64}$/.test(secretHex)) return deny;
-  const v = verifyInitData(body.init_data, secretHex, panel.ownerId,
-                           nowMs, PANEL_INITDATA_SIGNED_MAX_AGE_MS);
-  if (!v.ok) return deny;
-  return { ok: true, userId: parsed.userId };
+    const nowMs = opts.nowMs ?? Date.now();
+    if (!panel.snapshot || !panel.ownerId) {
+        return { ok: false, status: 404, error: "panel_not_ready" };
+    }
+    const deny = {
+        ok: false, status: 401, error: "unauthorized"
+    };
+    if (!body || typeof body !== "object" || Array.isArray(body))
+        return deny;
+    const fields = body;
+    const token = fields.panel_token;
+    if (typeof token !== "string" || !token || token.length > 256)
+        return deny;
+    if (!panel.tokenHash || panel.tokenExpiresAt <= nowMs)
+        return deny;
+    if (!safeEqualStr(panelTokenHash(token), panel.tokenHash))
+        return deny;
+    const parsed = parseInitData(fields.init_data);
+    if (!parsed)
+        return deny;
+    if (String(parsed.userId) !== panel.ownerId)
+        return deny;
+    const envOwnerId = String(opts.envOwnerId || "").trim();
+    if (envOwnerId && String(parsed.userId) !== envOwnerId)
+        return deny;
+    const ageMs = nowMs - parsed.authDate * 1000;
+    if (ageMs > PANEL_INITDATA_MAX_AGE_MS || ageMs < -5 * 60 * 1000) {
+        return deny;
+    }
+    const secretHex = String(opts.initDataSecretHex || "").trim();
+    // Mandatory (v3.9.27): no configured HMAC secret => fail closed.
+    // The unsigned initData user id is a client-supplied claim; the
+    // panel token alone must not turn it into authorization.
+    if (!/^[0-9a-fA-F]{64}$/.test(secretHex))
+        return deny;
+    const v = verifyInitData(fields.init_data, secretHex, panel.ownerId, nowMs, PANEL_INITDATA_SIGNED_MAX_AGE_MS);
+    if (!v.ok)
+        return deny;
+    return { ok: true, userId: parsed.userId };
 }
-
 export const PANEL_REFRESH_DEBOUNCE_MS = 3000;
-
 // Record one authorized refresh tap. Debounce: a tap while an
 // earlier request is still pending (no snapshot pushed since it)
 // and younger than the debounce window joins that request — same
@@ -218,25 +231,24 @@ export const PANEL_REFRESH_DEBOUNCE_MS = 3000;
 // while a tap after the previous refresh landed (or after the
 // window) always starts a real new request.
 export function requestPanelRefresh(panel, nowMs = Date.now()) {
-  const pending = panel.refreshRequestedAt > panel.snapshotAt;
-  if (pending && nowMs - panel.refreshRequestedAt
+    const pending = panel.refreshRequestedAt > panel.snapshotAt;
+    if (pending && nowMs - panel.refreshRequestedAt
         < PANEL_REFRESH_DEBOUNCE_MS) {
-    return { seq: panel.refreshSeq,
-             requestedAt: panel.refreshRequestedAt, deduped: true };
-  }
-  panel.refreshSeq += 1;
-  panel.refreshRequestedAt = nowMs;
-  return { seq: panel.refreshSeq, requestedAt: nowMs, deduped: false };
+        return { seq: panel.refreshSeq,
+            requestedAt: panel.refreshRequestedAt, deduped: true };
+    }
+    panel.refreshSeq += 1;
+    panel.refreshRequestedAt = nowMs;
+    return { seq: panel.refreshSeq, requestedAt: nowMs, deduped: false };
 }
-
 // What the skill's watchman reads (Bearer-authenticated route):
 // a refresh is pending when the last tap is newer than the last
 // snapshot the relay received.
 export function panelRefreshStatus(panel) {
-  return {
-    pending: panel.refreshRequestedAt > panel.snapshotAt,
-    seq: panel.refreshSeq,
-    requestedAt: panel.refreshRequestedAt || null,
-    snapshotAt: panel.snapshotAt || null,
-  };
+    return {
+        pending: panel.refreshRequestedAt > panel.snapshotAt,
+        seq: panel.refreshSeq,
+        requestedAt: panel.refreshRequestedAt || null,
+        snapshotAt: panel.snapshotAt || null,
+    };
 }

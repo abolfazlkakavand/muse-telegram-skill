@@ -9,7 +9,8 @@ from test_telegram import skill_docs_text
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKILL = skill_docs_text()
-SERVER = (ROOT / "connectors/telegram/server-relay/server.js").read_text()
+# Stages 11+13: RELAY_VERSION lives in src/lib/config.ts.
+SERVER = (ROOT / "connectors/telegram/server-relay/src/lib/config.ts").read_text()
 TELEGRAM = (ROOT / "connectors/telegram/bin/telegram.py").read_text()
 
 

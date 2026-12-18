@@ -14,10 +14,13 @@ class PanelFirewall(unittest.TestCase):
         self.assertEqual(tg.VERSION, "3.9.55")
         self.assertEqual(gw.GATEWAY_VERSION, "3.9.55")
         self.assertIn('RELAY_VERSION = "3.9.55"',
-                      read("connectors/telegram/server-relay/server.js"))
+                      read("connectors/telegram/server-relay/src/lib/config.ts"))
 
     def test_external_chrome_never_spawns_fallback(self):
-        s = read("connectors/telegram/server-relay/server.js")
+        # Stages 11+13: config in src/lib/config.ts, Chrome
+        # supervision in src/lib/chrome.ts.
+        s = read("connectors/telegram/server-relay/src/lib/config.ts")
+        s += read("connectors/telegram/server-relay/src/lib/chrome.ts")
         self.assertIn('CHROME_EXTERNAL === "1"', s)
         self.assertIn("not spawning a fallback", s)
         self.assertIn('chromeMode = "external"', s)

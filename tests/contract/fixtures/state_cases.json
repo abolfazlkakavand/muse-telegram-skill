@@ -1,0 +1,226 @@
+{
+ "cases": [
+  {
+   "argv": [
+    "status"
+   ],
+   "exit": 0,
+   "name": "healthy",
+   "state": {
+    "allowed_chats": [
+     111
+    ],
+    "bot_username": "mybot",
+    "config": {
+     "ack": "typing"
+    },
+    "delivered": {},
+    "offset": 42,
+    "owner_of": {
+     "111": 111
+    },
+    "owners": [
+     111
+    ],
+    "version": 4
+   },
+   "stdout_subset": {
+    "ok": true,
+    "paired_chats": 1
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "exit": 0,
+   "name": "missing_state_file_is_blank_not_error",
+   "state": null,
+   "stdout_subset": {
+    "allowed_chats": [],
+    "ok": true
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "exit": 0,
+   "name": "old_minimal_v3",
+   "state": {
+    "allowed_chats": [
+     111
+    ],
+    "offset": 7,
+    "owners": [
+     111
+    ],
+    "version": 3
+   },
+   "stdout_subset": {
+    "allowed_chats": [
+     111
+    ],
+    "ok": true
+   }
+  },
+  {
+   "argv": [
+    "status"
+   ],
+   "exit": 0,
+   "name": "old_legacy_done_key_and_bad_config_normalized",
+   "state": {
+    "allowed_chats": [
+     111
+    ],
+    "config": {
+     "ack": "bogus-mode",
+     "batch_wait": "three",
+     "unknown_key": 1
+    },
+    "done": [
+     1,
+     2
+    ],
+    "offset": 7,
+    "owners": [
+     111
+    ],
+    "session": {
+     "handled": "five"
+    },
+    "version": 2
+   },
+   "stdout_subset": {
+    "ok": true,
+    "paired_chats": 1
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "backup": {
+    "allowed_chats": [
+     111
+    ],
+    "offset": 42,
+    "owners": [
+     111
+    ],
+    "version": 4
+   },
+   "exit": 0,
+   "name": "corrupt_json_recovers_from_backup",
+   "state_raw": "{not json",
+   "stdout_subset": {
+    "allowed_chats": [
+     111
+    ],
+    "ok": true
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "backup": {
+    "allowed_chats": [
+     111
+    ],
+    "offset": 42,
+    "owners": [
+     111
+    ],
+    "version": 4
+   },
+   "exit": 0,
+   "name": "non_object_root_recovers_from_backup",
+   "state_raw": "[]",
+   "stdout_subset": {
+    "allowed_chats": [
+     111
+    ],
+    "ok": true
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "backup": {
+    "allowed_chats": [
+     111
+    ],
+    "offset": 42,
+    "owners": [
+     111
+    ],
+    "version": 4
+   },
+   "exit": 0,
+   "name": "damaged_critical_fields_recover_from_backup",
+   "state": {
+    "allowed_chats": "oops",
+    "offset": "bad",
+    "version": 4
+   },
+   "stdout_subset": {
+    "allowed_chats": [
+     111
+    ],
+    "ok": true
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "exit": 5,
+   "name": "corrupt_json_no_backup_fails_exit5",
+   "state_raw": "{not json",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "exit": 5,
+   "name": "damaged_critical_no_backup_fails_exit5",
+   "state": {
+    "allowed_chats": [
+     111
+    ],
+    "offset": -1,
+    "version": 4
+   },
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "backup": {
+    "allowed_chats": "oops",
+    "offset": "bad",
+    "version": 4
+   },
+   "exit": 5,
+   "name": "both_damaged_fails_exit5",
+   "state": {
+    "allowed_chats": "oops",
+    "offset": "bad",
+    "version": 4
+   },
+   "stderr_subset": {
+    "ok": false
+   }
+  }
+ ],
+ "comment": "Durable state contract: state.json (+ .bak) in TELEGRAM_SKILL_HOME. Healthy and old/minimal states load with defaults filled; corrupt critical fields recover from .bak or fail with exit 5, never silently reset pairing/offset. Non-critical damage is normalized, not fatal."
+}

@@ -37,7 +37,19 @@ MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
 CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
+# Single source of truth: ../VERSION, read at runtime when present.
+# The literal is only the fallback for the lone copy installed at
+# /usr/local/bin/file-gateway.py; a consistency test asserts the
+# VERSION file and every language's fallback match.
 GATEWAY_VERSION = "3.9.55"
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "..", "VERSION"), encoding="utf-8") as _vf:
+        _v = _vf.read().strip()
+    if re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", _v):
+        GATEWAY_VERSION = _v
+except OSError:
+    pass
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -266,7 +278,7 @@ def _spool_prune(protect_op=None, now=None):
         state = meta.get("state")
         expires = meta.get("expires_at")
         if state in ("sent", "partial", "cancelled", "complete",
-                     "failed") \
+                     "failed", "unknown") \
                 and isinstance(expires, (int, float)) \
                 and now >= expires and op != protect_op \
                 and not _active_op(op):
@@ -274,7 +286,7 @@ def _spool_prune(protect_op=None, now=None):
             continue
         total += size
         if state in ("sent", "partial", "cancelled", "complete",
-                     "failed") and op != protect_op \
+                     "failed", "unknown") and op != protect_op \
                 and not _active_op(op):
             finished.append((meta.get("finished_at")
                              or meta.get("created_at") or 0,
@@ -296,7 +308,7 @@ def _spool_prune(protect_op=None, now=None):
         expires = meta.get("expires_at")
         op = "upload:" + uid
         if meta.get("state") in ("sent", "failed", "complete",
-                                 "cancelled", "uploading") \
+                                 "cancelled", "uploading", "unknown") \
                 and isinstance(expires, (int, float)) \
                 and now >= expires and not _active_op(op):
             for fp in (data_path, meta_path):
@@ -307,7 +319,7 @@ def _spool_prune(protect_op=None, now=None):
             continue
         total += size
         if meta.get("state") in ("sent", "failed", "complete",
-                                 "cancelled") \
+                                 "cancelled", "unknown") \
                 and not _active_op(op):
             finished.append((meta.get("finished_at")
                              or meta.get("created_at") or 0,
@@ -359,7 +371,8 @@ def _spool_find(url_sha, chat_id, now=None):
                 or str(meta.get("chat_id")) != str(chat_id):
             continue
         if meta.get("state") not in ("sent", "complete", "partial",
-                                     "cancelled"):
+                                     "cancelled", "unknown", "sending",
+                                     "fetching", "downloading"):
             continue
         if isinstance(meta.get("expires_at"), (int, float)) \
                 and now >= meta["expires_at"]:
@@ -638,6 +651,78 @@ def _send_media_stream(chat_id, caption, filename, ctype, total,
     return result, sent, "document", None
 
 
+def _send_split_parts(chat_id, meta, spool_path, total, filename,
+                      ctype, op_id, resend=False):
+    """Send a complete spool file as <2GB parts with the persistent
+    per-part ledger (stage 6, same meta format as the Rust
+    gateway): each part is claimed in meta before its Bot API call
+    and recorded sent before the next part, so a retry after
+    cancel/crash/rollback resumes at the first unsent part and
+    never repeats a sent one. An unknown-outcome part stops the
+    retry with 409 unless resend is explicit."""
+    nparts = (total + PART_SIZE - 1) // PART_SIZE
+    ledger = meta.get("split_parts")
+    if not isinstance(ledger, list) or len(ledger) != nparts \
+            or meta.get("split_part_size") != PART_SIZE \
+            or meta.get("split_total") != total:
+        ledger = [{"index": i + 1, "state": "pending",
+                   "message_id": None,
+                   "bytes": min(PART_SIZE, total - i * PART_SIZE)}
+                  for i in range(nparts)]
+        meta.update(split_parts=ledger, split_part_size=PART_SIZE,
+                    split_total=total)
+    meta.update(state="sending", updated_at=time.time())
+    _spool_write_meta(meta["operation_id"], meta)
+    message_ids = []
+    with open(spool_path, "rb") as fh:
+        for i in range(nparts):
+            plen = min(PART_SIZE, total - i * PART_SIZE)
+            part = ledger[i]
+            if part.get("state") == "sent":
+                message_ids.append(part.get("message_id"))
+                continue
+            if part.get("state") == "unknown" and not resend:
+                meta.update(state="unknown", updated_at=time.time())
+                _spool_write_meta(meta["operation_id"], meta)
+                raise FetchError(
+                    409, f"part {i+1} send outcome unknown; "
+                         "not resending")
+            if (_progress_get(op_id) or {}).get("cancel_requested"):
+                raise FetchError(499, "cancelled")
+            part.update(state="sending", bytes=plen)
+            meta["updated_at"] = time.time()
+            _spool_write_meta(meta["operation_id"], meta)
+            fh.seek(i * PART_SIZE)
+            left = [plen]
+            def part_chunks(left=left, fh=fh):
+                while left[0] > 0:
+                    chunk = fh.read(min(CHUNK, left[0]))
+                    if not chunk:
+                        break
+                    left[0] -= len(chunk)
+                    yield chunk
+            pcap = (f"قسمت {i+1} از {nparts} — {filename}\n"
+                    f"برای چسباندن همه قسمت‌ها به ترتیب: "
+                    f"cat {filename}.part* > {filename}")
+            try:
+                pres, _ = _send_document_stream(
+                    chat_id, pcap[:1024], f"{filename}.part{i+1:03d}",
+                    ctype, plen, part_chunks(), op_id, "sending")
+            except FetchError as exc:
+                part["state"] = "pending" if exc.code == 499 else "failed"
+                meta["updated_at"] = time.time()
+                _spool_write_meta(meta["operation_id"], meta)
+                raise
+            part.update(state="sent",
+                        message_id=pres.get("message_id"))
+            meta["updated_at"] = time.time()
+            _spool_write_meta(meta["operation_id"], meta)
+            message_ids.append(pres.get("message_id"))
+    result = {"message_id": message_ids[-1] if message_ids else None,
+              "message_ids": message_ids, "parts": nparts}
+    return result, total
+
+
 def _fetch_probe(body):
     """Size check BEFORE any download: open the https URL (SSRF-guarded),
     read headers only, close immediately. Reports whether the file is
@@ -743,7 +828,23 @@ def _fetch_send_inner(body):
                    "spool_retained_seconds": SPOOL_RETENTION_SECONDS}
             _progress_set(op_id, phase="done", result=out)
             return out
-        if reusable and reusable.get("state") in ("sent", "complete"):
+        if reusable and reusable.get("state") == "unknown" \
+                and not reusable.get("split_parts") \
+                and not body.get("resend"):
+            # A previous send's outcome is unknown (Rust gateway):
+            # never resend blindly after a rollback either.
+            raise FetchError(409, "previous send outcome unknown; "
+                                  "not resending")
+        if reusable and (reusable.get("state") in ("sent", "complete")
+                or (reusable.get("state") in ("unknown", "cancelled",
+                        "sending", "fetching", "downloading")
+                    and isinstance(reusable.get("total"), int)
+                    and reusable.get("total", 0) > 0
+                    and os.path.isfile(_spool_paths(
+                        reusable["operation_id"])[0])
+                    and os.path.getsize(_spool_paths(
+                        reusable["operation_id"])[0])
+                        == reusable["total"])):
             # Re-request inside retention: resend from spool, no
             # re-download; retention extends another 10 minutes.
             src_path, _ = _spool_paths(reusable["operation_id"])
@@ -761,11 +862,20 @@ def _fetch_send_inner(body):
             def _spool_chunks(path=src_path):
                 with open(path, "rb") as fh:
                     yield from iter(lambda: fh.read(CHUNK), b"")
-            result, sent, sent_as, fallback_reason = _send_media_stream(
-                chat_id, caption, meta["filename"], meta["ctype"],
-                total, _spool_chunks, op_id, "sending",
-                want_video=bool(body.get("as_video"))
-                or _is_video(meta["filename"], meta["ctype"]))
+            if total > MAX_FETCH or reusable.get("split_parts"):
+                result, sent = _send_split_parts(
+                    chat_id, reusable, src_path, total,
+                    meta["filename"], meta["ctype"], op_id,
+                    resend=bool(body.get("resend")))
+                sent_as, fallback_reason = "document", None
+            else:
+                result, sent, sent_as, fallback_reason = \
+                    _send_media_stream(
+                        chat_id, caption, meta["filename"],
+                        meta["ctype"], total, _spool_chunks, op_id,
+                        "sending",
+                        want_video=bool(body.get("as_video"))
+                        or _is_video(meta["filename"], meta["ctype"]))
             if reusable["operation_id"] != op_id:
                 # Keep one retained copy (the original), extend it.
                 reusable["expires_at"] = time.time() \
@@ -981,34 +1091,14 @@ def _fetch_send_inner(body):
                     _progress_set(op_id, phase="sending", bytes=0,
                                   total=got)
                     if split and got > MAX_FETCH:
-                        # Send <2GB parts sequentially; owner rejoins
-                        # them in order (cat / copy /b instructions in
-                        # each caption).
-                        nparts = (got + PART_SIZE - 1) // PART_SIZE
-                        message_ids = []
-                        with open(spool_path, "rb") as fh:
-                            for i in range(nparts):
-                                plen = min(PART_SIZE, got - i * PART_SIZE)
-                                fh.seek(i * PART_SIZE)
-                                left = [plen]
-                                def part_chunks(left=left, fh=fh):
-                                    while left[0] > 0:
-                                        chunk = fh.read(min(CHUNK, left[0]))
-                                        if not chunk:
-                                            break
-                                        left[0] -= len(chunk)
-                                        yield chunk
-                                pcap = (f"قسمت {i+1} از {nparts} — {filename}\n"
-                                        f"برای چسباندن همه قسمت‌ها به ترتیب: "
-                                        f"cat {filename}.part* > {filename}")
-                                pres, _ = _send_document_stream(
-                                    chat_id, pcap[:1024],
-                                    f"{filename}.part{i+1:03d}", ctype,
-                                    plen, part_chunks(), op_id, "sending")
-                                message_ids.append(pres.get("message_id"))
-                        result = {"message_id": message_ids[-1] if message_ids else None,
-                                  "message_ids": message_ids, "parts": nparts}
-                        sent = got
+                        # Send <2GB parts sequentially with the
+                        # persistent per-part ledger; owner rejoins
+                        # them in order (cat instructions in each
+                        # caption).
+                        result, sent = _send_split_parts(
+                            chat_id, meta, spool_path, got, filename,
+                            ctype, op_id,
+                            resend=bool(body.get("resend")))
                     else:
                         def _got_chunks():
                             with open(spool_path, "rb") as fh:
@@ -1066,6 +1156,11 @@ def _fetch_send_inner(body):
     # deletes it from the server. Cap pruning runs now (after the
     # send), never mid-send.
     if not from_spool or reusable["operation_id"] == op_id:
+        # Keep the split ledger (it may live on the reusable meta
+        # when this operation adopted the retained copy).
+        for _k in ("split_parts", "split_part_size", "split_total"):
+            if _k not in meta and reusable and _k in reusable:
+                meta[_k] = reusable[_k]
         meta.update(state="sent", bytes=sent, total=sent,
                     caption=caption, sent_as=sent_as,
                     message_id=result.get("message_id"),
@@ -1267,6 +1362,10 @@ def _upload_send(body):
                         "message_id": meta["message_id"],
                         "sent_as": meta.get("sent_as"),
                         "bytes": meta["total"], "via_bot": "file"}
+            if meta.get("state") == "unknown" \
+                    and not body.get("resend"):
+                raise FetchError(409, "previous send outcome "
+                                      "unknown; not resending")
             if meta.get("state") != "sending":
                 dp, _ = _upload_paths(upload_id)
                 size = os.path.getsize(dp) if os.path.isfile(dp) else 0
