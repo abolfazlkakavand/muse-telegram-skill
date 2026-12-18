@@ -10,7 +10,7 @@ SRC=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
 
 class V3948(unittest.TestCase):
  def test_version(self):
-  self.assertEqual(tg.VERSION,"3.9.58"); self.assertIn("3.9.53",tg.RELEASE_NOTES_FA)
+  self.assertEqual(tg.VERSION,"3.9.59"); self.assertIn("3.9.53",tg.RELEASE_NOTES_FA)
  def test_silent_end_everywhere(self):
   self.assertIn("Silent end (every wake)",SKILL)
   self.assertIn("muse.nothing_to_do",SKILL)

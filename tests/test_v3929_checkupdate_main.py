@@ -25,7 +25,7 @@ def candidate(version, source):
 
 class TestCheckupdateMain(Base):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.58")
+        self.assertEqual(tg.VERSION, "3.9.59")
 
     def test_main_newer_than_stale_release_wins(self):
         with mock.patch.object(tg, "_fetch_main_branch_update",

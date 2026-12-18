@@ -146,7 +146,7 @@ class FileBot(unittest.TestCase):
         self.assertLess(sh.index("certbot certonly"),
                         sh.index("Downloading prebuilt"))
         # Prebuilt download is checksum-verified; source build is fallback.
-        self.assertIn("releases/download/v3.9.2/telegram-bot-api-ubuntu24.04-x86_64.tar.gz", sh)
+        self.assertIn("releases/download/v3.9.59/telegram-bot-api-ubuntu24.04-x86_64.tar.gz", sh)
         self.assertIn("sha256sum -c", sh)
         self.assertIn("No prebuilt for this OS/arch", sh)
         # Hidden-input note for api_hash/token/gateway secret.

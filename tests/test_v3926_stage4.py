@@ -12,8 +12,8 @@ UPDATE = open(os.path.join(ROOT, "hooks",
 
 class TestStage4(FileBot):
     def test_version(self):
-        self.assertEqual(tg.VERSION, "3.9.58")
-        self.assertEqual(gw.GATEWAY_VERSION, "3.9.58")
+        self.assertEqual(tg.VERSION, "3.9.59")
+        self.assertEqual(gw.GATEWAY_VERSION, "3.9.59")
 
     def test_no_old_username_and_pinned_hash(self):
         for root, _d, files in os.walk(os.path.join(ROOT, "..", "..")):
@@ -26,7 +26,7 @@ class TestStage4(FileBot):
                     self.assertNotIn("abolfazl" + "kakavand", txt, f)
         self.assertIn("github.com/abolfazlmsr/muse-telegram-skill",
                       SETUP)
-        self.assertIn('PREBUILT_SHA256="b24722ad', SETUP)
+        self.assertIn('PREBUILT_SHA256="0ec54c6b', SETUP)
         self.assertNotIn(".sha256\"", SETUP)   # not same-release
         self.assertNotIn("PREBUILT_SHA256_URL", SETUP)
 
