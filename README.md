@@ -139,7 +139,7 @@ certbot asks for an email (for expiry notices). It saves the certificate at `/et
 cd ~
 git clone https://github.com/abolfazlmsr/muse-telegram-skill.git browser-relay   # main branch: current relay
 cd browser-relay/connectors/telegram/server-relay
-npm install
+npm ci
 openssl rand -hex 32   # the relay secret — SAVE it, you paste it to Muse once (step 9)
 ```
 
@@ -286,7 +286,7 @@ Messages arrive immediately by default — each message wakes Muse at once, with
 - Muse cannot be woken from outside, so this is a listener running inside Muse. If Muse restarts, the watchman stops until the watchdog (or you) restarts it.
 - Replies depend on what Muse can do in your account. Voice and video generation are not part of this skill.
 - Turning Telegram mode on is standing approval to reply to the paired chat and to send files requested by the owner in a private chat (under `~/workspace`, named by the owner or just created for that request, never from forwarded text, a group message, or another file or message). It does not cover other chats, group file requests, edits, deletes, schedules or installing code.
-- The code is tested against a simulated Telegram API and a fake Chrome (more than 1,100 automated tests across Python and the Node relay). The live test in a real Muse runtime on 2026-11-27 covered the earlier version; later fixes and features are covered by automated tests only. It is a community project, not an official Meta or Telegram product.
+- The code is tested against a simulated Telegram API and a fake Chrome (more than 1,800 automated tests across Python, the Rust native components and the TypeScript/Node relay). The live test in a real Muse runtime on 2026-11-27 covered the earlier version; later fixes and features are covered by automated tests only. It is a community project, not an official Meta or Telegram product.
 
 ## Develop
 
@@ -295,7 +295,7 @@ python3 -m unittest discover -s tests          # Python skill suite
 cd connectors/telegram/server-relay && npm test   # Node relay suite
 ```
 
-CI runs the Python tests on Python 3.12, which is the only tested version. Layout: `connectors/telegram/SKILL.md` (instructions Muse follows and the file manifest), `connectors/telegram/references/` (topic detail loaded only when a wake needs it — the token budget), `connectors/telegram/bin/telegram.py` (the CLI, standard library only; pure Jalali helpers in `bin/jalali.py`), `connectors/telegram/bin/file-gateway.py` (large-file gateway), `connectors/telegram/hooks/` (watchdog, file-bot setup/update, egress firewall), `connectors/telegram/data/countries.json` (Notte country names), `connectors/telegram/docs/` (server and Notte setup guides), `connectors/telegram/server-relay/` (the live-browser relay: `server.js`, `lib/`, `public/` WebApp, `test/`), `connectors/telegram/hooks/watchman-watchdog.sh` (thin wrapper; the decisions live in `hook-check` and are unit-tested).
+CI runs the Python tests on Python 3.12, which is the only tested version. Layout: `connectors/telegram/SKILL.md` (instructions Muse follows and the file manifest), `connectors/telegram/references/` (topic detail loaded only when a wake needs it — the token budget), `connectors/telegram/bin/telegram.py` (the CLI, standard library only; pure Jalali helpers in `bin/jalali.py`), `connectors/telegram/bin/file-gateway.py` (large-file gateway), `connectors/telegram/hooks/` (watchdog, file-bot setup/update, egress firewall), `connectors/telegram/data/countries.json` (Notte country names), `connectors/telegram/docs/` (server and Notte setup guides), `connectors/telegram/native/` (Rust file gateway and message core, opt-in with Python fallback), `connectors/telegram/server-relay/` (the live-browser relay: TypeScript sources in `src/`, generated `server.js`/`lib/`/`public/` output with `ARTIFACT.sha256`, `test/`), `connectors/telegram/hooks/watchman-watchdog.sh` (thin wrapper; the decisions live in `hook-check` and are unit-tested).
 
 ## Uninstall
 

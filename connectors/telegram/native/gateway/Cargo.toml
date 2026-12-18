@@ -1,0 +1,12 @@
+[package]
+name = "file-gateway-shadow"
+version = "0.1.0"
+edition = "2021"
+
+# Stage 6 gateway (fetch/split/cancel): std only, zero
+# dependencies, so the build is fully offline/reproducible and
+# there is no crate supply chain. Fetch TLS dlopens the system
+# OpenSSL (libssl.so.3) at runtime, like Python's ssl module.
+[profile.release]
+opt-level = "s"
+strip = true

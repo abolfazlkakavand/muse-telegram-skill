@@ -1,0 +1,291 @@
+{
+ "cases": [
+  {
+   "argv": [
+    "send",
+    "--chat-id",
+    "111",
+    "--text",
+    "سلام"
+   ],
+   "exit": 3,
+   "fake_calls_absent": [
+    "sendMessage"
+   ],
+   "name": "send_preview_requires_confirm",
+   "stdout_subset": {
+    "confirmation_required": true,
+    "ok": false,
+    "preview": {
+     "action": "send",
+     "chat_id": 111,
+     "parts": 1,
+     "text_preview": "سلام"
+    }
+   }
+  },
+  {
+   "argv": [
+    "send",
+    "--chat-id",
+    "111",
+    "--text",
+    "سلام",
+    "--confirm"
+   ],
+   "exit": 0,
+   "fake_calls": [
+    "sendMessage"
+   ],
+   "name": "send_confirmed",
+   "stdout_keys": [
+    "ok",
+    "chat_id",
+    "message_ids",
+    "parts",
+    "parse_fallback",
+    "ack"
+   ],
+   "stdout_subset": {
+    "chat_id": 111,
+    "ok": true,
+    "parts": 1
+   }
+  },
+  {
+   "argv": [
+    "send",
+    "--chat-id",
+    "999",
+    "--text",
+    "x",
+    "--confirm"
+   ],
+   "exit": 4,
+   "fake_calls_absent": [
+    "sendMessage"
+   ],
+   "name": "send_unpaired_chat_refused",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "send",
+    "--chat-id",
+    "111",
+    "--text",
+    "  ",
+    "--confirm"
+   ],
+   "exit": 2,
+   "fake_calls_absent": [
+    "sendMessage"
+   ],
+   "name": "send_empty_text_usage",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "send",
+    "--chat-id",
+    "@someone",
+    "--text",
+    "x",
+    "--confirm"
+   ],
+   "exit": 2,
+   "name": "send_bad_chat_id_usage",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "typing",
+    "--chat-id",
+    "111"
+   ],
+   "exit": 0,
+   "fake_calls": [
+    "sendChatAction"
+   ],
+   "name": "typing_confirmed_shape",
+   "stdout_keys": [
+    "ok",
+    "note"
+   ],
+   "stdout_subset": {
+    "ok": true
+   }
+  },
+  {
+   "argv": [
+    "typing",
+    "--chat-id",
+    "999"
+   ],
+   "exit": 4,
+   "fake_calls_absent": [
+    "sendChatAction"
+   ],
+   "name": "typing_unpaired_refused",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "ack"
+   ],
+   "exit": 2,
+   "name": "ack_neither_flag_usage",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "ack",
+    "--ids",
+    "1",
+    "--upto",
+    "1"
+   ],
+   "exit": 2,
+   "name": "ack_both_flags_usage",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "ack",
+    "--ids",
+    "9"
+   ],
+   "exit": 0,
+   "name": "ack_unknown_id_reported_not_fatal",
+   "stdout_subset": {
+    "acked": 0,
+    "ok": true,
+    "unknown_ids": [
+     9
+    ]
+   }
+  },
+  {
+   "argv": [
+    "ack",
+    "--ids",
+    "a,b"
+   ],
+   "exit": 2,
+   "name": "ack_bad_ids_usage",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "status"
+   ],
+   "exit": 0,
+   "name": "status_shape",
+   "stdout_keys": [
+    "ok",
+    "version",
+    "watchman",
+    "session",
+    "pending_unacked",
+    "paired_chats",
+    "hook"
+   ],
+   "stdout_subset": {
+    "ok": true,
+    "paired_chats": 1,
+    "pending_unacked": 0
+   }
+  },
+  {
+   "argv": [
+    "chats"
+   ],
+   "exit": 0,
+   "name": "chats_shape",
+   "stdout_subset": {
+    "allowed_chats": [
+     111
+    ],
+    "ok": true
+   }
+  },
+  {
+   "argv": [
+    "watch",
+    "--max-loops",
+    "1"
+   ],
+   "exit": 0,
+   "name": "watch_idle",
+   "stdout_subset": {
+    "event": "idle",
+    "ok": true
+   }
+  },
+  {
+   "argv": [
+    "--bot",
+    "nope",
+    "status"
+   ],
+   "exit": 2,
+   "name": "bad_bot_flag_usage",
+   "stderr_subset": {
+    "ok": false
+   }
+  },
+  {
+   "argv": [
+    "no-such-command"
+   ],
+   "exit": 2,
+   "name": "unknown_command_usage",
+   "stderr_json": false
+  },
+  {
+   "name": "ack_future_id_usage",
+   "argv": [
+    "ack",
+    "--ids",
+    "999"
+   ],
+   "exit": 2,
+   "stderr_subset": {
+    "ok": false
+   }
+  }
+ ],
+ "comment": "Hot CLI commands (send/watch/watch-both/ack/typing + status/chats): argv, exit code, and the JSON keys a caller may rely on. stdout JSON is compact; CliError JSON goes to stderr. Exit codes: 0 ok, 1 telegram/network, 2 usage, 3 confirmation required, 4 not allowed, 5 setup/credential, 6 unhealthy, 7 watchman running.",
+ "paired_state": {
+  "allowed_chats": [
+   111
+  ],
+  "bot_username": "mybot",
+  "config": {
+   "ack": "typing"
+  },
+  "delivered": {},
+  "offset": 10,
+  "owner_of": {
+   "111": 111
+  },
+  "owners": [
+   111
+  ],
+  "version": 4
+ }
+}

@@ -6,3 +6,6 @@ state.lock
 transcript.jsonl
 
 node_modules/
+
+# Rust build output (stage 3 probe + stage 4 shadow gateway)
+target/

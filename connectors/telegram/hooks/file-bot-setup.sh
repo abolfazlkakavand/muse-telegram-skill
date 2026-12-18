@@ -187,8 +187,23 @@ if [ ! -x /usr/local/bin/telegram-bot-api ]; then
     echo "Prebuilt telegram-bot-api installed and verified."
   else
     echo "No prebuilt for this OS/arch; building from source (slow)..."
+    # Source fallback is pinned to the same upstream commit the
+    # prebuilt release asset is built from (BOT_API_COMMIT in
+    # .github/workflows/release-asset.yml) — never floating HEAD, so
+    # a source build and the prebuilt are the same telegram-bot-api.
+    # Bump both pins together, with a new reviewed prebuilt.
+    BOT_API_COMMIT="5df614c91dab8662cfbb24a501ec89949fdcfebb"
     [ -d /opt/telegram-bot-api/.git ] || \
-      git clone --recursive https://github.com/tdlib/telegram-bot-api.git /opt/telegram-bot-api
+      git clone https://github.com/tdlib/telegram-bot-api.git /opt/telegram-bot-api
+    git -C /opt/telegram-bot-api fetch --depth 1 origin "$BOT_API_COMMIT" || \
+      die "Could not fetch pinned telegram-bot-api commit $BOT_API_COMMIT; check network and rerun."
+    git -C /opt/telegram-bot-api checkout --detach "$BOT_API_COMMIT" || \
+      die "Could not check out pinned telegram-bot-api commit $BOT_API_COMMIT (local changes in /opt/telegram-bot-api?); refusing to build an unpinned tree."
+    [ "$(git -C /opt/telegram-bot-api rev-parse HEAD)" = "$BOT_API_COMMIT" ] || \
+      die "telegram-bot-api checkout is not at the pinned commit; refusing to build."
+    # Submodule (td) at the commit the pinned superproject records.
+    git -C /opt/telegram-bot-api submodule update --init --recursive --depth 1 || \
+      die "Could not fetch the pinned td submodule; check network and rerun."
     cmake -S /opt/telegram-bot-api -B /opt/telegram-bot-api/build \
       -DCMAKE_BUILD_TYPE=Release
     cmake --build /opt/telegram-bot-api/build --target install -j"$(nproc)"
