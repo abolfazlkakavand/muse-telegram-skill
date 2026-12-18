@@ -119,10 +119,14 @@ The user's request is standing approval to reply to the paired chat (`send --con
 - bin/file-gateway.py
 - hooks/file-bot-setup.sh
 - hooks/file-bot-server-update.sh
+- hooks/browser-relay-setup.sh
+- hooks/browser-relay-update.sh
+- hooks/server-rollback-lib.sh
 - hooks/browser-egress-firewall.sh
 - hooks/browser-relay-hardening.sh
 - data/countries.json
 - hooks/watchman-watchdog.sh
+- VERSION
 
 ## Maturity
 🧪 Draft, v3.9.55. 

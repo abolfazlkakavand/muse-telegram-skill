@@ -1,0 +1,95 @@
+{
+ "cases": [
+  {
+   "auth": false,
+   "body_subset": {
+    "error": "unauthorized"
+   },
+   "method": "POST",
+   "name": "sessions_without_auth",
+   "path": "/sessions",
+   "status": 401
+  },
+  {
+   "auth": "wrong",
+   "body_subset": {
+    "error": "unauthorized"
+   },
+   "method": "POST",
+   "name": "sessions_wrong_secret",
+   "path": "/sessions",
+   "status": 401
+  },
+  {
+   "auth": true,
+   "method": "GET",
+   "name": "unknown_session_404",
+   "path": "/sessions/nope",
+   "status": 404
+  },
+  {
+   "auth": true,
+   "body_keys": [
+    "ok",
+    "panel",
+    "version",
+    "pending",
+    "refresh_seq",
+    "requested_at",
+    "snapshot_at"
+   ],
+   "body_subset": {
+    "ok": true,
+    "panel": true,
+    "pending": false
+   },
+   "method": "GET",
+   "name": "panel_refresh_status_schema",
+   "path": "/panel/refresh-status",
+   "status": 200
+  },
+  {
+   "auth": false,
+   "json": {},
+   "method": "POST",
+   "name": "panel_data_unauthenticated_rejected",
+   "path": "/panel/data",
+   "status_in": [
+    400,
+    401,
+    403,
+    404
+   ]
+  },
+  {
+   "auth": true,
+   "body_keys": [
+    "ok",
+    "supported",
+    "downloads"
+   ],
+   "body_subset": {
+    "downloads": [],
+    "ok": true
+   },
+   "method": "GET",
+   "name": "downloads_schema",
+   "path": "/downloads",
+   "status": 200
+  }
+ ],
+ "comment": "Browser relay HTTP schema contract (no Chrome needed). GET /health is unauthenticated liveness only: ok/version/chrome/chrome_mode/panel+firewall booleans/uptime, and deliberately NO session count. API routes need Bearer secret; errors are JSON {error}. Panel snapshot/refresh-status are Bearer routes with {ok, panel, version, ...}; panel data/refresh for the page are token+initData routes and reject unauthenticated bodies.",
+ "health_absent_keys": [
+  "sessions",
+  "secret"
+ ],
+ "health_keys": [
+  "ok",
+  "version",
+  "chrome",
+  "chrome_mode",
+  "panel_initdata_configured",
+  "egress_firewall_configured",
+  "uptime_seconds"
+ ]
+}

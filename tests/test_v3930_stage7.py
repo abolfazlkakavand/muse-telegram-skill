@@ -51,7 +51,7 @@ class TestStage7(unittest.TestCase):
         self.assertIn('GATEWAY_VERSION = "3.9.55"',
                       read("connectors", "telegram", "bin", "file-gateway.py"))
         self.assertIn('RELAY_VERSION = "3.9.55"',
-                      read("connectors", "telegram", "server-relay", "server.js"))
+                      read("connectors", "telegram", "server-relay", "src", "lib", "config.ts"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+[package]
+name = "telegram-core"
+version = "0.1.0"
+edition = "2021"
+
+# Stage 8 core (read-only surface + send/ack/typing): std only,
+# zero dependencies, so the build
+# is fully offline/reproducible and there is no crate supply chain.
+# Distribution target is a static musl binary (stage 3 gate) from an
+# immutable GitHub Release with a pinned SHA256; see README.md.
+[profile.release]
+opt-level = "s"
+strip = true
