@@ -37,8 +37,8 @@ MAX_BODY = 2000 * 1000 * 1000 + 1024 * 1024
 MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
-CHUNK = 4 * 1024 * 1024                 # 4 MiB streaming chunks (v3.9.58 upload pipeline)
-GATEWAY_VERSION = "3.9.58"
+CHUNK = 4 * 1024 * 1024                 # 4 MiB streaming chunks (v3.9.59 upload pipeline)
+GATEWAY_VERSION = "3.9.59"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -902,7 +902,7 @@ def _fetch_send_inner(body):
                     got = [resume_from]
 
                     def tee():
-                        # v3.9.58: decouple origin download+spool (producer
+                        # v3.9.59: decouple origin download+spool (producer
                         # thread) from Bot API upload (consumer) with a
                         # bounded queue, so a slow upload no longer stalls
                         # the download chunk-by-chunk and vice versa.

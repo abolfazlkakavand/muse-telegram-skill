@@ -5,5 +5,5 @@ class T(unittest.TestCase):
   self.assertIn("queue.Queue(maxsize=8)",GW)
   self.assertIn("CHUNK = 4 * 1024 * 1024",GW)
   self.assertIn("SO_SNDBUF",GW)
-  self.assertIn('GATEWAY_VERSION = "3.9.58"',GW)
+  self.assertIn('GATEWAY_VERSION = "3.9.59"',GW)
 if __name__=="__main__":unittest.main()

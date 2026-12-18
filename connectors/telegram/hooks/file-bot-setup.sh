@@ -165,11 +165,11 @@ read -rp "owner chat id (numeric): " OWNER_CHAT_ID
   die "All five values are required; rerun."
 
 # --- Local Bot API server: prebuilt download, source-build fallback. ---
-PREBUILT_URL="https://github.com/abolfazlmsr/muse-telegram-skill/releases/download/v3.9.2/telegram-bot-api-ubuntu24.04-x86_64.tar.gz"
+PREBUILT_URL="https://github.com/abolfazlmsr/muse-telegram-skill/releases/download/v3.9.59/telegram-bot-api-ubuntu24.04-x86_64.tar.gz"
 # SHA256 pinned HERE, in the script the owner reviewed — never fetched
 # from the same release as the binary (whoever controls that release
 # would control both). Bump only with a new reviewed prebuilt.
-PREBUILT_SHA256="b24722ad1f7903f87c869f38eabf353df78b0f403b9aa30fe5623e39ab7d76aa"
+PREBUILT_SHA256="0ec54c6bd04e1c512c0c10d661666e52415d0bc443a19b9bd04b0ad5eb2f0247"
 if [ ! -x /usr/local/bin/telegram-bot-api ]; then
   if [ "$PREBUILT_OK" = 1 ]; then
     echo "Downloading prebuilt telegram-bot-api (Ubuntu 24.04 x86_64)..."
@@ -184,6 +184,7 @@ if [ ! -x /usr/local/bin/telegram-bot-api ]; then
     rm -f "$TMP_TAR"; trap - EXIT
     /usr/local/bin/telegram-bot-api --help >/dev/null 2>&1 || \
       die "Prebuilt telegram-bot-api does not run on this server."
+    echo "$PREBUILT_SHA256" > /usr/local/bin/.telegram-bot-api.sha256
     echo "Prebuilt telegram-bot-api installed and verified."
   else
     echo "No prebuilt for this OS/arch; building from source (slow)..."
