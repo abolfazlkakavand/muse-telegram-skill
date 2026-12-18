@@ -23,8 +23,11 @@ jobs:
           # non-premium bot, 4 upload sessions; on a high-RTT path
           # that window throttles a large send to ~1.5-3 MB/s even
           # on a gigabit server. Raise the in-flight window to
-          # 32 MiB, use 512 KiB upload parts, and set session_count=2
-          # (TDLib then allocates 8 upload sessions). Nothing else
+          # 32 MiB, use 512 KiB upload parts, and force 8 upload
+          # sessions directly in NetQueryDispatcher (v3.9.60: the
+          # session_count=2 option hack was unreliable because auth/
+          # config can overwrite it and update_session_count never
+          # resizes upload sessions). Nothing else
           # in the upstream source is touched.
           python3 - <<'PY'
           import pathlib
@@ -39,19 +42,19 @@ jobs:
           p.write_text(s.replace(
               'part_size_ = 64 << 10;',
               'part_size_ = is_upload_ ? (512 << 10) : (64 << 10);', 1))
-          p = pathlib.Path('src/telegram-bot-api/Client.cpp')
+          p = pathlib.Path('src/td/td/telegram/net/NetQueryDispatcher.cpp')
           s = p.read_text()
-          anchor = '      auto request = make_object<td_api::setTdlibParameters>();'
-          assert anchor in s and 'session_count' not in s
+          anchor = '    int32 upload_session_count = (raw_dc_id != 2 && raw_dc_id != 4) || is_premium ? 8 : 4;'
+          assert anchor in s
           p.write_text(s.replace(anchor,
-              '      send_request(make_object<td_api::setOption>(\n'
-              '                       "session_count", make_object<td_api::optionValueInteger>(2)),\n'
-              '                   td::make_unique<TdOnOkCallback>());\n\n' + anchor, 1))
+              '    int32 upload_session_count = 8;  // muse fast-upload: explicit, no session_count hack\n'
+              '    LOG(INFO) << "muse-upload dc=" << raw_dc_id << " upload_sessions=" << upload_session_count;', 1))
           print('fast-upload patch applied')
           PY
           grep -n "MAX_UPLOAD_RESOURCE_LIMIT = 32" src/td/td/telegram/files/FileUploadManager.cpp
           grep -n "is_upload_ ? (512" src/td/td/telegram/files/PartsManager.cpp
-          grep -n "session_count" src/telegram-bot-api/Client.cpp
+          grep -n "muse-upload dc=" src/td/td/telegram/net/NetQueryDispatcher.cpp
+          ! grep -q '"session_count", make_object' src/telegram-bot-api/Client.cpp
           cmake -S src -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target telegram-bot-api -j"$(nproc)"
           ./build/telegram-bot-api --version
@@ -61,12 +64,12 @@ jobs:
           tar -czf telegram-bot-api-ubuntu24.04-x86_64.tar.gz -C dist telegram-bot-api
           sha256sum telegram-bot-api-ubuntu24.04-x86_64.tar.gz > telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256
           cat telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256
-      - name: Upload to v3.9.59 release
+      - name: Upload to v3.9.60 release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v3.9.59 --repo "$GITHUB_REPOSITORY" \
-            --title "v3.9.59" \
-            --notes "Fast-upload local Bot API build (32 MiB in-flight window, 512 KiB upload parts, 8 upload sessions)." \
+          gh release create v3.9.60 --repo "$GITHUB_REPOSITORY" \
+            --title "v3.9.60" \
+            --notes "Fast-upload local Bot API build (32 MiB in-flight window, 512 KiB upload parts, 8 explicit upload sessions)." \
             || true
-          gh release upload v3.9.59 telegram-bot-api-ubuntu24.04-x86_64.tar.gz telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload v3.9.60 telegram-bot-api-ubuntu24.04-x86_64.tar.gz telegram-bot-api-ubuntu24.04-x86_64.tar.gz.sha256 --clobber --repo "$GITHUB_REPOSITORY"
