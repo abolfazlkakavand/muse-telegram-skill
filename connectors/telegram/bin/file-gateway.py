@@ -15,6 +15,7 @@ import http.client
 import ipaddress
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -36,8 +37,8 @@ MAX_BODY = 2000 * 1000 * 1000 + 1024 * 1024
 MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
-CHUNK = 1024 * 1024                     # 1 MiB streaming chunks
-GATEWAY_VERSION = "3.9.57"
+CHUNK = 4 * 1024 * 1024                 # 4 MiB streaming chunks (v3.9.58 upload pipeline)
+GATEWAY_VERSION = "3.9.58"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -126,6 +127,8 @@ def _local_conn():
     try:
         conn.connect()
         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4*1024*1024)
+        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4*1024*1024)
     except OSError:
         pass
     return conn
@@ -441,6 +444,7 @@ def _open_fetch(url, redirects=5, range_from=None, if_range=None):
         host, ip, path = _validate_public_https(url)
         raw = socket.create_connection((ip, 443), timeout=30)
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4*1024*1024)
         ctx = ssl.create_default_context()
         sock = ctx.wrap_socket(raw, server_hostname=host)
         conn = http.client.HTTPConnection(host, 443, timeout=120)
@@ -898,24 +902,46 @@ def _fetch_send_inner(body):
                     got = [resume_from]
 
                     def tee():
+                        # v3.9.58: decouple origin download+spool (producer
+                        # thread) from Bot API upload (consumer) with a
+                        # bounded queue, so a slow upload no longer stalls
+                        # the download chunk-by-chunk and vice versa.
+                        q = queue.Queue(maxsize=8)
+                        stop = threading.Event()
+                        def produce():
+                            try:
+                                if resume_from:
+                                    with open(spool_path, "rb") as old:
+                                        while not stop.is_set():
+                                            chunk = old.read(CHUNK)
+                                            if not chunk:
+                                                break
+                                            q.put(chunk)
+                                while not stop.is_set():
+                                    chunk = resp.read(CHUNK)
+                                    if not chunk:
+                                        break
+                                    spool_fh.write(chunk)
+                                    got[0] += len(chunk)
+                                    meta["bytes"] = got[0]
+                                    q.put(chunk)
+                                q.put(None)
+                            except BaseException as exc:
+                                q.put(exc)
+                            finally:
+                                spool_fh.close()
+                        t = threading.Thread(target=produce, daemon=True)
+                        t.start()
                         try:
-                            if resume_from:
-                                with open(spool_path, "rb") as old:
-                                    while True:
-                                        chunk = old.read(CHUNK)
-                                        if not chunk:
-                                            break
-                                        yield chunk
                             while True:
-                                chunk = resp.read(CHUNK)
-                                if not chunk:
+                                item = q.get()
+                                if item is None:
                                     break
-                                spool_fh.write(chunk)
-                                got[0] += len(chunk)
-                                meta["bytes"] = got[0]
-                                yield chunk
+                                if isinstance(item, BaseException):
+                                    raise item
+                                yield item
                         finally:
-                            spool_fh.close()
+                            stop.set()
                     tee_used = [False]
                     def _tee_or_spool():
                         if not tee_used[0]:

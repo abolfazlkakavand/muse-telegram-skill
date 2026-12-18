@@ -1,4 +1,4 @@
-"""v3.9.57 explicit server fetch-send fast path (owner stage 1).
+"""v3.9.58 explicit server fetch-send fast path (owner stage 1).
 
 «با سرور بگیر و بفرست» must go straight to fetch-send: no
 read_references, no browser/web search/local download/delegation,

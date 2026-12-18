@@ -1,4 +1,4 @@
-"""v3.9.57 accurate server label + stage2 watchman report/downtime."""
+"""v3.9.58 accurate server label + stage2 watchman report/downtime."""
 import unittest
 from test_telegram import tg
 
