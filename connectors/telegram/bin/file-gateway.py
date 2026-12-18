@@ -20,6 +20,7 @@ import re
 import shutil
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -37,8 +38,8 @@ MAX_BODY = 2000 * 1000 * 1000 + 1024 * 1024
 MAX_FETCH = 2000 * 1000 * 1000          # local Bot API upload cap
 MAX_SPLIT = 10 * 1000 * 1000 * 1000     # split-download ceiling (spool cap)
 PART_SIZE = 1900 * 1000 * 1000          # each split part stays under cap
-CHUNK = 4 * 1024 * 1024                 # 4 MiB streaming chunks (v3.9.59 upload pipeline)
-GATEWAY_VERSION = "3.9.59"
+CHUNK = 4 * 1024 * 1024                 # 4 MiB streaming chunks (v3.9.60 upload pipeline)
+GATEWAY_VERSION = "3.9.60"
 # fetch-send progress by operation id (idempotency + status polling)
 _PROGRESS = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -549,6 +550,7 @@ def _send_document_stream(chat_id, caption, filename, ctype, total,
     the size cap. `total` is the exact file size (multipart needs it).
     A definite Telegram rejection of sendVideo raises FetchError with
     code 422 so the caller can honestly fall back to sendDocument."""
+    _t0 = time.monotonic()
     boundary = "----muse-" + uuid.uuid4().hex
     head = (f"--{boundary}\r\nContent-Disposition: form-data; "
             f'name="chat_id"\r\n\r\n{chat_id}\r\n').encode()
@@ -606,6 +608,7 @@ def _send_document_stream(chat_id, caption, filename, ctype, total,
         # may fall back to document without risking a duplicate.
         raise FetchError(422 if method == "sendVideo" else 502,
                          "telegram error: " + desc)
+    print(f"muse-upload method={method} bytes={sent} seconds={time.monotonic()-_t0:.3f}", file=sys.stderr, flush=True)
     return result.get("result") or {}, sent
 
 
@@ -902,7 +905,7 @@ def _fetch_send_inner(body):
                     got = [resume_from]
 
                     def tee():
-                        # v3.9.59: decouple origin download+spool (producer
+                        # v3.9.60: decouple origin download+spool (producer
                         # thread) from Bot API upload (consumer) with a
                         # bounded queue, so a slow upload no longer stalls
                         # the download chunk-by-chunk and vice versa.

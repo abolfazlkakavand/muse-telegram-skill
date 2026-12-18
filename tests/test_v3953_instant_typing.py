@@ -6,7 +6,7 @@ tg=importlib.util.module_from_spec(spec);sys.modules["tg53"]=tg;spec.loader.exec
 SRC=(ROOT/"connectors/telegram/bin/telegram.py").read_text()
 SKILL=(ROOT/"connectors/telegram/SKILL.md").read_text()
 class V3953(unittest.TestCase):
- def test_version(self): self.assertEqual(tg.VERSION,"3.9.59")
+ def test_version(self): self.assertEqual(tg.VERSION,"3.9.60")
  def test_typing_at_raw_receipt_fork(self):
   self.assertIn("_fire_typing_now(updates)",SRC)
   self.assertIn("os.fork()",SRC); self.assertIn("os.closerange(3, 1024)",SRC)
