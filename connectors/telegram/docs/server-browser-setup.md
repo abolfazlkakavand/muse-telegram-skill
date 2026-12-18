@@ -5,6 +5,29 @@ relay runs by itself. Use the **bigger server** (more than 1 GB RAM free).
 Nothing here touches the Telegram bot or the Muse VM — everything runs
 on your own server.
 
+## The one-command installer (recommended)
+
+After steps 1–3 below (Chrome, Node 22, DNS), the rest is one
+command — precheck, certificate via nginx webroot + deploy hook
+(renewal never needs port 80 free), hidden secret prompt, systemd
+unit, restart and a `/health` check, with a backup of the previous
+state and automatic rollback if anything fails:
+
+```sh
+cd ~/browser-relay   # the clone from step 5; clone it first if needed
+DOMAIN=browser.example.com PORT=2053 \
+  sudo -E bash connectors/telegram/hooks/browser-relay-setup.sh
+```
+
+Rerunning it is safe: an existing relay secret is preserved and
+never re-asked. Manual rollback:
+`sudo bash connectors/telegram/hooks/browser-relay-setup.sh --rollback`.
+Updating later is likewise one command with backup, health check
+and automatic rollback:
+`sudo bash connectors/telegram/hooks/browser-relay-update.sh`.
+The manual steps 4–7 below stay as the reference for what the
+installer does (and the fallback if it ever refuses).
+
 What you need before you start:
 
 - A subdomain for the browser, e.g. `browser.example.com` (a free
@@ -110,7 +133,7 @@ cloud).**
 cd ~
 git clone https://github.com/abolfazlmsr/muse-telegram-skill.git browser-relay   # main branch: current relay; `git pull` updates it
 cd browser-relay/connectors/telegram/server-relay
-npm install
+npm ci
 ```
 
 ## 6. Secret + certificate copy + systemd service
@@ -419,11 +442,17 @@ sudo systemctl restart muse-browser-relay  # restart it
 sudo journalctl -u muse-browser-relay -n 50  # recent logs
 ```
 
-- Updating the relay: `cd ~/browser-relay && git pull && cd
-  connectors/telegram/server-relay && npm install && sudo systemctl
-  restart muse-browser-relay`. (Cloned an old release tag instead of
-  `main`? `git pull` fails on a detached tag checkout — run
-  `git fetch origin && git checkout main` once first.)
+- Updating the relay (backup + health check + automatic rollback):
+  `cd ~/browser-relay && sudo bash
+  connectors/telegram/hooks/browser-relay-update.sh`. It records
+  the current commit, backs up unit/env/hook/cert copy, pulls
+  fast-forward only, runs `npm ci`, restarts and checks `/health`;
+  on any failure the previous version is restored and restarted.
+  Manual rollback:
+  `sudo bash connectors/telegram/hooks/browser-relay-update.sh --rollback`.
+  (Cloned an old release tag instead of `main`? `git pull` fails on
+  a detached tag checkout — run `git fetch origin && git checkout
+  main` once first.)
 - Updating Chrome (do this regularly — a stale Chrome is both a
   security risk and a sign-in refusal reason):
   `sudo apt update && sudo apt install -y --only-upgrade google-chrome-stable && google-chrome --version`,

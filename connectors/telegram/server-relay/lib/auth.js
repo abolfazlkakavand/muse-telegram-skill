@@ -1,3 +1,4 @@
+// GENERATED from TypeScript source in src/ by scripts/build-ts.mjs — do not edit.
 // Auth helpers for the relay: failure counting with temporary lockout,
 // and per-session token expiry.
 //
@@ -16,61 +17,58 @@
 // entries first — a flood of distinct keys (e.g. forged IPs) cannot
 // grow memory without bound (row 12).
 // Defaults: 5 failures in 5 minutes -> locked out for 15 minutes.
-export function createAuthLimiter({
-  maxFailures = 5,
-  windowMs = 5 * 60 * 1000,
-  lockMs = 15 * 60 * 1000,
-  maxEntries = 10000,
-  pruneIntervalMs = 60 * 1000,
-} = {}) {
-  const states = new Map(); // key -> { failures: [ms], lockedUntil: ms }
-  let lastPrune = 0;
-  function prune(now = Date.now()) {
-    // The expiry sweep runs at most once a minute (never on the hot
-    // path); the cap is enforced on every call — it is a no-op while
-    // the map is under the cap.
-    if (now - lastPrune >= pruneIntervalMs) {
-      lastPrune = now;
-      for (const [key, s] of states) {
-        const fresh = s.failures.some((t) => now - t < windowMs);
-        if (!fresh && s.lockedUntil <= now) states.delete(key);
-      }
+export function createAuthLimiter({ maxFailures = 5, windowMs = 5 * 60 * 1000, lockMs = 15 * 60 * 1000, maxEntries = 10000, pruneIntervalMs = 60 * 1000, } = {}) {
+    const states = new Map();
+    let lastPrune = 0;
+    function prune(now = Date.now()) {
+        // The expiry sweep runs at most once a minute (never on the hot
+        // path); the cap is enforced on every call — it is a no-op while
+        // the map is under the cap.
+        if (now - lastPrune >= pruneIntervalMs) {
+            lastPrune = now;
+            for (const [key, s] of states) {
+                const fresh = s.failures.some((t) => now - t < windowMs);
+                if (!fresh && s.lockedUntil <= now)
+                    states.delete(key);
+            }
+        }
+        // Safety valve: never let a flood of distinct keys grow the map
+        // without bound — drop the oldest entries first (Map keeps
+        // insertion order, so the first key is the oldest).
+        while (states.size > maxEntries) {
+            const oldest = states.keys().next().value;
+            if (oldest === undefined)
+                break;
+            states.delete(oldest);
+        }
     }
-    // Safety valve: never let a flood of distinct keys grow the map
-    // without bound — drop the oldest entries first (Map keeps
-    // insertion order, so the first key is the oldest).
-    while (states.size > maxEntries) {
-      states.delete(states.keys().next().value);
-    }
-  }
-  return {
-    isLocked(key, now = Date.now()) {
-      prune(now);
-      const s = states.get(key);
-      return !!s && s.lockedUntil > now;
-    },
-    recordFailure(key, now = Date.now()) {
-      prune(now);
-      let s = states.get(key);
-      if (!s) { s = { failures: [], lockedUntil: 0 }; states.set(key, s); }
-      s.failures = s.failures.filter((t) => now - t < windowMs);
-      s.failures.push(now);
-      if (s.failures.length >= maxFailures) {
-        s.lockedUntil = now + lockMs;
-        s.failures = [];
-      }
-      prune(now); // enforce the cap after the insert
-    },
-    // Live entry count (for tests and diagnostics).
-    size() { return states.size; },
-  };
+    return {
+        isLocked(key, now = Date.now()) {
+            prune(now);
+            const s = states.get(key);
+            return !!s && s.lockedUntil > now;
+        },
+        recordFailure(key, now = Date.now()) {
+            prune(now);
+            let s = states.get(key);
+            if (!s) {
+                s = { failures: [], lockedUntil: 0 };
+                states.set(key, s);
+            }
+            s.failures = s.failures.filter((t) => now - t < windowMs);
+            s.failures.push(now);
+            if (s.failures.length >= maxFailures) {
+                s.lockedUntil = now + lockMs;
+                s.failures = [];
+            }
+            prune(now); // enforce the cap after the insert
+        },
+        // Live entry count (for tests and diagnostics).
+        size() { return states.size; },
+    };
 }
-
-// A session token is short-lived on purpose: it is checked at every
-// (re)connect, and a fresh one is issued by POST /sessions/<id>/refresh-token
-// (which the bot calls when the owner reopens the WebApp). A missing
-// tokenIssuedAt fails closed — every session created by this code has one.
 export function isTokenExpired(session, ttlMs, now = Date.now()) {
-  if (!session || typeof session.tokenIssuedAt !== "number") return true;
-  return (now - session.tokenIssuedAt) > ttlMs;
+    if (!session || typeof session.tokenIssuedAt !== "number")
+        return true;
+    return (now - session.tokenIssuedAt) > ttlMs;
 }

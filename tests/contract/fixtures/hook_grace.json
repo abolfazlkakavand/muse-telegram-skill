@@ -1,0 +1,53 @@
+{
+ "cases": [
+  {
+   "expect_action": "silent",
+   "expect_reason": "pending-attached-wake",
+   "expect_spawn": false,
+   "heartbeat_age_s": 20,
+   "name": "pending_within_25s_grace",
+   "pending": true
+  },
+  {
+   "expect_spawn": true,
+   "heartbeat_age_s": 32,
+   "name": "pending_past_25s_grace_recovers",
+   "pending": true
+  },
+  {
+   "expect_action": "silent",
+   "expect_reason": "recovery-backoff",
+   "expect_spawn": false,
+   "heartbeat_age_s": 80,
+   "name": "idle_within_90s_grace",
+   "pending": false
+  },
+  {
+   "expect_spawn": true,
+   "heartbeat_age_s": 100,
+   "name": "idle_past_90s_grace_recovers",
+   "pending": false
+  },
+  {
+   "configured": false,
+   "expect_action": "silent",
+   "expect_reason": "not-configured",
+   "expect_spawn": false,
+   "heartbeat_age_s": 1000,
+   "name": "not_configured_silent",
+   "pending": false
+  },
+  {
+   "expect_action": "silent",
+   "expect_reason": "intentionally-stopped",
+   "expect_spawn": false,
+   "heartbeat_age_s": 1000,
+   "name": "intentionally_stopped_silent",
+   "pending": false,
+   "stopped_marker": true
+  }
+ ],
+ "comment": "Watchdog hook decision contract via `hook-check` (JSON {action, reason, details}). Attached-watchman grace: with a pending delivered message the hook must not spawn a detached watchman for 25s after the last heartbeat (the side-chat model owns the restart); with nothing pending (handoff/update) the grace is 90s. Past the grace it must attempt recovery (a spawn is recorded in hook/state.json) and never disable itself. Ages in tests are threshold +/- a few seconds to absorb process startup; the thresholds themselves are the contract.",
+ "grace_idle_seconds": 90,
+ "grace_pending_seconds": 25
+}

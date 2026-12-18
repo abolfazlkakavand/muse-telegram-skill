@@ -1,0 +1,54 @@
+{
+ "comment": "File-gateway HTTP contract. Auth: Bearer secret on everything except GET /health. Errors are JSON {ok:false, description}. fetch-send/fetch-probe are owner-chat only and SSRF-guarded (https, port 443, no userinfo, every resolved address public). Chunked upload is resumable by offset, duplicate chunks are acked only when bytes match, upload-send dedupes, fetch-cancel is honoured before send. Split (>2GB parts) cannot be exercised black-box without a >2GB origin, so its result schema (parts/message_ids) is pinned through the dedupe-from-spool path instead.",
+ "health_keys": [
+  "ok",
+  "service",
+  "version",
+  "fetch_send",
+  "chunked_upload",
+  "large_send_queue",
+  "video_send",
+  "spool_retention_seconds",
+  "local_api"
+ ],
+ "owner_chat_id": 111,
+ "ssrf_rejected_urls": [
+  {
+   "status": 400,
+   "url": "http://93.184.216.34/file.bin"
+  },
+  {
+   "status": 403,
+   "url": "https://127.0.0.1/file.bin"
+  },
+  {
+   "status": 403,
+   "url": "https://10.0.0.5/file.bin"
+  },
+  {
+   "status": 403,
+   "url": "https://[::1]/file.bin"
+  },
+  {
+   "status": 400,
+   "url": "https://user:pass@93.184.216.34/file.bin"
+  },
+  {
+   "status": 400,
+   "url": "https://93.184.216.34:8443/file.bin"
+  },
+  {
+   "status": 400,
+   "url": "file:///etc/passwd"
+  }
+ ],
+ "upload": {
+  "chunks": [
+   "01234",
+   "56789"
+  ],
+  "filename": "f.bin",
+  "total": 10,
+  "upload_id": "contract-up-1"
+ }
+}

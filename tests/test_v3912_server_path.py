@@ -21,7 +21,7 @@ class Versions(unittest.TestCase):
         self.assertEqual(tg.VERSION, "3.9.55")
         self.assertEqual(gw.GATEWAY_VERSION, "3.9.55")
         self.assertIn('RELAY_VERSION = "3.9.55"',
-                      (ROOT / "connectors/telegram/server-relay/server.js").read_text())
+                      (ROOT / "connectors/telegram/server-relay/src/lib/config.ts").read_text())
         self.assertIn("v3.9.55", SKILL)
 
 class GatewayUpload(unittest.TestCase):

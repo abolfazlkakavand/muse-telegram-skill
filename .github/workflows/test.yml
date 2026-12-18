@@ -2,6 +2,7 @@ name: tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -9,14 +10,60 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned image (not ubuntu-latest): a runner-image roll must be a
+    # deliberate change, not a surprise mid-release. Same image the
+    # release-asset build and the prebuilt telegram-bot-api target.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       # Actions pinned to full commit SHAs (tags are mutable); Dependabot
       # (.github/dependabot.yml) proposes pin bumps.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # High-confidence secret patterns over tracked files only, with no
+      # third-party scanner to pin/trust. This catches a real credential
+      # committed by accident; it is not a history scan and does not
+      # replace GitHub secret scanning. Patterns are written so this
+      # file does not match itself. The one allowlisted value is the
+      # obviously fake bot token the redaction tests use as a fixture.
+      - name: Secret scan (tracked files)
+        run: |
+          patterns='[0-9]{8,10}:[A-Za-z0-9_-]{35}'
+          patterns="$patterns"'|-----BEGIN ([A-Z]+ )?PRIVATE[ ]KEY-----'
+          patterns="$patterns"'|(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}'
+          patterns="$patterns"'|github_pat_[A-Za-z0-9_]{20,}'
+          patterns="$patterns"'|(AKIA|ASIA)[0-9A-Z]{16}'
+          patterns="$patterns"'|AIza[0-9A-Za-z_-]{35}'
+          patterns="$patterns"'|xox[baprs]-[A-Za-z0-9-]{10,}'
+          patterns="$patterns"'|sk-(proj-)?[A-Za-z0-9_-]{32,}'
+          hits="$(git grep -I -n -E "$patterns" -- . \
+            | grep -v '123456789:AAH0123456789abcdefGHIJKLMNOPQRSTUV' \
+            || true)"
+          if [ -n "$hits" ]; then
+            echo "Possible committed secret(s) found:" >&2
+            echo "$hits" >&2
+            echo "Remove and rotate the credential; do not allowlist it here." >&2
+            exit 1
+          fi
+          echo "Secret scan: no high-confidence credential patterns in tracked files."
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
+      # Stage 4 shadow gateway: std-only Rust, zero crates, offline
+      # build. The binary's presence turns on its behavioural tests
+      # in the Python suite below (skipped when not built).
+      - name: Build Rust shadow gateway (offline, no crates)
+        run: >-
+          cargo build --release --offline --locked
+          --manifest-path connectors/telegram/native/gateway/Cargo.toml
+      # Stage 7 read-only Rust core: same std-only offline build.
+      # The binary's presence turns on its differential tests in the
+      # Python suite below (skipped when not built).
+      - name: Build Rust core (offline, no crates)
+        run: >-
+          cargo build --release --offline --locked
+          --manifest-path connectors/telegram/native/core/Cargo.toml
       - name: Python syntax (all sources)
         run: python -m compileall -q connectors/telegram/bin tests
       - run: python -m unittest discover -s tests -v
@@ -31,7 +78,82 @@ jobs:
         run: |
           node --check connectors/telegram/server-relay/server.js
           for f in connectors/telegram/server-relay/lib/*.js connectors/telegram/server-relay/public/*.js; do node --check "$f"; done
+      # npm ci, never an unpinned install: package-lock.json is the
+      # reviewed dependency set, in CI and in every doc/code string.
       - run: npm ci
+        working-directory: connectors/telegram/server-relay
+      # Stages 12+13: TypeScript libs, relay core + panel/WebApp
+      # client. CI type-checks and rebuilds; the committed JS and
+      # ARTIFACT.sha256 must already match src/** so the owner's
+      # server never needs a compiler.
+      - run: npm run typecheck
+        working-directory: connectors/telegram/server-relay
+      - run: npm run build
+        working-directory: connectors/telegram/server-relay
+      - name: Prebuilt JS matches TypeScript sources
+        run: git diff --exit-code -- connectors/telegram/server-relay/server.js connectors/telegram/server-relay/lib connectors/telegram/server-relay/public connectors/telegram/server-relay/ARTIFACT.sha256
+      - run: npm run verify
         working-directory: connectors/telegram/server-relay
       - run: npm test
         working-directory: connectors/telegram/server-relay
+
+  # Coverage baseline, report-only: it never gates a merge. It runs in
+  # parallel with the gating job so the (slow) traced rerun does not add
+  # wall-clock time to it, and every step tolerates failure — including
+  # timing-sensitive tests behaving differently under tracing. No
+  # coverage dependency is installed: Python uses the stdlib `trace`
+  # module and Node its built-in test coverage, so there is no unpinned
+  # tool in the supply chain. Read the numbers from the run summary;
+  # turn this into a threshold gate only once a stable baseline exists.
+  coverage:
+    name: coverage (report-only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Python coverage baseline (stdlib trace, report-only)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          mkdir -p "$RUNNER_TEMP/coverage-python"
+          python -m trace --count --summary --missing \
+            --coverdir="$RUNNER_TEMP/coverage-python" \
+            --ignore-dir="$(python -c 'import sys; print(sys.prefix)')" \
+            --module unittest discover -s tests \
+            2>&1 | tee "$RUNNER_TEMP/coverage-python.txt"
+          {
+            echo "## Python coverage baseline (stdlib trace, report-only)"
+            echo '```'
+            grep -E 'connectors\.telegram|jalali|file-gateway' \
+              "$RUNNER_TEMP/coverage-python.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - run: npm ci
+        working-directory: connectors/telegram/server-relay
+      - name: Node coverage baseline (built-in, report-only)
+        continue-on-error: true
+        timeout-minutes: 15
+        working-directory: connectors/telegram/server-relay
+        run: |
+          node --experimental-test-coverage \
+            --test-coverage-include='server.js' \
+            --test-coverage-include='lib/**' \
+            --test-coverage-include='public/**' \
+            --test "test/*.test.mjs" \
+            2>&1 | tee "$RUNNER_TEMP/coverage-node.txt"
+          {
+            echo "## Node coverage baseline (built-in, report-only)"
+            echo '```'
+            sed -n '/start of coverage report/,/end of coverage report/p' \
+              "$RUNNER_TEMP/coverage-node.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

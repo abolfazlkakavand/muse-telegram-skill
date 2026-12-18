@@ -28,10 +28,40 @@ outside world:
   `lib/panel.js` for the auth design. Snapshot + refresh button,
   zero model tokens, no live ticking.
 
+## Layout
+
+`server.js` is only the entry point (wiring, listen, graceful
+shutdown; `node server.js`, same environment as always). The
+TypeScript sources live in `src/` (`src/server.ts`,
+`src/lib/*.ts`, `src/client/*.ts` for the WebApp/panel pages);
+`server.js`, `lib/*.js` and `public/*.js` are the prebuilt
+output of `npm run build` (`scripts/build-ts.mjs`), marked
+GENERATED and checksummed in `ARTIFACT.sha256` — edit `src/**`,
+never the generated JS, and the owner's server installs no
+compiler (`typescript` is a pinned devDependency only). Modules
+(stage 11 split, code moved not changed): `config`
+(environment/constants), `util`, `runtime-state` (panel state,
+downloads, SSRF opts), `guard` (in-page SSRF guards), `chrome`
+(Chrome/Xvfb supervision), `cdp`, `stealth`, `session`, `tabs`,
+`screencast`, `page`, `zoom`, `keyboard`, `http` (API +
+static/panel), `ws` (WebApp socket + viewer input), `types`
+(shared session/tab/viewer/CDP shapes), plus the stage-12
+strict-TypeScript `auth`, `initdata`, `panel`, `downloads`,
+`ssrf`. Typing: the stage-12 libs are `strict` +
+`noUncheckedIndexedAccess` (`tsconfig.json`); the relay core is
+gradual (`tsconfig.core.json`: `noImplicitAny`,
+`noUncheckedIndexedAccess`, `strictFunctionTypes` and friends
+on, `strictNullChecks` still off — CDP/viewer payloads are
+untyped protocol JSON, validated at runtime as before); the
+client is gradual (`tsconfig.client.json`). `npm run typecheck`
+checks all three; `npm run verify` checks the prebuilt artifact
+against `ARTIFACT.sha256` (the update hook runs it before
+restarting and rolls back on mismatch).
+
 ## Run
 
 ```sh
-npm install
+npm ci
 RELAY_SECRET=$(openssl rand -hex 32)  # store it: the skill needs it once
 node server.js
 ```

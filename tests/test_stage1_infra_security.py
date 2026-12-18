@@ -17,7 +17,7 @@ class TestVersion(W):
     def test_python_and_relay_versions_match(self):
         with open(os.path.join(
                 ROOT, "connectors", "telegram", "server-relay",
-                "server.js"), encoding="utf-8") as fh:
+                "src", "lib", "config.ts"), encoding="utf-8") as fh:
             relay = fh.read()
         m = re.search(r'RELAY_VERSION = "([^"]+)"', relay)
         self.assertIsNotNone(m)
