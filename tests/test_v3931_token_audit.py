@@ -6,9 +6,9 @@ def read(*p):
  with open(os.path.join(ROOT,*p),encoding="utf-8") as fh: return fh.read()
 class TestTokenAudit(unittest.TestCase):
  def test_version(self):
-  self.assertEqual(tg.VERSION,"3.9.56")
-  self.assertIn('GATEWAY_VERSION = "3.9.56"',read("connectors","telegram","bin","file-gateway.py"))
-  self.assertIn('RELAY_VERSION = "3.9.56"',read("connectors","telegram","server-relay","server.js"))
+  self.assertEqual(tg.VERSION,"3.9.57")
+  self.assertIn('GATEWAY_VERSION = "3.9.57"',read("connectors","telegram","bin","file-gateway.py"))
+  self.assertIn('RELAY_VERSION = "3.9.57"',read("connectors","telegram","server-relay","server.js"))
  def test_read_once_and_sections_in_skill(self):
   sk=read("connectors","telegram","SKILL.md")
   self.assertIn("read-once",sk); self.assertIn("reference_sections",sk)

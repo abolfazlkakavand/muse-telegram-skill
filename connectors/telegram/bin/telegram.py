@@ -96,12 +96,16 @@ except ImportError:  # pragma: no cover
 # Release version. Bump this and RELAY_VERSION in server-relay/server.js
 # together for every release; tests assert that they match. A "-dev" suffix
 # means this build is newer than the last published release.
-VERSION = "3.9.56"
+VERSION = "3.9.57"
 # Short Persian release notes bundled with the code so an update connect
 # notice can explain itself even when the install came from main (no
 # GitHub Release body) or by hand. Add an entry for every release; the
 # notice sanitizes/caps these and falls back honestly when absent.
 RELEASE_NOTES_FA = {
+    "3.9.57": [
+        "برچسب وضعیت ارسال سروری در تمام مسیر درست گزارش می‌شود: سرور دانلود و ارسال می‌کند",
+        "گزارش روزانه ری‌استارت محیط را از قطعی واقعی جدا می‌کند و مدت قطعی از زمان واقعی حساب می‌شود",
+    ],
     "3.9.56": [
         "مسیر سریع ارسال با سرور برگشت: وقتی می‌گویی با سرور بگیر و بفرست، سرور مستقیم دانلود و ارسال می‌کند",
         "در این مسیر مرورگر، جستجوی وب، خواندن دوبارهٔ دستورها و دانلود محلی انجام نمی‌شود",
@@ -547,11 +551,29 @@ def _format_duration_fa(seconds):
 def _notice_downtime(bot, event, gap_s, at):
     if _notice_direction(event) != "connect":
         return None
+    measured = None
     if gap_s is not None:
         try:
-            return max(0, float(gap_s))
+            measured = max(0, float(gap_s))
         except (TypeError, ValueError):
             pass
+    # A heartbeat-based gap can understate a long gateway outage
+    # (heartbeats resumed while sends kept failing: 26 min shown as
+    # 8s). The unmatched disconnect journal timestamp is a floor.
+    try:
+        journal_all = [x for x in _load_restart_journal()
+                       if x.get("bot") == bot and x.get("immediate")
+                       and _notice_direction(x.get("event"))]
+        if journal_all and _notice_direction(
+                journal_all[-1].get("event")) == "disconnect":
+            floor = max(0.0, float(at) - float(
+                journal_all[-1].get("at") or at))
+            if measured is None or floor > measured:
+                return floor
+    except Exception:
+        pass
+    if measured is not None:
+        return measured
     # Journal timestamps can lag the real reconnect (announce-running
     # is an observer), so only a quick update self-restart pair is a
     # trustworthy duration; other paths pass their measured gap_s.
@@ -7218,9 +7240,9 @@ def _gateway_fetch_send(chat_id, url, filename, caption, operation_id,
             if phase == "queued":
                 label = "در صف ارساله (یه فایل بزرگ دیگه داره فرستاده می‌شه)"
             elif phase == "sending":
-                label = "فایل رو می‌فرسته" + detail
+                label = "سرور فایل را ارسال می‌کند" + detail
             elif phase in ("downloading", "fetching"):
-                label = "فایل رو دانلود می‌کنه" + detail
+                label = "سرور فایل را دانلود می‌کند" + detail
             else:
                 continue
             if phase == "queued":
@@ -7927,7 +7949,7 @@ _WORK_KEYWORDS = (
 )
 
 
-# Explicit server fetch-send fast path (v3.9.56, owner stage 1).
+# Explicit server fetch-send fast path (v3.9.57, owner stage 1).
 # Root cause of the ~40s sends: an explicit «با سرور بگیر و بفرست»
 # was routed as generic WORK (read references/tasks.md first, URL
 # file = download yourself), so the agent opened a browser / web
@@ -8133,7 +8155,7 @@ def _status_text(rec, now=None):
     fa = _STATUS_LABEL_FA.get(label.lower())
     if fa:
         label = fa
-    if label == SERVER_FETCH_LABEL:
+    if label == SERVER_FETCH_LABEL or label.startswith("سرور فایل را "):
         return f"⏳ {label}…\nزمان گذشته: {elapsed}"
     if re.search(r"[\u0600-\u06FF]", label):
         return f"⏳ میوز داره {label}…\nزمان گذشته: {elapsed}"
@@ -16385,15 +16407,23 @@ def _daily_report_text(report_date, events, tz):
         r = WATCHMAN_NOTICE_REASONS.get(x.get("reason"), x.get("reason") or "نامشخص")
         reasons[r] = reasons.get(r, 0) + 1
     gaps = [int(x["gap_s"]) for x in events if isinstance(x.get("gap_s"), int)]
+    env = [x for x in events if x.get("reason") == "muse-restart"]
+    real_stops = [x for x in stops if x.get("reason") != "muse-restart"]
+    real_gaps = [int(x["gap_s"]) for x in events
+                 if isinstance(x.get("gap_s"), int)
+                 and x.get("reason") != "muse-restart"]
     lines = [f"📋 گزارش روزانهٔ واچمن — {report_date}", "",
-             f"• ری‌استارت/وصل‌شدن: {_ltr(len(restarts))} "
+             f"• ری‌استارت محیط Muse (قطعی واقعی نیست): {_ltr(len(env))}",
+             f"• وصل‌شدن واچمن: {_ltr(len(restarts))} "
              f"(اصلی {_ltr(by_bot.get('main', 0))}، فایل {_ltr(by_bot.get('file', 0))})",
-             f"• قطع ثبت‌شده: {_ltr(len(stops))}؛ خطا: {_ltr(len(failures))}"]
+             f"• قطعی واقعی ثبت‌شده: {_ltr(len(real_stops))}؛ خطا: {_ltr(len(failures))}"]
     if reasons:
         lines.append("• دلیل‌ها: " + "، ".join(
             f"{k} {_ltr(v)}" for k, v in sorted(reasons.items())))
-    if gaps:
-        lines.append(f"• طولانی‌ترین فاصلهٔ بدون واچمن: {_ltr(max(gaps))} ثانیه")
+    if real_gaps:
+        lines.append(f"• طولانی‌ترین قطعی واقعی: {_ltr(max(real_gaps))} ثانیه")
+    elif gaps:
+        lines.append("• قطعی واقعی طولانی ثبت نشده؛ فاصله‌ها فقط ری‌استارت محیط بوده‌اند")
     if failures:
         kinds = {}
         for x in failures:
